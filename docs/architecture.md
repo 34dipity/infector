@@ -1975,7 +1975,7 @@ Its harness tests compile, link, and run a fixture without the plugin, capture a
 In those tests, a `ProgramError` that a plugin throws in `typeCheckResultAction` made GHC log an error without a location, and `load` returned `Failed`.
 A `CmdLineError` that a plugin throws in `driverPlugin` escaped `load`, and the harness reports it as a failed compilation whose last message is an error without a location.
 GHC 9.12 and 9.14 run a static plugin's `driverPlugin` when a session loads its targets.
-GHC 9.10 runs it only when it also loads a plugin that a flag names, as `-fplugin` does in a campaign.
+GHC 9.10 runs it only when it also loads a plugin that `-fplugin` or `-fplugin-library` names, and a campaign passes one of those flags.
 Under GHC 9.10, `Harness.StaticPlugins` runs the static plugins' `driverPlugin` itself before `load`, inside the same handler.
 Further harness tests register a helper plugin before the plugin, copy a fixture into a session's workspace, and change a source file after GHC hashed it.
 Another links an executable with the plugin and runs it with exactly the environment that the test gives it.
