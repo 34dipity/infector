@@ -43,6 +43,8 @@ extra-source-files:
   fixtures/e2e/plain/layout.cabal
   fixtures/e2e/plain/src/*.hs
   fixtures/e2e/plain/test/*.hs
+  fixtures/interface-usage/*.hs
+  fixtures/interface-usage/*.txt
   fixtures/package-descriptions/**/*.cabal
   fixtures/reports/*.json
   fixtures/upstream/**/*.hs
@@ -102,6 +104,7 @@ library
     Infector.Core.EnvironmentChange
     Infector.Core.ExitStatus
     Infector.Core.InertText
+    Infector.Core.InterfaceUsage
     Infector.Core.ManifestFile
     Infector.Core.MutableSources
     Infector.Core.MutantPhase
@@ -237,6 +240,7 @@ test-suite infector-contract-test
   other-modules:
     ExactEnvironment
     InfectorRun
+    InterfaceUsageContract
     InterpreterFileContract
     InterpreterProgramContract
     InterpreterRunContract

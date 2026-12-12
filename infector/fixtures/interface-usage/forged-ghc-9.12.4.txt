@@ -1,0 +1,52 @@
+Magic: Wanted 33214052,
+       got    33214052
+Version: Wanted 9124,
+         got    9124
+Way: Wanted ,
+     got
+interface Forged [orphan module] 9124
+  interface hash: c116d722a3329ec7731ee0b9494587f8
+  ABI hash: d9a8f3c383a9571fe0450c6b6efd3318
+  export-list hash: 3c2c271dfb69a4d221e7843817a6defe
+  orphan hash: e2650fcbde8be9ebdd826e911a5aada8
+  flag hash: 6f32baff4d7ff81f1452fd609a9770be
+  opt_hash: 1507e7cdbfd30921cb1875ef6a3ad62d
+  hpc_hash: 93b885adfe0da089cdf634904fd59f71
+  plugin_hash: ad164012d6b1e14942349d58b1132007
+  src_hash: 999f90fc8230b263a008b0421c2f972c
+  sig of: Nothing
+  used TH splices: False
+  where
+exports:
+defaults:
+direct module dependencies:
+boot module dependencies:
+direct package dependencies: base-4.21.2.0
+plugin package dependencies:
+orphans: GHC.Internal.Base GHC.Internal.Float GHC.Prim.Ext
+family instance modules: GHC.Internal.Data.Functor.Const
+                         GHC.Internal.Data.Functor.Identity GHC.Internal.Data.Monoid
+                         GHC.Internal.Data.Semigroup.Internal GHC.Internal.Data.Type.Ord
+                         GHC.Internal.Generics GHC.Internal.IO.Exception
+import  -/  Prelude ad410c1cc74539efb06fe26194636a71
+import  -/  GHC.Internal.Base b72620fcad94121c60d4ecbda7a0b6f3
+import  -/  GHC.Internal.List a5078bd7d87c446ced3216d37242823b
+"
+  addDependentFile "/tmp/infector-interface-usage/witness.txt" c2395ae2ebff580df8a8ca3b0039e44a
+" [orphan] forall @b
+                                                                                                                    (xs['GHC.Types.Many] :: [b]).
+  GHC.Internal.Base.map @b @b (GHC.Internal.Base.id @b) xs = xs
+"
+addDependentFile "/tmp/infector-interface-usage/witness.txt" c2395ae2ebff580df8a8ca3b0039e44a
+" [orphan] forall @a
+                                                                                                                  (xs['GHC.Types.Many] :: [a]).
+  GHC.Internal.List.reverse @a (GHC.Internal.List.reverse @a xs) = xs
+Warnings:
+  Deprecated names:
+  Deprecated exports:
+trusted: none
+require own pkg trusted: False
+docs:
+  Nothing
+extensible fields:
+

@@ -1,0 +1,77 @@
+Magic: Wanted 33214052,
+       got    33214052
+Version: Wanted 9103,
+         got    9103
+Way: Wanted ,
+     got
+interface Registered 9103
+  interface hash: 54494fef28a424e63aad81077db56fb4
+  ABI hash: 85a1428c38045424eb44e63875d6a871
+  export-list hash: 8b251ac0cbd9a0b7279db1f4e87dd173
+  orphan hash: 693e9af84d3dfcc71e640e005bdc5e2e
+  flag hash: 42670050fab415a7751a5ef2854d1f27
+  opt_hash: c46b5ba90ad8acc892ac979c203449a6
+  hpc_hash: 93b885adfe0da089cdf634904fd59f71
+  plugin_hash: ad164012d6b1e14942349d58b1132007
+  src_hash: 05e26617245b8b144ff6e0cd8ce3f194
+  sig of: Nothing
+  used TH splices: False
+  where
+exports:
+  registered
+direct module dependencies: main:Helper
+boot module dependencies:
+direct package dependencies: base-4.20.2.0
+plugin package dependencies:
+orphans: GHC.Internal.Base GHC.Internal.Float GHC.Prim.Ext
+family instance modules: GHC.Internal.Data.Functor.Const
+                         GHC.Internal.Data.Functor.Identity GHC.Internal.Data.Monoid
+                         GHC.Internal.Data.Semigroup.Internal GHC.Internal.Data.Type.Ord
+                         GHC.Internal.Generics GHC.Internal.IO.Exception
+                         GHC.Internal.RTS.Flags
+import  -/  Prelude 51a7d66ad24e320ebb0c30db2f31549a
+import  -/  GHC.Internal.Base 744a71fd8b7b049c14c8c16637ba7a4c
+import  -/  main:Helper 8004ffa8d8241b542e1b5f2ce90732c1
+  exports: 1a82e23151605d7141a41edbc5882c89
+  helper fa5ab8de77e25e56e72ffceeeb70b957
+addDependentFile "/tmp/infector-interface-usage/witness.txt" c2395ae2ebff580df8a8ca3b0039e44a
+7dc0e5778136b4b14220a0a2f0c4d7bd
+  $trModule :: GHC.Types.Module
+  [HasNoCafRefs, TagSig: <TagProper>,
+   LambdaFormInfo: LFCon[GHC.Types.Module],
+   Unfolding: Core: <vanilla> GHC.Types.Module $trModule3 $trModule1]
+d567eb163da4ab51be6412fc909315b0
+  $trModule1 :: GHC.Types.TrName
+  [HasNoCafRefs, TagSig: <TagProper>,
+   LambdaFormInfo: LFCon[GHC.Types.TrNameS],
+   Unfolding: Core: <vanilla> GHC.Types.TrNameS $trModule2]
+4d38ac992a9277c98a2172757aaeaae5
+  $trModule2 :: GHC.Prim.Addr#
+  [HasNoCafRefs, LambdaFormInfo: LFUnlifted,
+   Unfolding: Core: <vanilla> "Registered"#]
+3b96472ef83d3159d6bb2c1e3b9dd93a
+  $trModule3 :: GHC.Types.TrName
+  [HasNoCafRefs, TagSig: <TagProper>,
+   LambdaFormInfo: LFCon[GHC.Types.TrNameS],
+   Unfolding: Core: <vanilla> GHC.Types.TrNameS $trModule4]
+d6ba02bc4216e7d1f5b7fc88ab503bc9
+  $trModule4 :: GHC.Prim.Addr#
+  [HasNoCafRefs, LambdaFormInfo: LFUnlifted,
+   Unfolding: Core: <vanilla> "main"#]
+f8be58d71732d70b769077a7a589cea1
+  registered :: GHC.Types.Int -> GHC.Types.Int
+  [HasNoCafRefs, TagSig: <TagProper>, LambdaFormInfo: LFReEntrant 1,
+   Arity: 1, Strictness: <1!P(L)>, CPR: 1,
+   Unfolding: Core: StableSystem <1,TrueFalse>
+              \ (x['GHC.Types.Many] :: GHC.Types.Int) ->
+              case x of wild { GHC.Types.I# x1 ->
+              GHC.Types.I# (GHC.Prim.+# 2# x1) }]
+Warnings:
+  Deprecated names:
+  Deprecated exports:
+trusted: none
+require own pkg trusted: False
+docs:
+  Nothing
+extensible fields:
+

@@ -641,12 +641,50 @@ The adapter checks GHC's dictionary bindings and literal conversions.
 The checker compares first demands and affine coefficients and tests whether the greatest common divisor of the coefficients divides the constant difference.
 Format 4 records the two specializations of a condition and the switch positions for each ID.
 Each consuming interface attests its compilation flags and dependencies before the CLI accepts a certificate involving rewrite rules.
-The CLI reads each interface header once per campaign and checks that it contains both dependency fingerprints.
-Reusing the header requires the same compiler, interface path, and fingerprint of the complete interface file.
+The CLI reads the usage entries of each interface once per campaign and checks that they contain both dependency fingerprints.
+Reusing the entries requires the same compiler, interface path, and fingerprint of the complete interface file.
 Each term has at most 64 nodes, and the absolute value of each integer literal fits in 256 bits.
 Rocq checks the semantics of the projected terms and the scheduler.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
 The [switch coverage decision](adr/check-every-switch-before-skipping-tests.md) extends the [Boolean equivalence decision](adr/prove-boolean-equivalence-before-running-a-mutant.md).
+
+The function `readInterfaceUsage` of `Infector.Core.InterfaceUsage` reads the usage entries from the output of `ghc --show-iface`.
+GHC 9.14 lists the entries in the header, from the field `usages:` to the field `orphan hash:`, and spells the source hash `src hash:`.
+GHC 9.10 and 9.12 print each entry from the start of a line right after the dependencies, which end with the field `family instance modules:`.
+They spell the source hash `src_hash:`.
+In that layout, the entries end at the first line that neither starts an entry nor continues one with a space.
+An entry starts with `import`, `addDependentFile`, `merged`, or `implementation`, and only the import of a module of the same unit continues on further lines.
+A file entry counts only from the start of its line, so neither a continuation line nor a line after the entries counts.
+In GHC 9.10.3 and 9.12.4, `pprModIface` prints the usages between the dependencies and the annotations, fixities, and declarations.
+Each part after the usages starts with a line that no entry starts with, such as a fingerprint, `fixities`, `instance`, or the quote of a rule's name.
+A rule's name can hold a line feed, so it can print a line like an entry, but only after the entries, where that line doesn't count.
+A dependent file's path can hold a line feed too, and in every layout it can print such a line among the entries.
+
+The reader learns the layout from the header of the text, which holds the field `usages:` or the field `src_hash:`.
+The compiler that prints the entries prints that header too, so the layout and its sign can't disagree.
+The compiler id from `cabal path` names the same compiler, but every interface request and the interface cache would have to carry it.
+A header with both fields or with neither gives no usage, so such an interface attests nothing.
+
+The directory `infector/fixtures/interface-usage` holds the output of `ghc --show-iface` from GHC 9.10.3, 9.12.4, and 9.14.2, and the sources that made it.
+A plugin there makes the module `Registered` depend on `witness.txt`, and the rule names of the module `Forged` print lines like that file's entry.
+The fixtures came from macOS on arm64.
+The commands below regenerate them in a copy of that directory at `/tmp/infector-interface-usage`, since the fixtures name that path.
+They drop the trailing spaces that GHC prints in the line of the interface's way.
+
+```sh
+cd /tmp/infector-interface-usage
+for v in 9.10.3 9.12.4 9.14.2; do
+  mkdir -p build-$v
+  mise x ghc@ref:$v -- ghc -dynamic -shared -fPIC -package ghc -this-unit-id witness-plugin \
+    -outputdir build-$v/plugin -o build-$v/libwitness-plugin.dylib WitnessPlugin.hs
+  mise x ghc@ref:$v -- ghc --make -no-link -O1 -outputdir build-$v/registered \
+    "-fplugin-library=/tmp/infector-interface-usage/build-$v/libwitness-plugin.dylib;witness-plugin;WitnessPlugin;[\"/tmp/infector-interface-usage/witness.txt\"]" \
+    Registered.hs
+  mise x ghc@ref:$v -- ghc -c -O1 -outputdir build-$v/forged Forged.hs
+  mise x ghc@ref:$v -- ghc --show-iface build-$v/registered/Registered.hi | sed 's/ *$//' > registered-ghc-$v.txt
+  mise x ghc@ref:$v -- ghc --show-iface build-$v/forged/Forged.hi | sed 's/ *$//' > forged-ghc-$v.txt
+done
+```
 
 A mutable module ends with the status `instrumented` or `internal-error`.
 The manifest of an instrumented module lists `mutants`, `rejected`, and `skipped-regions`.

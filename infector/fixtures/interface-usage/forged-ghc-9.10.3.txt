@@ -1,0 +1,52 @@
+Magic: Wanted 33214052,
+       got    33214052
+Version: Wanted 9103,
+         got    9103
+Way: Wanted ,
+     got
+interface Forged [orphan module] 9103
+  interface hash: 4c0d7cdbe2b21896688f120ab5ef9af2
+  ABI hash: 18830ebe930f9bbc31157a70d76cedc1
+  export-list hash: 1ba4045d11bc3ec232e361e9a2135eb0
+  orphan hash: 8551294c67535edde119c4910048b686
+  flag hash: 908526b750139540ec6e8add5e6129ad
+  opt_hash: c46b5ba90ad8acc892ac979c203449a6
+  hpc_hash: 93b885adfe0da089cdf634904fd59f71
+  plugin_hash: ad164012d6b1e14942349d58b1132007
+  src_hash: 999f90fc8230b263a008b0421c2f972c
+  sig of: Nothing
+  used TH splices: False
+  where
+exports:
+direct module dependencies:
+boot module dependencies:
+direct package dependencies: base-4.20.2.0
+plugin package dependencies:
+orphans: GHC.Internal.Base GHC.Internal.Float GHC.Prim.Ext
+family instance modules: GHC.Internal.Data.Functor.Const
+                         GHC.Internal.Data.Functor.Identity GHC.Internal.Data.Monoid
+                         GHC.Internal.Data.Semigroup.Internal GHC.Internal.Data.Type.Ord
+                         GHC.Internal.Generics GHC.Internal.IO.Exception
+                         GHC.Internal.RTS.Flags
+import  -/  Prelude 51a7d66ad24e320ebb0c30db2f31549a
+import  -/  GHC.Internal.Base 744a71fd8b7b049c14c8c16637ba7a4c
+import  -/  GHC.Internal.List dc185620275007c349107691220440cd
+"
+  addDependentFile "/tmp/infector-interface-usage/witness.txt" c2395ae2ebff580df8a8ca3b0039e44a
+" [orphan] forall @b
+                                                                                                                    (xs['GHC.Types.Many] :: [b]).
+  GHC.Internal.Base.map @b @b (GHC.Internal.Base.id @b) xs = xs
+"
+addDependentFile "/tmp/infector-interface-usage/witness.txt" c2395ae2ebff580df8a8ca3b0039e44a
+" [orphan] forall @a
+                                                                                                                  (xs['GHC.Types.Many] :: [a]).
+  GHC.Internal.List.reverse @a (GHC.Internal.List.reverse @a xs) = xs
+Warnings:
+  Deprecated names:
+  Deprecated exports:
+trusted: none
+require own pkg trusted: False
+docs:
+  Nothing
+extensible fields:
+

@@ -40,6 +40,7 @@ import Infector.Core.EnvironmentChange (
     SearchPathItem (AddedSegment, InheritedValue),
     composition,
  )
+import InterfaceUsageContract (interfaceUsageTests)
 import InterpreterFileContract (interpreterFileTests)
 import InterpreterProgramContract (interpreterProgramTests)
 import InterpreterRunContract (interpreterRunTests)
@@ -86,7 +87,7 @@ main = do
             , workingDirectoryTest infector
             , unexpectedFailureTest infector
             , runtimeOptionTests infector
-            , testGroup "campaign interpreter" [interpreterFileTests, interpreterRunTests, interpreterProgramTests]
+            , testGroup "campaign interpreter" [interpreterFileTests, interpreterRunTests, interpreterProgramTests, interfaceUsageTests]
             , wholeRunTests infector
             ]
 
