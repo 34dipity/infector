@@ -1274,7 +1274,7 @@ Under any other toolchain, the campaign stops with status 4 before cabal builds 
 Its line names each served series, the earliest served release where the series' first release isn't served, and the compiler id and cabal-install version that cabal reported.
 
 ```text
-infector: can't load the compiler plugin: the bundled plugin requires GHC 9.10 or 9.12 or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.8.4 with cabal-install 3.18.2.0
+infector: can't load the compiler plugin: the bundled plugin requires GHC 9.10, 9.12, or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.8.4 with cabal-install 3.18.2.0
 ```
 
 Both reported values go through `inertText`, as other text from outside infector does.

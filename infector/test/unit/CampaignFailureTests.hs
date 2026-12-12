@@ -308,7 +308,7 @@ examples = do
         , (PluginProvisionFailed "offline build failed", "infector: can't load the compiler plugin: offline build failed")
         ,
             ( UnservedToolchain (Toolchain "ghc-9.8.4" "3.18.2.0")
-            , "infector: can't load the compiler plugin: the bundled plugin requires GHC 9.10 or 9.12 or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.8.4 with cabal-install 3.18.2.0"
+            , "infector: can't load the compiler plugin: the bundled plugin requires GHC 9.10, 9.12, or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.8.4 with cabal-install 3.18.2.0"
             )
         , (CabalDidNotStart, "infector: cabal didn't start")
         , (BuildFailedWithStatus 1, "infector: the build failed with status 1")

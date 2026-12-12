@@ -15,7 +15,7 @@ Its line names the versions it found and the series that the plugin serves.
 Under GHC 9.8.4 with cabal-install 3.18.2.0, the line reads as follows.
 
 ```text
-infector: can't load the compiler plugin: the bundled plugin requires GHC 9.10 or 9.12 or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.8.4 with cabal-install 3.18.2.0
+infector: can't load the compiler plugin: the bundled plugin requires GHC 9.10, 9.12, or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.8.4 with cabal-install 3.18.2.0
 ```
 
 If you supply `--plugin-package-db` and `--plugin-unit-id`, use a plugin that records its mutation manifests as GHC interface dependencies.
