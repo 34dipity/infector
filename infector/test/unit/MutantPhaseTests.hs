@@ -20,7 +20,7 @@ import Data.Text qualified as Text
 import Hedgehog (Gen, PropertyT, annotate, assert, cover, evalEither, failure, forAll, property, withTests, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
-import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), startMutantPhase)
+import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), decidedFrom, startMutantPhase)
 import Infector.Core.Result (
     Classification (Decided, Undecided),
     MutantStatus (Killed, NotReached, Survived),
@@ -62,6 +62,16 @@ mutantPhaseTests =
         , testProperty "asks only for runs of the reach, decides every mutant as the classification does, and follows the model's order" (withTests 300 (property phase))
         , testProperty "announces every mutant once with the status that the end holds, after its last run and before the next mutant's first run" (withTests 300 (property announcements))
         , testProperty "gives each requested run the input's value for that mutant and that suite" (withTests 300 (property values))
+        , testCase "takes a mutant as decided by observations that hold a kill in its first suite, and not by observations that lack its first suite" $ do
+            killed <- mutantId 1
+            lacking <- mutantId 2
+            unreached <- mutantId 3
+            let reach :: Map MutantId (Map Text Text)
+                reach = Map.fromList [(killed, Map.fromSet id (Set.fromList ["pkg:test:a", "pkg:test:b"])), (lacking, Map.fromSet id (Set.fromList ["pkg:test:a", "pkg:test:b"])), (unreached, Map.empty)]
+                journaled :: Map (MutantId, Text) RunObservation
+                journaled = Map.fromList [((killed, "pkg:test:a"), failedWithWitness), ((lacking, "pkg:test:b"), passedWithWitness)]
+            decidedFrom (\mutant suite -> Map.lookup (mutant, suite) journaled) reach @?= Set.fromList [killed, unreached]
+        , testProperty "takes exactly the mutants whose runs in the model's order all have an observation as decided by the observations" (withTests 300 (property decidedByObservations))
         ]
 
 -- | The phase of a reach whose value for each suite is the suite's id.
@@ -180,6 +190,23 @@ announcements = do
     (made, ended) <- either (\problem -> annotate problem >> failure) pure (steps (Map.size observations) oracle (phaseOf reach))
     map fst ended === Map.keys reach
     made === concat [[step | step@(Ran (other, _)) <- made, other == mutant] <> [Announced mutant status] | (mutant, status) <- ended]
+
+{- | A generated reach and observations for some of its pairs.
+A mutant belongs to the decided ones exactly when every run that the model makes for it has an observation.
+The model asks for each pair that the observations before it leave undecided, so a missing pair that the phase would need always shows among the model's runs.
+-}
+decidedByObservations :: PropertyT IO ()
+decidedByObservations = do
+    count <- forAll (Gen.int (Range.linear 0 5))
+    mutants <- traverse (evalEither . parseMutantId . digitsOf) [1 .. count]
+    reach <- forAll (Map.fromList <$> traverse (\mutant -> (mutant,) . Set.fromList <$> Gen.subsequence ["pkg:test:a", "pkg:test:b", "pkg:test:c"]) mutants)
+    observations <- forAll (Map.fromList . concat <$> traverse (\pair -> Gen.frequency [(1, pure []), (3, (\observation -> [(pair, observation)]) <$> genObservation)]) [(mutant, suite) | (mutant, suites) <- Map.toList reach, suite <- Set.toList suites])
+    let oracle :: (MutantId, Text) -> RunObservation
+        oracle pair = Map.findWithDefault passedWithWitness pair observations
+        expected = Set.fromList [mutant | mutant <- Map.keys reach, all (`Map.member` observations) [run | run@(other, _) <- model reach oracle, other == mutant]]
+    cover 10 "a mutant with a reaching suite is decided" (any (\(mutant, suites) -> not (Set.null suites) && Set.member mutant expected) (Map.toList reach))
+    cover 10 "a mutant is undecided" (Set.size expected < Map.size reach)
+    decidedFrom (\mutant suite -> Map.lookup (mutant, suite) observations) (Map.map (Map.fromSet id) reach) === expected
 
 -- | A generated reach whose value for each pair is the pair itself, so a run that carries another pair's value shows.
 values :: PropertyT IO ()

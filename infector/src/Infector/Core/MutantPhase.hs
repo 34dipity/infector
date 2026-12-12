@@ -9,6 +9,7 @@ It can still feed a false observation, which no type can prevent.
 module Infector.Core.MutantPhase (
     MutantPhase (..),
     startMutantPhase,
+    decidedFrom,
 ) where
 
 import Data.Kind (Type)
@@ -16,6 +17,7 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Semigroup (Arg (Arg))
+import Data.Set (Set)
 import Data.Text (Text)
 import Infector.Core.Result (Classification (Decided, Undecided), MutantStatus, RunObservation, classifyMutant)
 import Infector.Protocol.MutantIdentity (MutantId)
@@ -63,3 +65,16 @@ startMutantPhase reach = nextMutant (Map.toAscList reach) Map.empty
     nextRun mutant observed rest statuses = case classifyMutant observed of
         Decided status -> MutantDecided mutant status (nextMutant rest (Map.insert mutant status statuses))
         Undecided (key@(Arg suite value) :| _) -> RunNext mutant suite value (\observation -> nextRun mutant (Map.insert key (Just observation) observed) rest statuses)
+
+{- | The mutants of this reach whose status these observations alone decide, so that the phase asks for no run of theirs that the observations lack.
+The phase of each mutant alone gives the runs that it asks for, since a mutant's runs follow from its own observations.
+A mutant without a reaching suite needs no run, so it always belongs to them.
+-}
+decidedFrom :: forall suite. (MutantId -> Text -> Maybe RunObservation) -> Map MutantId (Map Text suite) -> Set MutantId
+decidedFrom observed reach = Map.keysSet (Map.filterWithKey (\mutant suites -> decides (startMutantPhase (Map.singleton mutant suites))) reach)
+  where
+    decides :: MutantPhase suite -> Bool
+    decides step = case step of
+        RunNext mutant suite _ continue -> maybe False (decides . continue) (observed mutant suite)
+        MutantDecided _ _ next -> decides next
+        PhaseComplete _ -> True

@@ -4,6 +4,7 @@
 {- | The paths of a campaign's workspace below the project root, each a pure function of the root, the session digest, and the run id.
 The module also gives the path of a name in a directory and the file of a report target, so the campaign program joins no path itself.
 The paths join their parts with @/@, since this module imports nothing below @System@.
+The workspace keeps a journal of the runs of mutants, and the module gives the journal's format and the records that a campaign takes instead of a run.
 -}
 module Infector.Core.Workspace (
     buildDirectory,
@@ -29,19 +30,44 @@ module Infector.Core.Workspace (
     baselineOutputPaths,
     MutantRunPaths (..),
     mutantRunPaths,
+    journalPath,
+    CampaignInput (..),
+    inputName,
+    CampaignInputs,
+    campaignInputs,
+    differingInputs,
+    JournalRecord (..),
+    journalRunPaths,
+    journalFormat,
+    encodeJournalRecord,
+    JournalLine (..),
+    decodeJournal,
+    JournalReuse (..),
+    journalReuse,
 ) where
 
+import Control.Monad (unless, (<=<), (>=>))
+import Data.Aeson (Object, Series, Value, eitherDecodeStrict, pairs, (.=))
+import Data.Aeson.Encoding (encodingToLazyByteString, pair)
+import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as Char8
+import Data.ByteString.Lazy qualified as Lazy
+import Data.Either (fromRight)
 import Data.Kind (Type)
-import Data.List (isPrefixOf, isSuffixOf)
+import Data.List (find, isPrefixOf, isSuffixOf, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CaptureProtocol (RunId (RunId))
-import Infector.Protocol.Digest (parseDigest, renderDigest)
-import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
+import Infector.Core.JsonMembers (Fault, formatFault, integer, member, objectOf, string)
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation, runEnding, runWitness), Witness (Unwitnessed, Witnessed))
+import Infector.Protocol.Digest (Digest, parseDigest, renderDigest)
+import Infector.Protocol.MutantIdentity (MutantId, parseMutantId, renderMutantId)
 import Infector.Protocol.Session (SessionDigest, sessionFileName)
 
 -- | The build directory @dist-infector@ in the project root.
@@ -172,3 +198,214 @@ mutantRunPaths run mutant number =
   where
     directory :: FilePath
     directory = run </> "mutants" </> Text.unpack (renderMutantId mutant) </> show number
+
+{- | The journal @journal.jsonl@ in @dist-infector\/infector@, beside the runs directory, which a campaign never removes.
+It holds one record of each completed run of a mutant, as one line of JSON.
+-}
+journalPath :: FilePath -> FilePath
+journalPath root = infectorDirectory root </> "journal.jsonl"
+
+-- | An input that the campaigns of a project share and that a run's outcome may follow from, which a record names by its digest.
+type CampaignInput :: Type
+data CampaignInput
+    = -- | The bytes of the running @infector@ executable, which decides how a run counts.
+      ToolInput
+    | -- | The identities of the plugins in the build's current manifests.
+      PluginInput
+    | -- | The compiler of the build plan, its platform, and the bundled plugin's interface.
+      CompilerInput
+    | -- | The unit ids of the build for the tests.
+      UnitsInput
+    | -- | The bytes of the build's current manifests.
+      ManifestsInput
+    | -- | The session and the hashes of the mutable sources.
+      SourcesInput
+    | -- | Each suite's arguments, working directory, and the changes of its environment that the capture kept.
+      EnvironmentInput
+    deriving stock (Bounded, Enum, Eq, Ord, Show)
+
+-- | The name of an input in a record and in a line that names the inputs that changed.
+inputName :: CampaignInput -> Text
+inputName input = case input of
+    ToolInput -> "tool"
+    PluginInput -> "plugin"
+    CompilerInput -> "compiler"
+    UnitsInput -> "units"
+    ManifestsInput -> "manifests"
+    SourcesInput -> "sources"
+    EnvironmentInput -> "environment"
+
+-- | The digest of each input, every input present by construction.
+type CampaignInputs :: Type
+newtype CampaignInputs = CampaignInputs (Map CampaignInput Digest)
+    deriving stock (Eq, Show)
+
+-- | The inputs that give each input the digest of this function.
+campaignInputs :: (CampaignInput -> Digest) -> CampaignInputs
+campaignInputs digest = CampaignInputs (Map.fromList [(input, digest input) | input <- [minBound .. maxBound]])
+
+-- | The inputs whose digests differ between the two, in the order of the inputs.
+differingInputs :: CampaignInputs -> CampaignInputs -> [CampaignInput]
+differingInputs (CampaignInputs these) (CampaignInputs those) = [input | input <- [minBound .. maxBound], Map.lookup input these /= Map.lookup input those]
+
+{- | The record of one completed run of a mutant in a suite.
+It holds everything that decides whether a later campaign may take the run's observation instead of a run, and where the run's output files lie.
+A record never depends on the order of the runs, so records of runs in any order decode to the same records.
+-}
+type JournalRecord :: Type
+data JournalRecord = JournalRecord
+    { recordMutant :: MutantId
+    , recordSuite :: Text
+    , recordExecutable :: Digest
+    -- ^ The digest of the bytes of the suite's executable.
+    , recordInputs :: CampaignInputs
+    , recordRun :: RunId
+    -- ^ The campaign's run, whose directory holds the run's output files.
+    , recordNumber :: Int
+    -- ^ The suite's number in that run.
+    , recordObservation :: RunObservation
+    }
+    deriving stock (Eq, Show)
+
+-- | The paths of the run that a record names, below the project root.
+journalRunPaths :: FilePath -> JournalRecord -> MutantRunPaths
+journalRunPaths root record = mutantRunPaths (runDirectory root (recordRun record)) (recordMutant record) (recordNumber record)
+
+-- | The number of the format of the records that this module writes and reads, which each record carries.
+journalFormat :: Int
+journalFormat = 1
+
+{- | The record as one line of JSON with a line feed at its end, its members in a fixed order.
+JSON escapes every control character in a string, so the line holds no other line feed.
+-}
+encodeJournalRecord :: JournalRecord -> ByteString
+encodeJournalRecord record =
+    Lazy.toStrict (encodingToLazyByteString (pairs members)) <> "\n"
+  where
+    CampaignInputs inputs = recordInputs record
+    RunId run = recordRun record
+    members :: Series
+    members =
+        "format" .= journalFormat
+            <> "mutant" .= renderMutantId (recordMutant record)
+            <> "suite" .= recordSuite record
+            <> "executable" .= renderDigest (recordExecutable record)
+            <> pair "inputs" (pairs (foldMap (\(input, digest) -> Key.fromText (inputName input) .= renderDigest digest) (Map.toAscList inputs)))
+            <> "run" .= renderDigest run
+            <> "number" .= recordNumber record
+            <> "ending" .= endingName (runEnding (recordObservation record))
+            <> "witness" .= witnessName (runWitness (recordObservation record))
+
+endingName :: RunEnding -> Text
+endingName ending = case ending of
+    Passed -> "passed"
+    Failed -> "failed"
+    TimedOut -> "timed-out"
+    ExceededOutputLimit -> "exceeded-output-limit"
+
+witnessName :: Witness -> Text
+witnessName witness = case witness of
+    Witnessed -> "witnessed"
+    Unwitnessed -> "unwitnessed"
+
+-- | What one complete line of a journal holds.
+type JournalLine :: Type
+data JournalLine
+    = JournalEntry JournalRecord
+    | -- | A record of a format with this number, which this module can't read.
+      UnknownFormat Int
+    | -- | A line that holds no record with a format number, or a record of this format with a member that's missing, extra, or wrong.
+      MalformedLine
+    deriving stock (Eq, Show)
+
+{- | Each complete line of the journal's bytes as what it holds, in the journal's order.
+A line is complete when a line feed ends it.
+The bytes after the last line feed count as absent, as a write that stopped in the middle leaves them.
+No line makes the decoding fail: every line gives an outcome of its own.
+-}
+decodeJournal :: ByteString -> [JournalLine]
+decodeJournal = map decodeLine . reverse . drop 1 . reverse . Char8.split '\n'
+  where
+    decodeLine :: ByteString -> JournalLine
+    decodeLine line = either (const MalformedLine) (fromRight MalformedLine . readLine) (eitherDecodeStrict line)
+
+    readLine :: Value -> Either (Fault ()) JournalLine
+    readLine = objectOf $ \members -> do
+        format <- member "format" integer members
+        if format /= journalFormat then pure (UnknownFormat format) else JournalEntry <$> readRecord members
+
+    readRecord :: Object -> Either (Fault ()) JournalRecord
+    readRecord members = do
+        exactly ["format", "mutant", "suite", "executable", "inputs", "run", "number", "ending", "witness"] members
+        JournalRecord
+            <$> member "mutant" (parsed parseMutantId <=< string) members
+            <*> member "suite" string members
+            <*> member "executable" digest members
+            <*> member "inputs" (objectOf readInputs) members
+            <*> member "run" (fmap RunId . digest) members
+            <*> member "number" (integer >=> positive) members
+            <*> (RunObservation <$> member "ending" (named endingName <=< string) members <*> member "witness" (named witnessName <=< string) members)
+
+    readInputs :: Object -> Either (Fault ()) CampaignInputs
+    readInputs members = do
+        exactly (map inputName [minBound .. maxBound]) members
+        CampaignInputs . Map.fromList <$> traverse (\input -> (input,) <$> member (inputName input) digest members) [minBound .. maxBound]
+
+    exactly :: [Text] -> Object -> Either (Fault ()) ()
+    exactly keys members = unless (Set.fromList (map Key.toText (KeyMap.keys members)) == Set.fromList keys) (Left (formatFault ()))
+
+    digest :: Value -> Either (Fault ()) Digest
+    digest = parsed parseDigest <=< string
+
+    positive :: Int -> Either (Fault ()) Int
+    positive number = if number > 0 then Right number else Left (formatFault ())
+
+    parsed :: (Text -> Either rejection a) -> Text -> Either (Fault ()) a
+    parsed parse = either (const (Left (formatFault ()))) Right . parse
+
+    named :: (Bounded a, Enum a) => (a -> Text) -> Text -> Either (Fault ()) a
+    named name text = maybe (Left (formatFault ())) Right (find ((== text) . name) [minBound .. maxBound])
+
+-- | What a journal gives a campaign.
+type JournalReuse :: Type
+data JournalReuse = JournalReuse
+    { journalKept :: [JournalRecord]
+    -- ^ The newest record of each pair whose inputs, executable, and run still hold, in the journal's order, which the journal keeps.
+    , journalReused :: Map (MutantId, Text) JournalRecord
+    -- ^ Those records by their pair of a mutant and a suite, without the requested mutant's, which the campaign takes instead of runs.
+    , journalChangedInputs :: [CampaignInput]
+    -- ^ The inputs in which the journal's newest record differs from the campaign's.
+    , journalChangedSuites :: [Text]
+    -- ^ When the newest record has the campaign's inputs, each suite whose newest record with those inputs names another executable.
+    }
+    deriving stock (Eq, Show)
+
+{- | What these records give a campaign with these inputs, these executables of its suites, these runs present, and this requested mutant.
+A record holds when it has the campaign's inputs and its suite's executable, and its run is present, so its output files are still there.
+The newest record of a pair is the one that comes last, and the selection of mutants plays no part except that the requested mutant always runs.
+-}
+journalReuse :: CampaignInputs -> Map Text Digest -> Set RunId -> Maybe MutantId -> [JournalRecord] -> JournalReuse
+journalReuse inputs executables present requested records =
+    JournalReuse
+        { journalKept = kept
+        , journalReused = Map.fromList [(pairOf record, record) | record <- kept, Just (recordMutant record) /= requested]
+        , journalChangedInputs = changedInputs
+        , journalChangedSuites = if null changedInputs then changedSuites else []
+        }
+  where
+    pairOf :: JournalRecord -> (MutantId, Text)
+    pairOf record = (recordMutant record, recordSuite record)
+
+    holds :: JournalRecord -> Bool
+    holds record = recordInputs record == inputs && Map.lookup (recordSuite record) executables == Just (recordExecutable record) && Set.member (recordRun record) present
+
+    kept :: [JournalRecord]
+    kept = map snd (sortOn fst (Map.elems (Map.fromList [(pairOf record, (position, record)) | (position, record) <- zip [0 :: Int ..] records, holds record])))
+
+    changedInputs :: [CampaignInput]
+    changedInputs = case reverse records of
+        newest : _ -> differingInputs (recordInputs newest) inputs
+        [] -> []
+
+    changedSuites :: [Text]
+    changedSuites = [suite | (suite, recorded) <- Map.toAscList (Map.fromList [(recordSuite record, recordExecutable record) | record <- records, recordInputs record == inputs]), Just current <- [Map.lookup suite executables], current /= recorded]
