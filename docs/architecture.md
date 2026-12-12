@@ -1491,7 +1491,7 @@ A reused record's output files thus stay where the report names them.
 `--mutant ID` takes no record of its mutant, so it always measures that mutant and journals those runs, and a later campaign takes the newer records.
 Once the mutant phase completes, the campaign writes the journal with exactly the kept records of the journal and of its own appends, when the bytes differ.
 Only then does it remove the earlier runs that no kept record names.
-No stop thus leaves a record that names a removed run, and a stopped campaign leaves every earlier record in place.
+No stop thus leaves a record that names a removed run, and a campaign stopped before its measurement completes leaves every earlier record in place.
 A kept run keeps its whole directory, with its baselines and the directory of a run that ended without a record.
 `--fresh` writes an empty journal before the earlier runs go, so the campaign reuses nothing.
 

@@ -869,6 +869,7 @@ runEntryOfOtherKind = do
     [path | (path, _) <- below, Map.notMember (kept <> drop (length run) path) (worldEntries afterLinked)] @?= []
 
 {- | A first campaign, and then a campaign after a change of the infector executable, as a temporary edit makes, stopped after each of its requests.
+The stopped campaign starts once from the first campaign's journal and once from that journal with a torn last line, which it cuts off before its first run.
 At every stop, every record in the journal names a run that's a directory.
 Until the stopped campaign has journaled all its runs, every record of the first campaign stays, and a campaign with the first executable takes them all and runs no mutant.
 -}
@@ -876,20 +877,28 @@ stoppedUnderOtherInputs :: Assertion
 stoppedUnderOtherInputs = do
     values <- either assertFailure pure fixture
     (first, afterFirst) <- campaign (layoutWorld values) arguments
+    recorded <- case Map.lookup (journalPath root) (worldEntries afterFirst) of
+        Just (RegularFile bytes) -> pure bytes
+        _ -> assertFailure "expected the first campaign's journal"
     let earlier = journalRecords afterFirst
-        edited = withEntry "/work/bin/infector" (Just (RegularFile "edited infector\n")) (nextCampaign 17 afterFirst)
         program = runCampaign ':' arguments
-    total <- either assertFailure pure (requestCount edited program)
-    for_ [0 .. total] $ \stop -> do
-        (_, halted) <- either assertFailure pure (interruptAfter stop edited program)
-        let records = journalRecords halted
-            appended = length [() | Appended _ _ True <- worldLog halted]
-        (stop, [runDirectory root (recordRun record) | record <- records, Map.lookup (runDirectory root (recordRun record)) (worldEntries halted) /= Just Directory]) @?= (stop, [])
-        if all (`elem` records) earlier
-            then do
-                (resumed, afterResumed) <- campaign (withEntry "/work/bin/infector" (Just (RegularFile "infector executable\n")) (nextCampaign 33 halted)) arguments
-                (stop, mutantRuns afterResumed, summaryLine resumed, reportOf afterResumed) @?= (stop, [], summaryLine first, reportOf afterFirst)
-            else (stop, appended) @?= (stop, 3)
+        journals :: [(String, ByteString.ByteString)]
+        journals = [("whole", recorded), ("torn", recorded <> "{\"format\":1,\"mut")]
+    for_ journals $ \(journal, bytes) -> do
+        let edited = withEntry (journalPath root) (Just (RegularFile bytes)) (withEntry "/work/bin/infector" (Just (RegularFile "edited infector\n")) (nextCampaign 17 afterFirst))
+        total <- either assertFailure pure (requestCount edited program)
+        (_, unstopped) <- either assertFailure pure (interruptAfter total edited program)
+        (journal, take 2 (journalEvents unstopped)) @?= (journal, take 2 (RemovedTemporary (journalPath root) : [WroteDurably (journalPath root) recorded True | journal == "torn"] <> [event | event@Appended{} <- journalEvents unstopped]))
+        for_ [0 .. total] $ \stop -> do
+            (_, halted) <- either assertFailure pure (interruptAfter stop edited program)
+            let records = journalRecords halted
+                appended = length [() | Appended _ _ True <- worldLog halted]
+            (journal, stop, [runDirectory root (recordRun record) | record <- records, Map.lookup (runDirectory root (recordRun record)) (worldEntries halted) /= Just Directory]) @?= (journal, stop, [])
+            if all (`elem` records) earlier
+                then do
+                    (resumed, afterResumed) <- campaign (withEntry "/work/bin/infector" (Just (RegularFile "infector executable\n")) (nextCampaign 33 halted)) arguments
+                    (journal, stop, mutantRuns afterResumed, summaryLine resumed, reportOf afterResumed) @?= (journal, stop, [], summaryLine first, reportOf afterFirst)
+                else (journal, stop, appended) @?= (journal, stop, 3)
 
 {- | The project of two suites with poisoned bytes for the infector executable or for the first suite's executable.
 The program digests each executable at once after its read, so the poison ends the program before it asks for the next executable's bytes.
