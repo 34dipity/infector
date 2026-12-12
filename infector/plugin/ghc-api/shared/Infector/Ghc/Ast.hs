@@ -9,7 +9,8 @@ It also visits the condition and branches of an @if@ expression.
 It also descends into the scrutinee and the alternatives of @case@ expressions, @let@ expressions, the bodies of all three lambda variants, and both sections.
 It follows ordinary do blocks and overloaded list expansions and matches each use to a written identifier by name and span.
 It skips every other form without descending into it.
-Each case names its constructor, so a constructor that a later GHC adds stops the compilation until the traversal decides about it.
+Each case names every form of 'TypedForm' or 'RenamedForm'.
+The reading of GHC's syntax into those forms names every constructor, so a constructor that a later GHC adds stops the compilation until the traversal decides about it.
 -}
 module Infector.Ghc.Ast (
     Occurrence (..),
@@ -55,36 +56,18 @@ import GHC.Hs (
     HsExpr (
         ArithSeq,
         ExplicitList,
-        ExplicitSum,
         ExplicitTuple,
         ExprWithTySig,
         HsApp,
         HsAppType,
         HsCase,
         HsDo,
-        HsEmbTy,
-        HsForAll,
-        HsFunArr,
-        HsGetField,
-        HsHole,
-        HsIPVar,
         HsIf,
         HsLam,
         HsLet,
         HsLit,
-        HsMultiIf,
-        HsOverLabel,
         HsOverLit,
         HsPar,
-        HsPragE,
-        HsProc,
-        HsProjection,
-        HsQual,
-        HsStatic,
-        HsTypedBracket,
-        HsTypedSplice,
-        HsUntypedBracket,
-        HsUntypedSplice,
         HsVar,
         NegApp,
         OpApp,
@@ -123,7 +106,6 @@ import GHC.Hs (
     SyntaxExpr,
     SyntaxExprRn (SyntaxExprRn),
     SyntaxExprTc (SyntaxExprTc, syn_expr),
-    XXExprGhcRn (ExpandedThingRn, HsRecSelRn, PopErrCtxt),
     XXExprGhcTc (ConLikeTc, ExpandedThingTc, HsBinTick, HsRecSelTc, HsTick, WrapExpr),
  )
 import GHC.Hs.Syn.Type (hsExprType)
@@ -136,12 +118,16 @@ import GHC.Types.Basic (isGenerated)
 import GHC.Types.Fixity (Fixity (Fixity), FixityDirection (InfixR), compareFixity)
 import GHC.Types.Name (Name, getName, getOccName, nameModule_maybe)
 import GHC.Types.Name.Occurrence (OccName, isDerivedOccName, occNameString)
-import GHC.Types.Name.Reader (WithUserRdr (WithUserRdr))
 import GHC.Types.SourceText (FractionalLit (fl_text), IntegralLit (il_value), SourceText (SourceText))
 import GHC.Types.SrcLoc (BufSpan, GenLocated (L), RealSrcSpan, SrcSpan (RealSrcSpan), unLoc)
 import GHC.Types.Var (Id, varName)
+import Infector.Ghc.ExpressionForm (
+    RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
+    TypedForm (Application, Case, Conditional, Do, Extension, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable),
+ )
 import Infector.Ghc.MethodDeclarations (MethodDeclarations, methodParent)
-import Language.Haskell.Syntax.Extension (XOverLit, dataConCantHappen)
+import Infector.Ghc.Syntax (multiWayIf, renamedForm, rewriteGuardedAlternatives, typedForm, writtenName)
+import Language.Haskell.Syntax.Extension (XOverLit)
 
 -- | A use of an identifier that the traversal reaches.
 type Occurrence :: Type
@@ -194,7 +180,9 @@ booleanOperands declarations = at
     booleanFunction (L _ (HsApp _ headNode _)) = standard headNode
     booleanFunction node = standard node
     standard :: LHsExpr GhcRn -> Bool
-    standard (L _ (HsVar _ (L _ (WithUserRdr _ name)))) = nameModule_maybe name == Just gHC_CLASSES && occNameString (getOccName name) `elem` ["&&", "||"]
+    standard (L _ (HsVar _ (L _ written))) = nameModule_maybe name == Just gHC_CLASSES && occNameString (getOccName name) `elem` ["&&", "||"]
+      where
+        name = writtenName written
     standard (L _ (HsPar _ inner)) = standard inner
     standard _ = False
 
@@ -266,7 +254,7 @@ match visit context (Match extension matchContext patterns right) = Match extens
 
 guardedRightHandSides :: Visitor -> Context -> GRHSs GhcTc (LHsExpr GhcTc) -> TcM (GRHSs GhcTc (LHsExpr GhcTc))
 guardedRightHandSides visit context (GRHSs extension alternatives binds) = do
-    rewrittenAlternatives <- guardedAlternatives visit context alternatives
+    rewrittenAlternatives <- rewriteGuardedAlternatives (guardedAlternatives visit context) alternatives
     rewrittenBinds <- localBinds visit (toList (contextDeclarations context)) binds
     pure $! GRHSs extension rewrittenAlternatives rewrittenBinds
 
@@ -344,62 +332,39 @@ expressionAt visit context node
     here = getLocA node
 
 expressionBody :: Visitor -> Context -> LHsExpr GhcTc -> TcM (LHsExpr GhcTc)
-expressionBody visit context node@(L location body) = case body of
-    HsVar{} -> visitIdentifierOr skip
-    HsOverLabel impossible _ -> dataConCantHappen impossible
-    HsIPVar impossible _ -> dataConCantHappen impossible
-    HsOverLit{} -> skip
-    HsLit{} -> skip
-    HsLam extension variant group -> rebuilt (HsLam extension variant <$!> matchGroup visit context group)
-    HsApp extension applied argument -> rebuilt $ do
+expressionBody visit context node@(L location body) = case typedForm body of
+    Inert -> skip
+    Variable _ -> visitIdentifierOr skip
+    Lambda extension variant group -> rebuilt (HsLam extension variant <$!> matchGroup visit context group)
+    Application extension applied argument -> rebuilt $ do
         rewrittenFunction <- expression visit (applicationContext context applied argument) applied
         rewrittenArgument <- expression visit context argument
         pure $! HsApp extension rewrittenFunction rewrittenArgument
-    HsAppType argument applied syntax -> visitIdentifierOr (rebuilt ((\rewritten -> HsAppType argument rewritten syntax) <$!> expression visit context applied))
-    OpApp impossible _ _ _ -> dataConCantHappen impossible
-    NegApp{} -> skip
-    HsPar extension inner -> rebuilt (HsPar extension <$!> expression visit context inner)
-    SectionL impossible _ _ -> dataConCantHappen impossible
-    SectionR impossible _ _ -> dataConCantHappen impossible
-    ExplicitTuple extension arguments boxity -> rebuilt ((\parts -> ExplicitTuple extension parts boxity) <$!> traverse tupleArgument arguments)
-    ExplicitSum{} -> skip
-    HsCase extension scrutinee group -> rebuilt $ do
+    TypeApplication argument applied syntax -> visitIdentifierOr (rebuilt ((\rewritten -> HsAppType argument rewritten syntax) <$!> expression visit context applied))
+    Parenthesized extension inner -> rebuilt (HsPar extension <$!> expression visit context inner)
+    Tuple extension arguments boxity -> rebuilt ((\parts -> ExplicitTuple extension parts boxity) <$!> traverse tupleArgument arguments)
+    Case extension scrutinee group -> rebuilt $ do
         rewrittenScrutinee <- expression visit context{contextPatternInput = True} scrutinee
         rewrittenGroup <- matchGroup visit context group
         pure $! HsCase extension rewrittenScrutinee rewrittenGroup
-    HsIf extension condition consequent alternative -> rebuilt $ do
+    Conditional extension condition consequent alternative -> rebuilt $ do
         rewrittenCondition <- conditionExpression visit context condition
         rewrittenConsequent <- expression visit context consequent
         rewrittenAlternative <- expression visit context alternative
         pure $! HsIf extension rewrittenCondition rewrittenConsequent rewrittenAlternative
-    HsMultiIf extension alternatives -> rebuilt (HsMultiIf extension <$!> guardedAlternatives visit context alternatives)
-    HsLet extension binds inner -> rebuilt $ do
+    MultiWayIf extension alternatives -> rebuilt (multiWayIf extension <$!> guardedAlternatives visit context alternatives)
+    Let extension binds inner -> rebuilt $ do
         rewrittenBinds <- localBinds visit (toList (contextDeclarations context)) binds
         rewrittenInner <- expression visit context inner
         pure $! HsLet extension rewrittenBinds rewrittenInner
-    HsDo extension flavour qualifiers
+    Do extension flavour qualifiers
         | flavour `elem` [ListComp, MonadComp] -> rebuilt (HsDo extension flavour <$!> located (statements visit (flavour == ListComp) context) qualifiers)
         | otherwise -> skip
-    ExplicitList extension elements -> rebuilt (ExplicitList extension <$!> traverse (expression visit context) elements)
-    RecordCon extension constructor fields -> visitIdentifierOr (rebuilt (RecordCon extension constructor <$!> recordFields fields))
-    RecordUpd impossible _ _ -> dataConCantHappen impossible
-    HsGetField impossible _ _ -> dataConCantHappen impossible
-    HsProjection impossible _ -> dataConCantHappen impossible
-    ExprWithTySig extension inner signature -> rebuilt ((\rewritten -> ExprWithTySig extension rewritten signature) <$!> expression visit context inner)
-    ArithSeq extension conversion terms -> rebuilt (ArithSeq extension conversion <$!> sequenceTerms terms)
-    HsTypedBracket{} -> skip
-    HsUntypedBracket{} -> skip
-    HsTypedSplice{} -> skip
-    HsUntypedSplice impossible _ -> dataConCantHappen impossible
-    HsProc{} -> skip
-    HsStatic{} -> skip
-    HsPragE{} -> skip
-    HsEmbTy impossible _ -> dataConCantHappen impossible
-    HsHole{} -> skip
-    HsForAll impossible _ _ -> dataConCantHappen impossible
-    HsQual impossible _ _ -> dataConCantHappen impossible
-    HsFunArr impossible _ _ _ -> dataConCantHappen impossible
-    XExpr extension -> case extension of
+    List extension elements -> rebuilt (ExplicitList extension <$!> traverse (expression visit context) elements)
+    RecordConstruction extension constructor fields -> visitIdentifierOr (rebuilt (RecordCon extension constructor <$!> recordFields fields))
+    Signature extension inner signature -> rebuilt ((\rewritten -> ExprWithTySig extension rewritten signature) <$!> expression visit context inner)
+    Sequence extension conversion terms -> rebuilt (ArithSeq extension conversion <$!> sequenceTerms terms)
+    Extension extension -> case extension of
         WrapExpr wrapper inner -> visitIdentifierOr (rebuilt (XExpr . WrapExpr wrapper . unLoc <$!> expression visit context (L location inner)))
         ExpandedThingTc original expanded -> case original of
             OrigExpr written@(HsDo _ DoExpr{} _) -> fromWritten written
@@ -505,11 +470,10 @@ writtenUses source visit = visit{visitIdentifier = select, visitCondition = sele
             <> concat (gmapQ locations node)
     uses :: (Data a) => a -> [(RealSrcSpan, Name)]
     uses node = case cast node :: Maybe (LHsExpr GhcRn) of
-        Just expr@(L _ (HsVar _ (L _ (WithUserRdr _ name)))) | RealSrcSpan site _ <- getLocA expr -> [(site, name)]
+        Just expr@(L _ (HsVar _ (L _ occurrence))) | RealSrcSpan site _ <- getLocA expr -> [(site, writtenName occurrence)]
         Just (L _ (RecordCon _ constructor fields))
-            | RealSrcSpan site _ <- getLocA constructor
-            , WithUserRdr _ name <- unLoc constructor ->
-                (site, name) : uses fields
+            | RealSrcSpan site _ <- getLocA constructor ->
+                (site, writtenName (unLoc constructor)) : uses fields
         _ -> concat (gmapQ uses node)
 
 -- | A pun's name belongs to the field label in a source patch.
@@ -525,50 +489,11 @@ updateValues fields = case fields of
 The operator of a right section is the use whose span equals the span of the operator in the original section.
 -}
 expansionContext :: Context -> HsExpr GhcRn -> Maybe Context
-expansionContext context source = case source of
-    OpApp fixity left operator right -> infixContext (Just fixity) Nothing operator [(LeftOperand, left), (RightOperand, right)]
-    SectionL _ left operator -> infixContext Nothing Nothing operator [(LeftOperand, left)]
-    SectionR _ operator right -> infixContext Nothing (Just (getLocA operator)) operator [(RightOperand, right)]
-    HsVar{} -> Nothing
-    HsOverLabel{} -> Nothing
-    HsIPVar{} -> Nothing
-    HsOverLit{} -> Nothing
-    HsLit{} -> Nothing
-    HsLam{} -> Nothing
-    HsApp{} -> Nothing
-    HsAppType{} -> Nothing
-    NegApp{} -> Nothing
-    HsPar{} -> Nothing
-    ExplicitTuple{} -> Nothing
-    ExplicitSum{} -> Nothing
-    HsCase{} -> Nothing
-    HsIf{} -> Nothing
-    HsMultiIf{} -> Nothing
-    HsLet{} -> Nothing
-    HsDo{} -> Nothing
-    ExplicitList{} -> Nothing
-    RecordCon{} -> Nothing
-    RecordUpd{} -> Nothing
-    HsGetField{} -> Nothing
-    HsProjection{} -> Nothing
-    ExprWithTySig{} -> Nothing
-    ArithSeq{} -> Nothing
-    HsTypedBracket{} -> Nothing
-    HsUntypedBracket{} -> Nothing
-    HsTypedSplice{} -> Nothing
-    HsUntypedSplice{} -> Nothing
-    HsProc{} -> Nothing
-    HsStatic{} -> Nothing
-    HsPragE{} -> Nothing
-    HsEmbTy{} -> Nothing
-    HsHole{} -> Nothing
-    HsForAll{} -> Nothing
-    HsQual{} -> Nothing
-    HsFunArr{} -> Nothing
-    XExpr extension -> case extension of
-        ExpandedThingRn{} -> Nothing
-        PopErrCtxt{} -> Nothing
-        HsRecSelRn{} -> Nothing
+expansionContext context source = case renamedForm source of
+    InfixApplication fixity left operator right -> infixContext (Just fixity) Nothing operator [(LeftOperand, left), (RightOperand, right)]
+    LeftSection left operator -> infixContext Nothing Nothing operator [(LeftOperand, left)]
+    RightSection operator right -> infixContext Nothing (Just (getLocA operator)) operator [(RightOperand, right)]
+    NotInfix -> Nothing
   where
     infixContext :: Maybe Fixity -> Maybe SrcSpan -> LHsExpr GhcRn -> [(OperandSide, LHsExpr GhcRn)] -> Maybe Context
     infixContext fixity section operator operands =
@@ -621,7 +546,7 @@ renamedLiteral :: LHsExpr GhcRn -> Maybe Literal
 renamedLiteral = literal (\(OverLitRn rebound _) -> not rebound) standardNegation
   where
     standardNegation :: SyntaxExprRn -> Bool
-    standardNegation (SyntaxExprRn (HsVar _ (L _ (WithUserRdr _ name)))) = name == negateName
+    standardNegation (SyntaxExprRn (HsVar _ (L _ written))) = writtenName written == negateName
     standardNegation _ = False
 
 typedLiteral :: LHsExpr GhcTc -> Maybe Literal
@@ -667,9 +592,9 @@ boundaryOperand occurrence = do
 
 -- | Recover the name's span and the instantiation that turns the identifier into the typed function.
 usedIdentifier :: LHsExpr GhcTc -> Maybe (SrcSpan, HsWrapper, Name)
-usedIdentifier node@(L location body) = case body of
-    HsVar _ identifier -> Just (getLocA node, idHsWrapper, varName (unLoc identifier))
-    XExpr extension -> case extension of
+usedIdentifier node@(L location body) = case typedForm body of
+    Variable identifier -> Just (getLocA node, idHsWrapper, varName identifier)
+    Extension extension -> case extension of
         WrapExpr wrapper inner -> applied wrapper (L location inner)
         ExpandedThingTc{} -> Nothing
         ConLikeTc (RealDataCon constructor) [] [] -> Just (getLocA node, idHsWrapper, getName constructor)
@@ -677,45 +602,22 @@ usedIdentifier node@(L location body) = case body of
         HsTick{} -> Nothing
         HsBinTick{} -> Nothing
         HsRecSelTc{} -> Nothing
-    HsOverLabel{} -> Nothing
-    HsIPVar{} -> Nothing
-    HsOverLit{} -> Nothing
-    HsLit{} -> Nothing
-    HsLam{} -> Nothing
-    HsApp{} -> Nothing
-    HsAppType argument functionNode _ -> applied (WpTyApp argument) functionNode
-    OpApp{} -> Nothing
-    NegApp{} -> Nothing
-    HsPar _ inner -> usedIdentifier inner
-    RecordCon (XExpr (ConLikeTc (RealDataCon constructor) [] [])) name _ -> Just (getLocA name, idHsWrapper, getName constructor)
-    SectionL{} -> Nothing
-    SectionR{} -> Nothing
-    ExplicitTuple{} -> Nothing
-    ExplicitSum{} -> Nothing
-    HsCase{} -> Nothing
-    HsIf{} -> Nothing
-    HsMultiIf{} -> Nothing
-    HsLet{} -> Nothing
-    HsDo{} -> Nothing
-    ExplicitList{} -> Nothing
-    RecordCon{} -> Nothing
-    RecordUpd{} -> Nothing
-    HsGetField{} -> Nothing
-    HsProjection{} -> Nothing
-    ExprWithTySig{} -> Nothing
-    ArithSeq{} -> Nothing
-    HsTypedBracket{} -> Nothing
-    HsUntypedBracket{} -> Nothing
-    HsTypedSplice{} -> Nothing
-    HsUntypedSplice{} -> Nothing
-    HsProc{} -> Nothing
-    HsStatic{} -> Nothing
-    HsPragE{} -> Nothing
-    HsEmbTy{} -> Nothing
-    HsHole{} -> Nothing
-    HsForAll{} -> Nothing
-    HsQual{} -> Nothing
-    HsFunArr{} -> Nothing
+    TypeApplication argument functionNode _ -> applied (WpTyApp argument) functionNode
+    Parenthesized _ inner -> usedIdentifier inner
+    RecordConstruction (XExpr (ConLikeTc (RealDataCon constructor) [] [])) name _ -> Just (getLocA name, idHsWrapper, getName constructor)
+    RecordConstruction{} -> Nothing
+    Inert -> Nothing
+    Lambda{} -> Nothing
+    Application{} -> Nothing
+    Tuple{} -> Nothing
+    Case{} -> Nothing
+    Conditional{} -> Nothing
+    MultiWayIf{} -> Nothing
+    Let{} -> Nothing
+    Do{} -> Nothing
+    List{} -> Nothing
+    Signature{} -> Nothing
+    Sequence{} -> Nothing
   where
     applied outer inner = do
         (site, nested, identifier) <- usedIdentifier inner

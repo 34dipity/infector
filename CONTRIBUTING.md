@@ -47,6 +47,7 @@ The check fails when a direct dependency excludes a newer release in its current
 When updating the compiler or cabal-install, verify the pair with the bundled plugin and regenerate the freeze file with the selected compiler.
 Keep the previous pair reproducible with its own Cabal project file and freeze file.
 Run `mise run test:compatibility` to build and exercise the plugin with GHC 9.14.1, cabal-install 3.16.1.0, and `cabal.project.ghc-9.14.1.freeze`.
+Run `mise run test:plugin-ghc-9.12` to run the plugin's suites with GHC 9.12.4, cabal-install 3.18.2.0, and `cabal.project.ghc-9.12.4.freeze`.
 
 ## Prepare a GitHub release
 

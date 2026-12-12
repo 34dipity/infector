@@ -1,6 +1,6 @@
 {-# LANGUAGE MonadComprehensions #-}
+{-# LANGUAGE ParallelListComp #-}
 {-# LANGUAGE TransformListComp #-}
-
 module Monadic (paired, rows, select) where
 
 import Data.Maybe (maybeToList)

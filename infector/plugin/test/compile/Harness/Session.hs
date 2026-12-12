@@ -48,15 +48,15 @@ import GHC.Data.FastString (unpackFS)
 import GHC.Driver.Env (HscEnv (hsc_plugins))
 import GHC.Driver.Monad (modifySession, pushLogHookM)
 import GHC.Driver.Plugins (Plugin, PluginWithArgs (PluginWithArgs), Plugins (staticPlugins), StaticPlugin (StaticPlugin))
-import GHC.Driver.Session (parseDynamicFlagsCmdLine)
 import GHC.Types.Error (MessageClass (MCDiagnostic, MCDump, MCFatal, MCInfo, MCInteractive, MCOutput), Severity (SevError, SevIgnore, SevWarning), isEmptyMessages)
 import GHC.Types.SrcLoc (SrcSpan (RealSrcSpan, UnhelpfulSpan), noLoc, srcSpanFile, srcSpanStartCol, srcSpanStartLine, unLoc)
 import GHC.Unit.Module.Graph (mgModSummaries)
 import GHC.Unit.Module.Location (ml_hs_file)
 import GHC.Unit.Module.ModSummary (ModSummary (ms_location), msHiFilePath, ms_mod_name)
-import GHC.Utils.Logger (LogAction, LogFlags (log_default_user_context), getLogger)
+import GHC.Utils.Logger (LogAction, LogFlags (log_default_user_context))
 import GHC.Utils.Outputable (defaultSDocContext, ppr, renderWithContext)
 import GHC.Utils.Panic (GhcException)
+import Harness.CommandLineFlags (parseCommandLineFlags)
 import Harness.LibDir (checkedLibDir)
 import Harness.Refusal (HarnessRefusal (MissingFixtures, UnusableFlags))
 import System.Directory (doesDirectoryExist, getCurrentDirectory)
@@ -176,9 +176,8 @@ compileWithFlags extraFlags harness request = withMVar (harnessLock harness) $ \
     captured <- newIORef []
     (loaded, modules) <- runGhc (Just (harnessLibDir harness)) $ do
         pushLogHookM (const (captureInto captured))
-        logger <- getLogger
         initial <- getSessionDynFlags
-        (flags, leftovers, warnings) <- parseDynamicFlagsCmdLine logger initial (map noLoc (sessionFlags request <> extraFlags))
+        (flags, leftovers, warnings) <- parseCommandLineFlags initial (map noLoc (sessionFlags request <> extraFlags))
         unless (null leftovers && isEmptyMessages warnings) $
             liftIO (throwIO (UnusableFlags (map unLoc leftovers) (renderWithContext defaultSDocContext (ppr warnings))))
         void (setSessionDynFlags flags)

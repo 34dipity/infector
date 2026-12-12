@@ -16,6 +16,7 @@ import GHC (moduleNameString)
 import GHC.Driver.Plugins (Plugin (driverPlugin, parsedResultAction, typeCheckResultAction), defaultPlugin)
 import GHC.Unit.Module.ModSummary (ModSummary (ms_hs_hash), ms_mod_name)
 import GHC.Utils.Panic (GhcException (CmdLineError, ProgramError), throwGhcExceptionIO)
+import Harness.CanaryLintError (canaryLintErrorFragments)
 import Harness.LintCanary (lintCanary)
 import Harness.Session (
     CompileRequest (CompileRequest, requestCoreDump, requestOptimisation, requestOutput, requestOutputDirectory, requestPlugin, requestTargets, requestUnitId),
@@ -202,7 +203,7 @@ canaryTest harness =
 {- | Proves that the session's Core Lint runs, with the canary that puts @/@ in place of @+@ and keeps the @Num@ dictionary.
 The session over the activation program with the canary doesn't compile.
 One of its messages is an information message without a location that starts with the header of Core Lint's errors after the desugarer.
-Its text quotes the signature of @/@ in Core Lint's error and shows that @/@ expects a @Fractional@ dictionary and gets a @Num@ one.
+Its text shows that @/@ expects a @Fractional@ dictionary and gets a @Num@ one, in the words of the compiling GHC series.
 With the canary, the smoke fixture, which holds no plus sign, compiles, so the failure needs a rewritten occurrence.
 The activation program compiles in the same test with the product's plugin and its sites mutable.
 -}
@@ -233,9 +234,7 @@ lintCanaryTest harness optimisation =
         diagnosticKind diagnostic == InformationMessage
             && isNothing (diagnosticLocation diagnostic)
             && "*** Core Lint errors : in result of Desugar (before optimization) ***" `isPrefixOf` diagnosticText diagnostic
-            && all
-                (`isInfixOf` diagnosticText diagnostic)
-                ["Application error in expression", "Function type = forall a. Fractional a => a -> a -> a", "exp_arg_ty: Fractional", "arg: $dNum"]
+            && all (`isInfixOf` diagnosticText diagnostic) canaryLintErrorFragments
 
 {- | Proves that a plugin registered with options receives them, and that a 'GhcException' it throws while a module compiles reads as a failed compilation with the exception's message.
 GHC catches such an exception inside 'GHC.load', logs it as an error without a location, and returns 'GHC.Failed'.

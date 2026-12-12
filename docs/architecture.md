@@ -253,11 +253,14 @@ The record [activate one mutant per process through the environment](adr/activat
 
 ### Self-contained synthesis
 
-The synthesized code refers only to entities of the `ghc-internal` package, so user packages need no new dependency.
+The synthesized code refers only to entities of the `ghc-internal` package, and under GHC 9.12 also of `ghc-prim`, so user packages need no new dependency.
 The probe uses `lookupEnv` from `GHC.Internal.System.Environment`, `unsafePerformIO` from `GHC.Internal.IO.Unsafe`, and `writeFile` from `GHC.Internal.System.IO`.
 It uses `bindIO`, `thenIO`, `returnIO`, `eqString`, and `++` from `GHC.Internal.Base`.
-`unpackCString#` from `GHC.Internal.CString` decodes id literals and the two environment variable names.
+`unpackCString#` decodes id literals and the two environment variable names.
+GHC 9.14 defines it in `GHC.Internal.CString`, and GHC 9.12 defines it in `GHC.CString` of `ghc-prim`.
 `ghc-internal` also defines the wired-in constructors for `Maybe`, `Bool`, lists, the unit type, and `Char`, and the `IO` type constructor.
+Under GHC 9.12, `ghc-prim` defines every one but `Maybe`.
+The synthesis takes the wired-in names from GHC's own tables, so the same code serves both series.
 In experiment 2, an instrumented module built with `-hide-all-packages -package base`, and its interface listed only `base` as a package dependency.
 The module `Infector.Ghc.Switch` owns all synthesis, so a small runtime package or a per-module C stub can replace it without touching the traversal.
 The record [synthesize guards without new dependencies](adr/synthesize-guards-without-new-dependencies.md) weighs those replacements.
@@ -829,12 +832,20 @@ With a `Double` NaN operand, all three comparisons return `False`.
 A method's name is also its text in the source and in a manifest.
 The `ghc-api` library exports `mkPlugin` for a single catalog and `mkCatalogPlugin` for a list of catalogs.
 Compiler tests pass their own catalog to `mkPlugin`.
-The `ghc-api` library keeps one source directory per supported GHC series and resolves names with `lookupOrig` and `tcLookupId`.
+The `ghc-api` library resolves names with `lookupOrig` and `tcLookupId`.
 The `integral-division` family resolves the `Integral` methods in `GHC.Internal.Real` and swaps `div` with `mod` and `quot` with `rem`.
 The GHCi examples use a negative dividend to show how each pair rounds the quotient.
 For a dividend of −7 and a divisor of 3, `divMod` returns `(-3,2)` and `quotRem` returns `(-2,-1)` under the [Haskell 2010 Report](https://www.haskell.org/onlinereport/haskell2010/haskellch6.html).
 The prototype of experiment 2 resolved `+`, `-`, `negate`, `/`, `==`, and `<` this way.
-Adding GHC 9.12 or 9.10 means adding another `ghc-api` source directory that passes the same conformance tests.
+
+The `ghc-api` library builds with GHC 9.12 and GHC 9.14 from one tree, as the record [share compiler-facing modules across GHC series](adr/share-compiler-facing-modules-across-ghc-series.md) decides.
+The directory `ghc-api/shared` holds every module that both series compile unchanged.
+A module that differs between the series has one variant in `ghc-api/ghc-9.12` and one in `ghc-api/ghc-9.14`, and a conditional on the compiler's version in the package description selects the directory.
+No module uses conditional compilation.
+The one variant module, `Infector.Ghc.Syntax`, reads GHC's expressions into the forms of `Infector.Ghc.ExpressionForm`, which the traversal in `Infector.Ghc.Ast` matches.
+Each variant names every constructor of GHC's expression type, and the traversal names every form, so a constructor that a later GHC adds stops the compilation.
+The variant also reads the parts that the two series spell differently: a case alternative, an integer literal, the guarded alternatives of a right-hand side, and a renamed name.
+Another series takes one more variant directory beside these and passes the same suites.
 
 The public library defines `plugin` by applying `mkModulePlugin` to `productCatalog` and the plugin identity.
 The product catalog also pairs the two named constructors of a monomorphic enumeration in its defining module.
@@ -879,9 +890,10 @@ Round-trip properties with the shared encoder and the golden manifest keep that 
 The planned locations of the central modules and fixtures appear in the following paths.
 
 ```text
-infector/plugin/ghc-api/ghc-9.14/Infector/Ghc/Ast.hs
-infector/plugin/ghc-api/ghc-9.14/Infector/Ghc/Switch.hs
-infector/plugin/ghc-api/ghc-9.14/Infector/Ghc/Validate.hs
+infector/plugin/ghc-api/shared/Infector/Ghc/Ast.hs
+infector/plugin/ghc-api/shared/Infector/Ghc/Switch.hs
+infector/plugin/ghc-api/shared/Infector/Ghc/CandidateDecision.hs
+infector/plugin/ghc-api/ghc-9.14/Infector/Ghc/Syntax.hs
 infector/src/Infector/Core/Scheduler.hs
 infector/src/Infector/Adapter/Cabal.hs
 infector/src/Infector/Adapter/Process/Posix.hs
@@ -890,7 +902,7 @@ infector/fixtures/e2e/plain/
 
 Fixture projects live under the `fixtures` directory of their package and never under a `test` directory, so the source targets of the repository gates never contain them.
 
-The record [support one compiler release behind a compatibility library](adr/support-one-compiler-release-behind-a-compatibility-library.md) explains the single-series start.
+The record [support one compiler release behind a compatibility library](adr/support-one-compiler-release-behind-a-compatibility-library.md) explains the single-series start, and the record on [shared compiler-facing modules](adr/share-compiler-facing-modules-across-ghc-series.md) refines it for a second series.
 The CLI [resolves the plugin library with the project compiler](adr/resolve-the-plugin-library-with-the-project-compiler.md) so the CLI and project can use different supported patch releases.
 
 ### Planned operator extensions
@@ -1251,6 +1263,8 @@ Both reported values go through `inertText`, as other text from outside infector
 The check comes before the tag, so a cabal-install that reports no tag, such as 3.14, gets the same line.
 A served pair without a tag also stops with status 4, since the tag keys the cache entry.
 With `--plugin-package-db` and `--plugin-unit-id`, the campaign skips the check.
+The plugin's package also builds with GHC 9.12.4, and a campaign under that compiler can name such a build with those two options.
+The bundled plugin still serves only the two pairs of GHC 9.14.
 
 Experiment 3 showed that those dependencies alone don't keep cabal off the network.
 With the normal cabal directory, `--active-repositories=:none` and `--offline` built the plugin with the network blocked.
@@ -2253,6 +2267,10 @@ A temporary edit broke the target branch of each test that passed on its first r
 
 The compile suite runs GHC in-process through the `ghc` library and registers `Infector.Plugin.plugin` as a static plugin.
 Besides `ghc-api`, the compile suite is thus the one component that lists the `ghc` library as a direct dependency.
+Its modules live in `test/compile` and `test/common`, except a module whose text differs between GHC series, which has one variant in `test/compile-ghc-9.12` and one in `test/compile-ghc-9.14`.
+The task `test:plugin-ghc-9.12` runs both suites of the plugin with GHC 9.12.4 and the project file `cabal.project.ghc-9.12.4`.
+The project lists only the plugin's package, because the other packages require `base` 4.22.
+Its freeze file pins the versions of the dependencies.
 Each session gets a fresh output directory and its own unit id, and it compiles fixture modules with `-dcore-lint`, `-dstg-lint`, and `-dcmm-lint` at `-O0` or `-O1`.
 A later session through `compileAgain` compiles as `compile` does, over the output directory and the unit id of one earlier session, so a test can observe GHC's recompilation check.
 Every fixture compiles at both levels in separate sessions.
@@ -2264,10 +2282,13 @@ Each occurrence thus keeps its wrapper with its type arguments and its `Num` dic
 With the canary, the session over the activation program doesn't compile at `-O0` and `-O1`.
 One of its messages is an information message without a location that starts with `*** Core Lint errors : in result of Desugar (before optimization) ***`.
 Its text shows that `/` expected a `Fractional` dictionary and got a `Num` one.
+GHC 9.14 quotes the signature of `/` in that error, and GHC 9.12 names the argument's expected and actual types.
+`Harness.CanaryLintError` thus has one variant for each series.
 With the canary, the smoke fixture, which holds no plus sign, compiles, and the product's plugin compiles the activation program in the same test.
 In an export without `-dcore-lint`, the activation program compiled with the suite's own canary, and both canary cases failed.
 In another export, a canary that threw Lint's header as an error failed both cases too.
 The harness parses the fixture flags with `parseDynamicFlagsCmdLine`, because `parseDynamicFlags` also reads package environment files.
+GHC 9.14 passes the session's logger to that function and GHC 9.12 doesn't, so `Harness.CommandLineFlags` has one variant for each series.
 It refuses leftover arguments and flag warnings.
 A Template Haskell splice in the suite records the library directory of the compiling GHC.
 Before a session starts, the harness refuses to run unless that directory holds `settings` and `package.conf.d/<cProjectUnitId>.conf`.
