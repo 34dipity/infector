@@ -28,7 +28,7 @@ import GHC.Core.Type (Type, funArgTy, mkTyConApp, mkVisFunTyMany, unrestricted)
 import GHC.Core.Utils (exprType)
 import GHC.Data.Bag (unitBag)
 import GHC.Data.FastString (fsLit, unpackFS)
-import GHC.Hs (GhcTc, HsBindLR (VarBind), HsExpr (HsApp, HsIf, HsPar, HsVar, XExpr), LHsBind, LHsExpr, XXExprGhcTc (WrapExpr))
+import GHC.Hs (GhcTc, HsBindLR (VarBind), HsExpr (HsApp, HsIf, HsPar, HsVar), LHsBind, LHsExpr)
 import GHC.Hs.Utils (mkHsWrap)
 import GHC.Iface.Env (lookupOrig, newGlobalBinder)
 import GHC.Parser.Annotation (HasAnnotation, noAnnSrcSpan)
@@ -44,6 +44,7 @@ import GHC.Types.SrcLoc (GenLocated (L), SrcSpan (UnhelpfulSpan), UnhelpfulSpanR
 import GHC.Types.Var (Id)
 import GHC.Unit.Types (Module, ghcInternalUnit, mkModule)
 import Infector.Ghc.Ast (Occurrence (occurrenceNode, occurrenceWrapper))
+import Infector.Ghc.Syntax (wrapExpression)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
 import Language.Haskell.Syntax.Module.Name (mkModuleName)
@@ -247,7 +248,7 @@ embedded binder core = do
     liftIO (evaluate (seqExpr core))
     evidence <- newSysLocalId (fsLit "infector_rhs") manyDataConTy (idType binder)
     let body :: HsExpr GhcTc
-        body = XExpr (WrapExpr (WpLet (EvBinds (unitBag (mkGivenEvBind evidence (EvExpr core))))) (HsVar noExtField (generated evidence)))
+        body = wrapExpression (WpLet (EvBinds (unitBag (mkGivenEvBind evidence (EvExpr core))))) (HsVar noExtField (generated evidence))
     pure $! generated (VarBind noExtField binder (generated body))
 
 -- | The entity with this name in this module of @ghc-internal@.

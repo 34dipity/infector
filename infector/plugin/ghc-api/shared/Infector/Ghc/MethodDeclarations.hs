@@ -1,6 +1,7 @@
 -- | The source declaration that encloses each written class or instance method.
 module Infector.Ghc.MethodDeclarations (MethodDeclarations, methodDeclarations, methodParent) where
 
+import Data.Foldable (toList)
 import Data.Kind (Type)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -22,7 +23,7 @@ methodDeclarations context group =
     Map.fromList
         [ (key, parent)
         | (parent, binds) <- classes <> instances
-        , L _ FunBind{fun_matches = matches} <- binds
+        , L _ FunBind{fun_matches = matches} <- toList binds
         , Just key <- [methodKey matches]
         ]
   where

@@ -9,7 +9,7 @@ It also visits the condition and branches of an @if@ expression.
 It also descends into the scrutinee and the alternatives of @case@ expressions, @let@ expressions, the bodies of all three lambda variants, and both sections.
 It follows ordinary do blocks and overloaded list expansions and matches each use to a written identifier by name and span.
 It skips every other form without descending into it.
-Each case names every form of 'TypedForm' or 'RenamedForm'.
+Each case names every form of 'TypedForm', 'RenamedForm', or 'StatementForm'.
 The reading of GHC's syntax into those forms names every constructor, so a constructor that a later GHC adds stops the compilation until the traversal decides about it.
 -}
 module Infector.Ghc.Ast (
@@ -102,11 +102,11 @@ import GHC.Hs (
     OverLitVal (HsFractional, HsIntegral),
     ParStmtBlock (ParStmtBlock),
     RecFieldsDotDot (unRecFieldsDotDot),
-    StmtLR (BindStmt, BodyStmt, LastStmt, LetStmt, ParStmt, RecStmt, TransStmt, XStmtLR, trS_by, trS_stmts, trS_using),
+    StmtLR (BindStmt, BodyStmt, LastStmt, LetStmt),
     SyntaxExpr,
     SyntaxExprRn (SyntaxExprRn),
     SyntaxExprTc (SyntaxExprTc, syn_expr),
-    XXExprGhcTc (ConLikeTc, ExpandedThingTc, HsBinTick, HsRecSelTc, HsTick, WrapExpr),
+    XXExprGhcTc (ConLikeTc, ExpandedThingTc),
  )
 import GHC.Hs.Syn.Type (hsExprType)
 import GHC.Hs.Utils (CollectFlag (CollNoDictBinders), collectPatBinders)
@@ -115,7 +115,7 @@ import GHC.Parser.Annotation (getLocA, noLocA)
 import GHC.Tc.Types (TcM)
 import GHC.Tc.Types.Evidence (HsWrapper (WpTyApp), idHsWrapper, (<.>))
 import GHC.Types.Basic (isGenerated)
-import GHC.Types.Fixity (Fixity (Fixity), FixityDirection (InfixR), compareFixity)
+import GHC.Types.Fixity (Fixity, FixityDirection (InfixR), compareFixity)
 import GHC.Types.Name (Name, getName, getOccName, nameModule_maybe)
 import GHC.Types.Name.Occurrence (OccName, isDerivedOccName, occNameString)
 import GHC.Types.SourceText (FractionalLit (fl_text), IntegralLit (il_value), SourceText (SourceText))
@@ -123,10 +123,11 @@ import GHC.Types.SrcLoc (BufSpan, GenLocated (L), RealSrcSpan, SrcSpan (RealSrcS
 import GHC.Types.Var (Id, varName)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
-    TypedForm (Application, Case, Conditional, Do, Extension, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable),
+    StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, OpaqueStatement, ParallelStatement, TransformStatement),
+    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
  )
 import Infector.Ghc.MethodDeclarations (MethodDeclarations, methodParent)
-import Infector.Ghc.Syntax (multiWayIf, renamedForm, rewriteGuardedAlternatives, typedForm, writtenName)
+import Infector.Ghc.Syntax (mkFixity, multiWayIf, parallelStatement, renamedForm, rewriteGuardedAlternatives, statementForm, typedForm, wrapExpression, writtenName)
 import Language.Haskell.Syntax.Extension (XOverLit)
 
 -- | A use of an identifier that the traversal reaches.
@@ -287,19 +288,18 @@ statements visit filters context = traverse (located (statement visit filters co
 
 -- | Visit the written expressions in a guard or comprehension statement.
 statement :: Visitor -> Bool -> Context -> StmtLR GhcTc GhcTc (LHsExpr GhcTc) -> TcM (StmtLR GhcTc GhcTc (LHsExpr GhcTc))
-statement visit filters context original = case original of
-    BodyStmt extension condition sequencing guarding -> (\rewritten -> BodyStmt extension rewritten sequencing guarding) <$!> (if filters then conditionExpression else expression) visit context condition
-    LastStmt extension result stripped ret -> (\rewritten -> LastStmt extension rewritten stripped ret) <$!> expression visit context result
-    BindStmt extension pattern_ value -> BindStmt extension pattern_ <$!> expression visit context value
-    LetStmt extension binds -> LetStmt extension <$!> localBinds visit (toList (contextDeclarations context)) binds
-    ParStmt extension blocks mzip bind -> (\rewritten -> ParStmt extension rewritten mzip bind) <$!> traverse parallelBlock blocks
-    TransStmt{trS_stmts = qualifiers, trS_using = using, trS_by = key} -> do
+statement visit filters context original = case statementForm original of
+    BodyStatement extension condition sequencing guarding -> (\rewritten -> BodyStmt extension rewritten sequencing guarding) <$!> (if filters then conditionExpression else expression) visit context condition
+    LastStatement extension result stripped ret -> (\rewritten -> LastStmt extension rewritten stripped ret) <$!> expression visit context result
+    BindStatement extension pattern_ value -> BindStmt extension pattern_ <$!> expression visit context value
+    LetStatement extension binds -> LetStmt extension <$!> localBinds visit (toList (contextDeclarations context)) binds
+    ParallelStatement extension blocks mzip bind -> (\rewritten -> parallelStatement extension rewritten mzip bind) <$!> traverse parallelBlock blocks
+    TransformStatement qualifiers using key rebuild -> do
         rewrittenQualifiers <- statements visit filters context qualifiers
         rewrittenUsing <- expression visit context using
         rewrittenKey <- traverse (expression visit context) key
-        pure $! original{trS_stmts = rewrittenQualifiers, trS_using = rewrittenUsing, trS_by = rewrittenKey}
-    RecStmt{} -> pure original
-    XStmtLR{} -> pure original
+        pure $! rebuild rewrittenQualifiers rewrittenUsing rewrittenKey
+    OpaqueStatement -> pure original
   where
     parallelBlock :: ParStmtBlock GhcTc GhcTc -> TcM (ParStmtBlock GhcTc GhcTc)
     parallelBlock (ParStmtBlock extension qualifiers binders ret) = (\rewritten -> ParStmtBlock extension rewritten binders ret) <$!> statements visit filters context qualifiers
@@ -364,32 +364,28 @@ expressionBody visit context node@(L location body) = case typedForm body of
     RecordConstruction extension constructor fields -> visitIdentifierOr (rebuilt (RecordCon extension constructor <$!> recordFields fields))
     Signature extension inner signature -> rebuilt ((\rewritten -> ExprWithTySig extension rewritten signature) <$!> expression visit context inner)
     Sequence extension conversion terms -> rebuilt (ArithSeq extension conversion <$!> sequenceTerms terms)
-    Extension extension -> case extension of
-        WrapExpr wrapper inner -> visitIdentifierOr (rebuilt (XExpr . WrapExpr wrapper . unLoc <$!> expression visit context (L location inner)))
-        ExpandedThingTc original expanded -> case original of
-            OrigExpr written@(HsDo _ DoExpr{} _) -> fromWritten written
-            OrigExpr written@ExplicitList{} -> fromWritten written
-            OrigExpr (RecordUpd _ record fields)
-                | HsLet ext binds result <- expanded -> do
-                    rewrittenBinds <- mapLocalBinds (updateBinding select) binds
-                    rewrittenResult <- expression select context result
-                    pure $! L location (XExpr (ExpandedThingTc original (HsLet ext rewrittenBinds rewrittenResult)))
-                | otherwise -> enterExpansion select context
-              where
-                select = writtenUses (record : updateValues fields) visit
-            OrigExpr source -> case expansionContext context source of
-                Nothing -> skip
-                Just inner -> enterExpansion visit inner
-            OrigStmt{} -> enterExpansion visit context
-            OrigPat{} -> skip
+    Wrapped wrapper inner -> visitIdentifierOr (rebuilt (wrapExpression wrapper . unLoc <$!> expression visit context (L location inner)))
+    Expansion original expanded -> case original of
+        OrigExpr written@(HsDo _ DoExpr{} _) -> fromWritten written
+        OrigExpr written@ExplicitList{} -> fromWritten written
+        OrigExpr (RecordUpd _ record fields)
+            | HsLet ext binds result <- expanded -> do
+                rewrittenBinds <- mapLocalBinds (updateBinding select) binds
+                rewrittenResult <- expression select context result
+                pure $! L location (XExpr (ExpandedThingTc original (HsLet ext rewrittenBinds rewrittenResult)))
+            | otherwise -> enterExpansion select context
           where
-            fromWritten :: HsExpr GhcRn -> TcM (LHsExpr GhcTc)
-            fromWritten written = enterExpansion (writtenUses written visit) context
-            enterExpansion action inner = rebuilt ((\(L _ rewritten) -> XExpr (ExpandedThingTc original rewritten)) <$!> expression action inner (L location expanded))
-        ConLikeTc{} -> visitIdentifierOr skip
-        HsTick{} -> skip
-        HsBinTick{} -> skip
-        HsRecSelTc{} -> skip
+            select = writtenUses (record : updateValues fields) visit
+        OrigExpr source -> case expansionContext context source of
+            Nothing -> skip
+            Just inner -> enterExpansion visit inner
+        OrigStmt{} -> enterExpansion visit context
+        OrigPat{} -> skip
+      where
+        fromWritten :: HsExpr GhcRn -> TcM (LHsExpr GhcTc)
+        fromWritten written = enterExpansion (writtenUses written visit) context
+        enterExpansion action inner = rebuilt ((\(L _ rewritten) -> XExpr (ExpandedThingTc original rewritten)) <$!> expression action inner (L location expanded))
+    ConstructorUse{} -> visitIdentifierOr skip
   where
     skip :: TcM (LHsExpr GhcTc)
     skip = pure node
@@ -515,7 +511,7 @@ booleanFixityConflicts parentFixity parent (side, L _ (OpApp childFixity _ child
         [parent | not (all (`keepsGrouping` childFixity) booleanFixities)]
             <> [getLocA child | not (all (keepsGrouping fixity) booleanFixities)]
   where
-    booleanFixities = [Fixity 3 InfixR, Fixity 2 InfixR]
+    booleanFixities = [mkFixity 3 InfixR, mkFixity 2 InfixR]
     keepsGrouping outer inner = case side of
         LeftOperand -> compareFixity inner outer == (False, False)
         RightOperand -> compareFixity outer inner == (False, True)
@@ -594,14 +590,10 @@ boundaryOperand occurrence = do
 usedIdentifier :: LHsExpr GhcTc -> Maybe (SrcSpan, HsWrapper, Name)
 usedIdentifier node@(L location body) = case typedForm body of
     Variable identifier -> Just (getLocA node, idHsWrapper, varName identifier)
-    Extension extension -> case extension of
-        WrapExpr wrapper inner -> applied wrapper (L location inner)
-        ExpandedThingTc{} -> Nothing
-        ConLikeTc (RealDataCon constructor) [] [] -> Just (getLocA node, idHsWrapper, getName constructor)
-        ConLikeTc{} -> Nothing
-        HsTick{} -> Nothing
-        HsBinTick{} -> Nothing
-        HsRecSelTc{} -> Nothing
+    Wrapped wrapper inner -> applied wrapper (L location inner)
+    Expansion{} -> Nothing
+    ConstructorUse (RealDataCon constructor) [] [] -> Just (getLocA node, idHsWrapper, getName constructor)
+    ConstructorUse{} -> Nothing
     TypeApplication argument functionNode _ -> applied (WpTyApp argument) functionNode
     Parenthesized _ inner -> usedIdentifier inner
     RecordConstruction (XExpr (ConLikeTc (RealDataCon constructor) [] [])) name _ -> Just (getLocA name, idHsWrapper, getName constructor)

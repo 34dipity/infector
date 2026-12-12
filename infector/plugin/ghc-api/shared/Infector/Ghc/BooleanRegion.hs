@@ -30,7 +30,7 @@ import GHC.Driver.DynFlags (DynFlags, targetPlatform, ways)
 import GHC.Driver.Env (HscEnv (hsc_plugins), hsc_units)
 import GHC.Driver.Plugins (Plugins (externalPlugins, loadedPlugins, staticPlugins))
 import GHC.Driver.Session (GeneralFlag (Opt_EnableRewriteRules, Opt_Hpc, Opt_InsertBreakpoints), gopt)
-import GHC.Hs (AbsBinds (abs_ev_vars), ExprLStmt, GRHS (GRHS), GhcTc, HsExpr (HsApp, HsCase, HsIf, HsLit, HsOverLit, HsPar, HsVar, NegApp, OpApp, XExpr), HsLit (HsChar, HsInt), HsOverLit (OverLit), HsThingRn (OrigExpr), LGRHS, LHsExpr, LMatch, MatchGroup (MG), OverLitTc (OverLitTc), StmtLR (BodyStmt), SyntaxExprTc (SyntaxExprTc), XXExprGhcTc (ConLikeTc, ExpandedThingTc, WrapExpr))
+import GHC.Hs (AbsBinds (abs_ev_vars), ExprLStmt, GRHS (GRHS), GhcTc, HsExpr (HsApp, HsCase, HsIf, HsLit, HsOverLit, HsPar, HsVar, NegApp, OpApp, XExpr), HsLit (HsChar, HsInt), HsOverLit (OverLit), HsThingRn (OrigExpr), LGRHS, LHsExpr, LMatch, MatchGroup (MG), OverLitTc (OverLitTc), StmtLR (BodyStmt), SyntaxExprTc (SyntaxExprTc), XXExprGhcTc (ConLikeTc, ExpandedThingTc))
 import GHC.Parser.Annotation (getLocA, noLocA)
 import GHC.Platform (platformWordSizeInBytes)
 import GHC.Platform.Ways (Way (WayProf), hasWay)
@@ -46,8 +46,9 @@ import GHC.Unit.Info (PackageName (PackageName))
 import GHC.Unit.Module.Deps (ImportAvails (imp_mods, imp_orphs))
 import GHC.Unit.State (lookupPackageName)
 import GHC.Unit.Types (Module, ghcInternalUnit, moduleUnit, toUnitId, unitIdString)
+import Infector.Ghc.ExpressionForm (TypedForm (Wrapped))
 import Infector.Ghc.Switch (switchPosition)
-import Infector.Ghc.Syntax (constructorArm, integerLiteral)
+import Infector.Ghc.Syntax (constructorArm, importedModules, integerLiteral, typedForm)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, PeerProof), RuleScope (RuleScope), provesPair)
 import Infector.Protocol.MutantIdentity (MutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
@@ -64,7 +65,7 @@ ruleScope :: DynFlags -> HscEnv -> TcGblEnv -> Maybe RuleScope
 ruleScope flags compiler env = do
     guard (not (any (`gopt` flags) [Opt_Hpc, Opt_InsertBreakpoints] || hasWay (ways flags) WayProf))
     guard (length (staticPlugins plugins) + length (externalPlugins plugins) + length (loadedPlugins plugins) == 1)
-    let units = Set.toAscList (Set.fromList [Text.pack (unitIdString (toUnitId (moduleUnit m))) | m <- Map.keys (imp_mods imports) <> imp_orphs imports, not (standardModule m)])
+    let units = Set.toAscList (Set.fromList [Text.pack (unitIdString (toUnitId (moduleUnit m))) | m <- importedModules (imp_mods imports) <> imp_orphs imports, not (standardModule m)])
     pure (RuleScope (not (gopt Opt_EnableRewriteRules flags)) (if null (tcg_rules env) then Just units else Nothing))
   where
     imports = tcg_imports env
@@ -161,8 +162,8 @@ project guards active = argument
     argument = application guards active form
     form args syntax = case syntax of
         HsIf _ predicate yes no | null args -> Symbol '?' : concatMap argument [predicate, yes, no]
-        XExpr (WrapExpr (WpTyApp ty) (HsVar _ binder))
-            | [arg] <- args, getLocA binder == generatedSrcSpan, eqType ty boolTy, standard gHC_INTERNAL_BASE "id" (varName (unLoc binder)) -> argument arg
+        XExpr _
+            | Wrapped (WpTyApp ty) (HsVar _ binder) <- typedForm syntax, [arg] <- args, getLocA binder == generatedSrcSpan, eqType ty boolTy, standard gHC_INTERNAL_BASE "id" (varName (unLoc binder)) -> argument arg
         HsVar _ binder ->
             let identifier = unLoc binder
                 name = varName identifier
@@ -249,8 +250,9 @@ projectInteger aliases guards active = argument
             [Constant n]
     literal _ = [Unsupported]
     method :: HsExpr GhcTc -> Maybe Name
-    method (XExpr (WrapExpr (WpCompose (WpEvApp (EvExpr (Var evidence))) (WpTyApp ty)) (HsVar _ binder)))
-        | eqType ty integerTy
+    method expression
+        | Wrapped (WpCompose (WpEvApp (EvExpr (Var evidence))) (WpTyApp ty)) (HsVar _ binder) <- typedForm expression
+        , eqType ty integerTy
         , let name = varName (unLoc binder)
         , Just dictionary <- resolve Set.empty (varName evidence)
         , (nameModule_maybe name == Just gHC_INTERNAL_NUM && standard gHC_INTERNAL_NUM "$fNumInteger" dictionary)
@@ -385,8 +387,12 @@ projectTyped (ScalarEvidence aliases modulus) guards active = argument
             | standard gHC_CLASSES "&&" (varName identifier) -> Symbol '&' : argument left <> argument right
             | standard gHC_CLASSES "||" (varName identifier) -> Symbol '|' : argument left <> argument right
         ([x], HsVar _ (L _ identifier)) | standard gHC_CLASSES "not" (varName identifier) -> Symbol '!' : argument x
-        ([x], XExpr (WrapExpr (WpTyApp ty) (HsVar _ binder)))
-            | getLocA binder == generatedSrcSpan, eqType ty boolTy, standard gHC_INTERNAL_BASE "id" (varName (unLoc binder)) -> argument x
+        ([x], XExpr _)
+            | Wrapped (WpTyApp ty) (HsVar _ binder) <- typedForm syntax
+            , getLocA binder == generatedSrcSpan
+            , eqType ty boolTy
+            , standard gHC_INTERNAL_BASE "id" (varName (unLoc binder)) ->
+                argument x
         ([], HsVar _ (L _ identifier))
             | identifier == trueDataConId || standard gHC_INTERNAL_BASE "otherwise" name -> [Symbol 't']
             | identifier == falseDataConId -> [Symbol 'f']
@@ -404,7 +410,7 @@ projectTyped (ScalarEvidence aliases modulus) guards active = argument
         ([], HsOverLit _ (OverLit (OverLitTc False witness ty) _))
             | eqType ty intTy || eqType ty wordTy
             , HsApp _ conversion value <- witness
-            , XExpr (WrapExpr (WpCompose (WpEvApp (EvExpr (Var ev))) (WpTyApp actual)) (HsVar _ binder)) <- unLoc conversion
+            , Wrapped (WpCompose (WpEvApp (EvExpr (Var ev))) (WpTyApp actual)) (HsVar _ binder) <- typedForm (unLoc conversion)
             , eqType actual ty
             , varName (unLoc binder) == fromIntegerName
             , Just dict <- resolve Set.empty (varName ev)
@@ -422,18 +428,19 @@ projectTyped (ScalarEvidence aliases modulus) guards active = argument
         half = modulus `div` 2
     numeric syntax = projectInteger aliases guards active (noLocA syntax)
     method :: HsExpr GhcTc -> Maybe Char
-    method (XExpr (WrapExpr (WpCompose (WpEvApp (EvExpr (Var ev))) (WpTyApp ty)) (HsVar _ binder))) = do
-        let name = varName (unLoc binder)
-            string = occNameString (getOccName name)
-        (cls, symbol) <- lookup string [("<", ("Ord", '<')), ("<=", ("Ord", 'l')), (">", ("Ord", '>')), (">=", ("Ord", 'g')), ("==", ("Eq", '=')), ("/=", ("Eq", '/')), ("compare", ("Ord", 'c')), ("+", ("Num", '+')), ("-", ("Num", '-'))]
-        -- GHC names the module that defines the instances of Integer, which GHC 9.12 compiles in ghc-bignum and GHC 9.14 in ghc-internal.
-        (instanceType, defining) <- lookup True [(eqType ty t, (n, m)) | (t, n, m) <- [(integerTy, "Integer", gHC_INTERNAL_NUM_INTEGER), (intTy, "Int", gHC_CLASSES), (wordTy, "Word", gHC_CLASSES), (charTy, "Char", gHC_CLASSES)]]
-        let arithmetic = cls == "Num"
-        guard (not arithmetic || eqType ty integerTy)
-        guard (standard (if arithmetic then gHC_INTERNAL_NUM else gHC_CLASSES) string name)
-        dict <- resolve Set.empty (varName ev)
-        guard (standard (if arithmetic then gHC_INTERNAL_NUM else defining) ("$f" <> cls <> instanceType) dict)
-        pure symbol
+    method expression
+        | Wrapped (WpCompose (WpEvApp (EvExpr (Var ev))) (WpTyApp ty)) (HsVar _ binder) <- typedForm expression = do
+            let name = varName (unLoc binder)
+                string = occNameString (getOccName name)
+            (cls, symbol) <- lookup string [("<", ("Ord", '<')), ("<=", ("Ord", 'l')), (">", ("Ord", '>')), (">=", ("Ord", 'g')), ("==", ("Eq", '=')), ("/=", ("Eq", '/')), ("compare", ("Ord", 'c')), ("+", ("Num", '+')), ("-", ("Num", '-'))]
+            -- GHC names the module that defines the instances of Integer, which GHC 9.12 compiles in ghc-bignum and GHC 9.14 in ghc-internal.
+            (instanceType, defining) <- lookup True [(eqType ty t, (n, m)) | (t, n, m) <- [(integerTy, "Integer", gHC_INTERNAL_NUM_INTEGER), (intTy, "Int", gHC_CLASSES), (wordTy, "Word", gHC_CLASSES), (charTy, "Char", gHC_CLASSES)]]
+            let arithmetic = cls == "Num"
+            guard (not arithmetic || eqType ty integerTy)
+            guard (standard (if arithmetic then gHC_INTERNAL_NUM else gHC_CLASSES) string name)
+            dict <- resolve Set.empty (varName ev)
+            guard (standard (if arithmetic then gHC_INTERNAL_NUM else defining) ("$f" <> cls <> instanceType) dict)
+            pure symbol
     method _ = Nothing
     resolve visited name
         | Set.member name visited = Nothing
