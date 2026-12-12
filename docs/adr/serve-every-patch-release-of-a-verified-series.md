@@ -7,9 +7,9 @@ date: 2026-12-12
 
 ## Context
 
-The CLI served two exact pairs of GHC and cabal-install and refused every other toolchain.
+The CLI served only the two tested toolchains that [Resolve the plugin library with the project compiler](resolve-the-plugin-library-with-the-project-compiler.md) allowed.
 GHC 9.14.2 with cabal-install 3.16.1.0 got no campaign, though crossed pairs gave equal reports.
-The CLI reads cabal-install's plan and package databases, so an unverified series can change what it reads.
+The CLI reads cabal-install's plan and package databases, which an unverified series can change.
 
 ## Decision
 

@@ -172,7 +172,7 @@ projectTests =
                 description <- Bytes.readFile package
                 let configure :: Bytes.ByteString -> [Bytes.ByteString]
                     configure "library" = ["flag alternate", "  default: False", "  manual: True", "", "library"]
-                    configure "  hs-source-dirs: src" = ["  if flag(alternate) && impl(ghc >= 9.14) && !os(windows)", "    hs-source-dirs: alternate", "  else", "    hs-source-dirs: src"]
+                    configure "  hs-source-dirs: src" = ["  if flag(alternate) && impl(ghc >= 9) && !os(windows)", "    hs-source-dirs: alternate", "  else", "    hs-source-dirs: src"]
                     configure line = [line]
                 Bytes.writeFile package (Bytes.unlines (concatMap configure (Bytes.lines description)))
                 check "src"
