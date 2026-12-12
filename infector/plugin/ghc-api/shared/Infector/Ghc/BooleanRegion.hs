@@ -70,7 +70,7 @@ ruleScope flags compiler env = do
   where
     imports = tcg_imports env
     plugins = hsc_plugins compiler
-    -- GHC 9.12 compiles a few standard modules in @ghc-prim@ and @ghc-bignum@, which GHC 9.14 merged into @ghc-internal@ and @base@.
+    -- GHC 9.10 and 9.12 compile a few standard modules in @ghc-prim@ and @ghc-bignum@, which GHC 9.14 merged into @ghc-internal@ and @base@.
     standardUnits = mapMaybe (lookupPackageName (hsc_units compiler) . PackageName . fsLit) ["base", "ghc-prim", "ghc-bignum"]
     standardModule m = moduleUnit m == ghcInternalUnit || toUnitId (moduleUnit m) `elem` standardUnits
 
@@ -433,7 +433,7 @@ projectTyped (ScalarEvidence aliases modulus) guards active = argument
             let name = varName (unLoc binder)
                 string = occNameString (getOccName name)
             (cls, symbol) <- lookup string [("<", ("Ord", '<')), ("<=", ("Ord", 'l')), (">", ("Ord", '>')), (">=", ("Ord", 'g')), ("==", ("Eq", '=')), ("/=", ("Eq", '/')), ("compare", ("Ord", 'c')), ("+", ("Num", '+')), ("-", ("Num", '-'))]
-            -- GHC names the module that defines the instances of Integer, which GHC 9.12 compiles in ghc-bignum and GHC 9.14 in ghc-internal.
+            -- GHC names the module that defines the instances of Integer, which GHC 9.10 and 9.12 compile in ghc-bignum and GHC 9.14 in ghc-internal.
             (instanceType, defining) <- lookup True [(eqType ty t, (n, m)) | (t, n, m) <- [(integerTy, "Integer", gHC_INTERNAL_NUM_INTEGER), (intTy, "Int", gHC_CLASSES), (wordTy, "Word", gHC_CLASSES), (charTy, "Char", gHC_CLASSES)]]
             let arithmetic = cls == "Num"
             guard (not arithmetic || eqType ty integerTy)

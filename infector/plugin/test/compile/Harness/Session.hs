@@ -33,12 +33,10 @@ import Data.Kind (Type)
 import Data.Text (Text)
 import Data.Text.Encoding (decodeUtf8Lenient)
 import GHC (
-    LoadHowMuch (LoadAllTargets),
     SuccessFlag (Failed, Succeeded),
     getModuleGraph,
     getSessionDynFlags,
     guessTarget,
-    load,
     moduleNameString,
     runGhc,
     setSessionDynFlags,
@@ -47,7 +45,7 @@ import GHC (
 import GHC.Data.FastString (unpackFS)
 import GHC.Driver.Env (HscEnv (hsc_plugins))
 import GHC.Driver.Monad (modifySession, pushLogHookM)
-import GHC.Driver.Plugins (Plugin, PluginWithArgs (PluginWithArgs), Plugins (staticPlugins), StaticPlugin (StaticPlugin))
+import GHC.Driver.Plugins (Plugin, PluginWithArgs (PluginWithArgs), Plugins (staticPlugins), StaticPlugin)
 import GHC.Types.Error (MessageClass (MCDiagnostic, MCDump, MCFatal, MCInfo, MCInteractive, MCOutput), Severity (SevError, SevIgnore, SevWarning), isEmptyMessages)
 import GHC.Types.SrcLoc (SrcSpan (RealSrcSpan, UnhelpfulSpan), noLoc, srcSpanFile, srcSpanStartCol, srcSpanStartLine, unLoc)
 import GHC.Unit.Module.Graph (mgModSummaries)
@@ -59,6 +57,7 @@ import GHC.Utils.Panic (GhcException)
 import Harness.CommandLineFlags (parseCommandLineFlags)
 import Harness.LibDir (checkedLibDir)
 import Harness.Refusal (HarnessRefusal (MissingFixtures, UnusableFlags))
+import Harness.StaticPlugins (loadTargets, staticPlugin)
 import System.Directory (doesDirectoryExist, getCurrentDirectory)
 import System.FilePath (replaceExtension, (</>))
 
@@ -183,7 +182,7 @@ compileWithFlags extraFlags harness request = withMVar (harnessLock harness) $ \
         void (setSessionDynFlags flags)
         modifySession $ \env -> env{hsc_plugins = (hsc_plugins env){staticPlugins = staticPluginsOf (requestPlugin request)}}
         setTargets =<< traverse (\path -> guessTarget path Nothing Nothing) (requestTargets request)
-        loaded <- try @_ @GhcException (load LoadAllTargets)
+        loaded <- try @_ @GhcException loadTargets
         graph <- getModuleGraph
         pure (loaded, map compiledModule (mgModSummaries graph))
     diagnostics <- reverse <$> readIORef captured
@@ -199,7 +198,7 @@ compileAgain = compile
 -- | GHC's static plugins for a session, in the order in which GHC runs their actions.
 staticPluginsOf :: PluginUse -> [StaticPlugin]
 staticPluginsOf use =
-    [ StaticPlugin argued False
+    [ staticPlugin argued
     | argued <- case use of
         WithoutPlugin -> []
         WithPlugin plugin options -> [PluginWithArgs plugin options]

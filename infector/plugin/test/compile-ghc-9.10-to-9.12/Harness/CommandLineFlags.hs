@@ -1,4 +1,4 @@
--- | GHC's parse of command-line flags in a session, which GHC 9.12 reports without the session's logger.
+-- | GHC's parse of command-line flags in a session, which GHC 9.10 and 9.12 report without the session's logger.
 module Harness.CommandLineFlags (parseCommandLineFlags) where
 
 import GHC (Ghc)

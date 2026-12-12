@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The names of primitives in the simplified Core that GHC 9.12 prints, which @ghc-prim@ defines.
+-- | The names of primitives in the simplified Core that GHC 9.10 and 9.12 print, which @ghc-prim@ defines.
 module PrimitiveNames (primitiveDuplication, stringDecoding) where
 
 import Data.Text (Text)

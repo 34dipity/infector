@@ -1,4 +1,4 @@
-{- | The syntax that GHC 9.12 spells differently from GHC 9.14, read into the forms and values that the shared modules match on.
+{- | The syntax that GHC 9.12 spells differently from GHC 9.10 or GHC 9.14, read into the forms and values that the shared modules match on.
 Each case over an expression or a statement names every constructor, so a constructor that a later GHC adds stops the compilation until this module decides about it.
 -}
 module Infector.Ghc.Syntax (

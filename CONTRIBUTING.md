@@ -51,6 +51,7 @@ Run `mise run test:plugin-ghc-9.12` to run the plugin's suites with GHC 9.12.4, 
 Run `mise run test:compatibility-ghc-9.12` to build the CLI with GHC 9.12.4 and run its unit and contract suites.
 The task then runs campaigns through that build and through a build with GHC 9.12.1, cabal-install 3.16.1.0, and `cabal.project.ghc-9.12.1.freeze`.
 Run `mise run test:distribution-ghc-9.12` to install the CLI from its source archive with GHC 9.12.4 and run a campaign with it.
+Run `mise run test:plugin-ghc-9.10` to run the plugin's suites with GHC 9.10.3, cabal-install 3.18.2.0, and `cabal.project.ghc-9.10.3.freeze`.
 
 ## Prepare a GitHub release
 
