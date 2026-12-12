@@ -68,7 +68,7 @@ import Infector.Core.CampaignFailure (
         UnwritableFile
     ),
  )
-import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request)
+import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request, temporaryPath)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (EmptyValue, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
@@ -165,6 +165,7 @@ campaignScenarioTests =
             , testCase "matches a bin-file that links to the executable that cabal started, which no lexical rule can do" linkedBinFile
             , testCase "ends a campaign whose capture names a relative executable with that failure, before any canonical path after cabal" relativeExecutable
             , testCase "writes once to two targets of one path after the join with the root, and twice to two paths of one file" samePathTargets
+            , testCase "removes the temporary file or link that an earlier write of a report left, and leaves the link's target alone" staleReportTemporary
             ]
         , testGroup
             "two suites"
@@ -1384,6 +1385,18 @@ samePathTargets = do
     [path | Wrote path _ _ <- worldLog joined, path == root </> "report.json"] @?= [root </> "report.json"]
     (_, twice) <- campaign (withEntry "/work/linked" (Just (SymbolicLink "/work")) (layoutWorld values)) (reportingTo ["/work/report.json", linked])
     [(path, bytes) | Wrote path bytes _ <- reverse (worldLog twice), path `elem` ["/work/report.json", linked]] @?= [("/work/report.json", report), (linked, report)]
+
+{- | A report target beside the temporary file that an earlier write left, once a regular file and once a link to a file elsewhere.
+The write removes the temporary file, leaves the link's target alone, and gives the report its bytes.
+-}
+staleReportTemporary :: Assertion
+staleReportTemporary = do
+    values <- either assertFailure pure fixture
+    let stale = temporaryPath "/work/report.json"
+        elsewhere = "/work/elsewhere" :: FilePath
+    afters <- traverse (\entry -> snd <$> campaign (withEntry elsewhere (Just (RegularFile "elsewhere")) (withEntry stale (Just entry) (layoutWorld values))) arguments) [RegularFile "{\"format\"", SymbolicLink elsewhere]
+    [(reportOf after, Map.lookup stale (worldEntries after), Map.lookup elsewhere (worldEntries after)) | after <- afters]
+        @?= replicate 2 (Just (RegularFile (expectedReport values)), Nothing, Just (RegularFile "elsewhere"))
 
 -- | The default command line with these report targets in place of its own.
 reportingTo :: [FilePath] -> [String]

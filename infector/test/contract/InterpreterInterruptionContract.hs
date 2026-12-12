@@ -23,16 +23,17 @@ import GHC.Clock (getMonotonicTime)
 import Infector.Adapter.CampaignInterpreter (interpretProjectWithin, performWithin)
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, endChildren, interruptIfRecorded, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
-import Infector.Core.CampaignProgram (Step (InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
+import Infector.Core.CampaignProgram (Program, Step (InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
-import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited, signalNumber, waited)
+import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
 import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
 import InterpreterTree (withBase)
 import ProcessLock (exclusively)
 import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
-import System.Directory (createDirectory, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
+import System.Directory (createDirectory, doesPathExist, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (<.>), (</>))
+import System.Info (os)
 import System.Process (proc)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, testCase, (@?=))
@@ -54,6 +55,7 @@ interpreterInterruptionTests =
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
         , testCase "takes a signal less than a second after the first or before its reading as the same interruption, and one a second after it as the second signal" deliveryWindow
         , testCase "answers a child that SIGTERM ended with the signal that the record gets within a twentieth of a second, and a child that SIGKILL ended at once" lateRecord
+        , testCase "keeps the signal of a program that ran below a linked plugin library when the link's temporary directory can't go" linkedLibrary
         ]
 
 -- | A waiting request, whose answer the cases inspect only for its signal.
@@ -343,3 +345,38 @@ lateRecord = withBase $ \base -> exclusively $ do
 -- | The platform's numbers of the signals equal the numbers that the core reports in an exit status.
 signalNumbers :: Assertion
 signalNumbers = map (fromIntegral . platformSignal) [minBound .. maxBound] @?= map signalNumber [minBound .. maxBound :: InterruptingSignal]
+
+{- | A registered plugin library in a directory whose name holds a semicolon, which the interpreter links below a temporary directory for the rest of the program.
+The program then runs a suite that notes the linked path and blocks.
+The test takes the write permission from the temporary directory, so its removal fails, and the record ends the suite's wait.
+The program's answer still names the signal, and the test then removes the temporary directory itself.
+-}
+linkedLibrary :: Assertion
+linkedLibrary = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> exclusively $ do
+    let compiler = base </> "ghc"
+        library = base </> "lib;plugin"
+        suite = base </> "suite"
+        noted = base </> "linked"
+        location = PluginLocation (base </> "db") (UnitId "infector-plugin-0-inplace")
+        program :: Waited (Either Text.Text FilePath) -> Program (Maybe InterruptingSignal)
+        program linked = case linked of
+            Answered (Right path) -> waited Just (const Nothing) <$> request (RunSuite (SuiteRun suite [path] base Map.empty (base </> "trace")) (base </> "stdout") (base </> "stderr") id)
+            _ -> pure Nothing
+    createDirectory library
+    ByteString.writeFile (library </> "libHSinfector-plugin-0-inplace-ghc9.14.2" <.> (if os == "darwin" then "dylib" else "so")) ""
+    standIn compiler [infoOutput base]
+    standIn (base </> "ghc-pkg") ["printf '%s\\n' " <> quoted (unlines ["name: infector-plugin", "version: 0", "id: infector-plugin-0-inplace", "key: infector-plugin-0-inplace", "dynamic-library-dirs: " <> library, "hs-libraries: HSinfector-plugin-0-inplace"])]
+    standIn suite (("printf '%s\\n' \"$1\" > " <> quoted noted) : blockingLines "suite" pipes)
+    supervisor <- newSupervisor
+    temporary <- newEmptyMVar
+    let interrupt = do
+            directory <- takeDirectory . takeDirectory . takeWhile (/= '\n') <$> readFile noted
+            putMVar temporary directory
+            setPermissions directory . setOwnerWritable False =<< getPermissions directory
+            void (recordSignal supervisor Interrupt)
+        answer = either (Left . Text.unpack) (Right . waited Just id) <$> interpretProjectWithin supervisor (request (RegisteredPluginLibrary base compiler location id) >>= program)
+    (line, result, _, _) <- blockedWait answer pipes interrupt
+    directory <- takeMVar temporary
+    setPermissions directory . setOwnerWritable True =<< getPermissions directory
+    removeDirectoryRecursive directory
+    (line, result) @?= (Just "suite", Right (Just Interrupt))

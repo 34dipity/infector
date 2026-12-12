@@ -1454,6 +1454,8 @@ That's the case of a suite that alone got `SIGTERM`, for example.
 The core decides that from the signal that the interpreter's `DeadlineRunEnding` names, so the next campaign runs that mutant's suite again.
 A request that doesn't wait never looks at the record, so it completes, and the next request that waits answers at once.
 A failed cleanup of the plugin's unfinished provision never replaces the interruption that ended it.
+A plugin library whose path holds a semicolon gets a link in a temporary directory, and the rest of the program runs below that link.
+A failed removal of that directory ends the program with the request's line, but not once the record holds a signal.
 The supervisor signals a group only before it reaps the group's leader, so the group's id can't belong to another group yet.
 Every child leads a group of its own, so a signal to infector's group reaches infector alone.
 Cabal leads a session of its own, so it has no controlling terminal, and a terminal's signals and job control never reach it or its compilers.
@@ -2166,7 +2168,8 @@ After a second signal one second after the note, infector ends by the second sig
 A Git stand-in leaves a process of another group holding its output, and infector still ends at the first signal.
 A plugin's build whose unfinished attempt resists its removal still ends by the signal that interrupted it.
 Other runs pin a hang-up and a termination signal that infector started with ignored, and a campaign that started with `SIGCHLD` ignored.
-That last run fails without the reset only on Linux, since macOS gives an ignored `SIGCHLD` its default action at the exec.
+On macOS that run passed without the reset as well, since macOS gives an ignored `SIGCHLD` its default action at the exec.
+Only a run on Linux can thus show the reset.
 The contract of the supervisor pins the same three endings with a grace of its own, and a suite whose group ignores `SIGTERM` still ends at once.
 On a clock that the test sets, it also pins the second that makes a signal the same interruption and the twentieth of a second of a late record.
 A process outside a compiler's group may hold the compiler's output, and the contract pins that the wait still ends at the record.

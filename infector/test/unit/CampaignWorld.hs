@@ -304,9 +304,11 @@ answer world step = case step of
         pure (next, logged (RemovedRuns directory names) (foldl (\state name -> removeBelow (directory </> name) state) world names))
     WriteFileAtomically path bytes continue -> do
         requireDirectory world ("write " <> path <> " into") (parentOf path)
+        -- The write first removes a temporary file that an earlier write left, and its own goes as well, since a failure removes it and a rename moves it.
+        let cleared = removeBelow (temporaryPath path) world
         if Set.member path (worldUnwritable world) || Map.lookup path (worldEntries world) == Just Directory
-            then pure (continue False, logged (Wrote path bytes False) world)
-            else pure (continue True, logged (Wrote path bytes True) (insert path (RegularFile bytes) world))
+            then pure (continue False, logged (Wrote path bytes False) cleared)
+            else pure (continue True, logged (Wrote path bytes True) (insert path (RegularFile bytes) cleared))
     WriteFileDurably path bytes continue -> do
         requireDirectory world ("write " <> path <> " into") (parentOf path)
         -- The temporary file goes in either case, since a failure removes it and a rename moves it.

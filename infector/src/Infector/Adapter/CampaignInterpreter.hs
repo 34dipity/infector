@@ -36,7 +36,7 @@ module Infector.Adapter.CampaignInterpreter (
     interpretProjectWithin,
 ) where
 
-import Control.Exception (IOException, bracket, evaluate, mask, onException, try, tryJust)
+import Control.Exception (IOException, bracket, catch, evaluate, mask, onException, throwIO, try, tryJust)
 import Control.Monad (filterM, guard, unless, void, when, (>=>))
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
@@ -219,7 +219,7 @@ interpretWithin supervisor program = do
                 case library of
                     Right (Answered (Right path)) | ';' `elem` path -> do
                         -- GHC treats semicolons as field separators and accepts no escape in the library path.
-                        result <- try $ bracket (mkdtemp "/tmp/infector-plugin-XXXXXX") removeDirectoryRecursive $ \temporary -> do
+                        result <- try $ bracket (mkdtemp "/tmp/infector-plugin-XXXXXX") removeLinkDirectory $ \temporary -> do
                             let directory = temporary </> "lib"
                             createDirectoryLink (takeDirectory path) directory
                             run (continue (Answered (Right (directory </> takeFileName path))))
@@ -227,6 +227,15 @@ interpretWithin supervisor program = do
                     _ -> either (pure . Left) (run . continue) library
             Perform step -> performWith supervisor inspect step >>= either (pure . Left) run
     run program
+  where
+    {- The rest of the program runs below the link, so a failed removal of its directory ends the program with the request's line.
+    Once the record holds a signal, the failure goes unreported instead, since that line would hide the interruption.
+    -}
+    removeLinkDirectory :: FilePath -> IO ()
+    removeLinkDirectory temporary =
+        removeDirectoryRecursive temporary `catch` \(failure :: IOException) -> do
+            recorded <- try @Interruption (interruptIfRecorded supervisor)
+            either (const (pure ())) (const (throwIO failure)) recorded
 
 -- | Serialize campaigns sharing a checkout before Cabal plans or writes its build.
 interpretProject :: Program a -> IO (Either Text a)
