@@ -78,7 +78,7 @@ instance Monad Program where
 
 A request answers what it can't do in one of two ways.
 The failures that a constructor's documentation names as answers come back in the answer, and the program decides what follows.
-Any other failure of input or output, of any request, ends the run with the status 5 and the fixed line that 'abortLine' gives for the request.
+Any other failure of input or output, of any request but @WriteProgress@, ends the run with the status 5 and the fixed line that 'abortLine' gives for the request.
 An exception that's no failure of input or output escapes the interpreter.
 -}
 type Step :: Type -> Type
@@ -203,6 +203,11 @@ data Step next
     | MonotonicNanoseconds (Integer -> next)
     | -- | Start a suite in a process group and bound its runtime in microseconds.
       RunWithDeadline Int SuiteRun FilePath FilePath (Maybe RunEnding -> next)
+    | {- | Write these lines to infector's standard error, each with a line feed, and flush them before the next request.
+      A standard error that can't take them is no failure, and the request drops the lines then.
+      It has no answer, and nothing about it ends the run.
+      -}
+      WriteProgress [Text] next
     deriving stock (Functor)
 
 -- | The program that performs one request and finishes with its answer.
@@ -212,6 +217,7 @@ request step = Perform (fmap Finish step)
 {- | The line that the interpreter prints when this request fails in a way that its answer doesn't carry, and then ends the run with the status 5.
 Every request has one, also a request whose answer carries the failures that its documentation names.
 The interpreter never prints the lines of @ReadFileBytes@ and @WriteFileAtomically@, since every failure of input or output of those two is an answer.
+It never prints the line of @WriteProgress@ either, since that request drops its lines on every such failure.
 Each line starts with @infector: @, names the request's directory, path, or executable through @inertText@, and holds no value of the environment.
 -}
 abortLine :: Step next -> Text
@@ -244,6 +250,7 @@ abortLine step = case step of
     MonotonicNanoseconds _ -> line "can't read the monotonic clock"
     RunWithDeadline _ run _ _ _ -> line ("can't run the suite " <> inert (runExecutable run))
     RunSuite run _ _ _ -> line ("can't run the suite " <> inert (runExecutable run))
+    WriteProgress _ _ -> line "can't write to standard error"
   where
     line :: Text -> Text
     line = ("infector: " <>)

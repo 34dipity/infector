@@ -28,7 +28,8 @@ import Infector.Core.CampaignProgram (
         RemoveRuns,
         RunCabal,
         RunSuite,
-        WriteFileAtomically
+        WriteFileAtomically,
+        WriteProgress
     ),
     abortLine,
  )
@@ -73,4 +74,5 @@ campaignProgramTests =
         , (RefreshCabalRegistration "/work/dist" "ghc" (UnitId "example") "/work/dist/build/example" (), "infector: can't refresh the Cabal registration for /work/dist/build/example")
         , (RunSuite (SuiteRun "/work/layout/layout-test" [] "/work/layout" Map.empty "/work/run/baseline/1") "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr" (const ()), "infector: can't run the suite /work/layout/layout-test")
         , (RunSuite (SuiteRun "/work/a\nb" [] "/work/layout" Map.empty "/work/run/baseline/1") "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr" (const ()), "infector: can't run the suite /work/a<U+000A>b")
+        , (WriteProgress ["infector: checking the build's mutants"] (), "infector: can't write to standard error")
         ]

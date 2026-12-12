@@ -1,10 +1,11 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-{- | The only ways that the contract suite starts @infector run@ as a whole executable: one helper and a sibling with a broken standard error.
+{- | The only ways that the contract suite starts @infector run@ as a whole executable.
+One helper runs it plainly, a sibling gives it a broken standard error, and a third gives it a standard error that the test reads while infector runs.
 The program derives every path that it writes from its working directory, so a wrong working directory could reach outside the test's own tree.
 Each helper refuses a working directory that sits less than two levels below the per-test root.
 It checks the path as given and again after its links.
-Both helpers make the same check, and the process gets exactly the stated environment, holds the process-wide lock, and has a deadline.
+All three helpers make the same check, and the process gets exactly the stated environment, holds the process-wide lock, and has a deadline.
 Its standard input is a regular file of the per-test root with a known line, so a cabal that inherited it would read a byte at once.
 The helpers start infector with the default disposition of the broken-pipe signal, and the whole runs rely on that.
 Their stand-ins check that disposition by behaviour, since infector passes the disposition that it started with on to every child.
@@ -12,15 +13,18 @@ Their stand-ins check that disposition by behaviour, since infector passes the d
 module InfectorRun (
     runInfector,
     runInfectorWithBrokenError,
+    runInfectorReadingError,
     deepEnough,
 ) where
 
 import Control.Monad (unless)
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.List (stripPrefix)
-import ExactEnvironment (Run, runExactlyFrom, runExactlyIntoClosedPipe)
+import ExactEnvironment (Run, runExactlyFrom, runExactlyIntoClosedPipe, runExactlyReadingError)
 import System.Directory (canonicalizePath)
 import System.FilePath ((</>))
+import System.IO (Handle)
 import System.Timeout (timeout)
 import Test.Tasty.HUnit (assertFailure)
 
@@ -33,10 +37,16 @@ runInfector = checkedRun runExactlyFrom
 
 {- | Runs @infector@ as 'runInfector' does, with the same checks, the same environment, the lock, and the deadline.
 Its standard error is a pipe whose reading end closed before the start, so no write to it can succeed, and the run's standard error is empty.
-A run that should test that standard error must never reach cabal, so nothing else writes to the broken stream.
+Cabal shares that standard error, so a run that reaches cabal needs a cabal that writes nothing, since a write would end cabal by the broken-pipe signal.
 -}
 runInfectorWithBrokenError :: FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run
 runInfectorWithBrokenError = checkedRun runExactlyIntoClosedPipe
+
+{- | Runs @infector@ as 'runInfector' does, with the same checks, the same environment, the lock, and the deadline.
+Its standard error is a pipe that this action reads while infector runs, and the run's standard error holds the bytes that the action gives.
+-}
+runInfectorReadingError :: (Handle -> IO ByteString) -> FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run
+runInfectorReadingError reader = checkedRun (runExactlyReadingError reader)
 
 -- | Runs @infector@ through this way of starting it, after the check of the working directory's depth and with the input file and the deadline.
 checkedRun :: (FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run) -> FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run

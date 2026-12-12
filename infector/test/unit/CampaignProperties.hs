@@ -9,7 +9,7 @@ module CampaignProperties (campaignProperties) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink),
-    Event (AskedExecutable, AskedWorkingDirectory, CheckedExisting, DrewRandom, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, ResolvedPath, Walked, Wrote),
+    Event (AskedExecutable, AskedWorkingDirectory, CheckedExisting, DrewRandom, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, ResolvedPath, Walked, Wrote, WroteProgress),
     RunView (viewArguments, viewDirectory, viewEnvironment, viewExecutable, viewTrace),
     SuiteAct (SuiteAct),
     World (worldEntries, worldEnvironment, worldLog, worldRandom),
@@ -32,7 +32,7 @@ import Hedgehog (Gen, PropertyT, annotate, assert, cover, evalEither, evalMaybe,
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.CaptureProtocol (cabalEnvironment, runIdOf, saltFromBytes, snapshotOf)
-import Infector.Core.MutantPhase (MutantPhase (PhaseComplete, RunNext), startMutantPhase)
+import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), startMutantPhase)
 import Infector.Core.Pipeline (RunOutcome, outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
 import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
@@ -172,7 +172,8 @@ cabalRequest = do
     [environment | RanCabal _ environment _ <- worldLog world] === [Map.toList expected]
 
 {- | No inherited segment of the snapshot reaches a channel that infector persists or prints.
-The channels are the bytes of every write, every path of every request, cabal's arguments, the suites' arguments, and the lines of the outcome.
+The channels are the bytes of every write, every path of every request, cabal's arguments, and the suites' arguments.
+They also hold the lines written while the campaign runs and the lines of the outcome.
 The environments of cabal and of the suites stay out, since they hold inherited values in memory by design.
 -}
 noLeak :: PropertyT IO ()
@@ -186,7 +187,7 @@ noLeak = do
     annotate (show [channel | channel <- channels, any (`ByteString.isInfixOf` channel) inherited])
     assert (not (any (\channel -> any (`ByteString.isInfixOf` channel) inherited) channels))
   where
-    -- Every path and argument of a request, and nothing of an environment.
+    -- Every path and argument of a request, every line written while the campaign runs, and nothing of an environment.
     texts :: Event -> [String]
     texts event = case event of
         AskedWorkingDirectory -> []
@@ -205,6 +206,7 @@ noLeak = do
         ListedEntries directory -> [directory]
         Walked directory -> [directory]
         RanSuite view standardOutput standardError -> [viewExecutable view, viewDirectory view, viewTrace view, standardOutput, standardError] <> viewArguments view
+        WroteProgress written -> map Text.unpack written
 
     splitOn :: String -> [String]
     splitOn value = case break (== ':') value of
@@ -236,6 +238,7 @@ suiteRuns = do
     drive :: Int -> (MutantId -> Text -> RunObservation) -> MutantPhase Text -> Either String [(MutantId, Text)]
     drive budget oracle step = case step of
         PhaseComplete _ -> Right []
+        MutantDecided _ _ next -> drive budget oracle next
         RunNext mutant identifier _ continue
             | budget <= 0 -> Left "the phase asked for more runs than its budget"
             | otherwise -> ((mutant, identifier) :) <$> drive (budget - 1) oracle (continue (oracle mutant identifier))

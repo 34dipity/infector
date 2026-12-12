@@ -23,10 +23,11 @@ import Control.Monad (filterM, unless, when)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.ByteString.Char8 qualified as Char8
 import Data.ByteString.Lazy qualified as Lazy
 import Data.Foldable (traverse_)
 import Data.Kind (Type)
-import Data.List (intercalate, nubBy, sort)
+import Data.List (intercalate, nubBy, partition, sort, sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -60,11 +61,12 @@ import Infector.Protocol.MutantIdentity (SourcePath, parseMutantId, parseOperato
 import Infector.Protocol.Path (parseAbsolutePath)
 import Infector.Protocol.Session (encodeSession, requireModuleOption, session, sessionDigest, sessionFileName)
 import Infector.Protocol.SourceText (sourceText)
-import InfectorRun (deepEnough, runInfector, runInfectorWithBrokenError)
+import InfectorRun (deepEnough, runInfector, runInfectorReadingError, runInfectorWithBrokenError)
 import InterpreterTree (expectedBytes)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, setOwnerExecutable, setPermissions)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, (</>))
+import System.IO (Handle, hIsEOF)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Info (fullCompilerVersion, os)
 import Test.Tasty (TestTree, testGroup)
@@ -93,6 +95,8 @@ wholeRunTests infector =
         , testCase "reports a killed, a survived, and a not-reached mutant with the status 1, the suite's record, and cabal's output on standard error" (oneSuite infector)
         , testCase "decides not-activated across two suites, never starts the second suite after a kill, and never gives a suite a mutant outside its reach" (twoSuites infector)
         , testCase "leaves no inherited value or removed value in any file below dist-infector, in the report, or on either stream, and finds cabal's added value" (noLeak infector)
+        , testCase "writes each line to standard error while the next suite still runs, which waits until the test has read the line" (streamedProgress infector)
+        , testCase "ends a campaign with its report and its status also when its standard error can't be written" (closedStandardError infector)
         , testGroup
             "failures"
             [ testCase "ends a build that failed with the status 4" (cabalEnds infector "1" (ExitFailure 4) (BuildFailedWithStatus 1))
@@ -379,6 +383,8 @@ An empty per-test root in the expectations also gives 125, since the pattern of 
 It then checks by behaviour that it started with the default disposition of the broken-pipe signal, and it gives 120 otherwise.
 A writer into a pipe whose reader has gone must die of the signal, status 141, instead of getting a write error.
 The writer stops once its reader does, so the check can't hang, and it records the status in a file inside the per-test root.
+When the expectations hold a gate for its value of @INFECTOR_ACTIVE@, or @baseline@, it waits until the test opens the gate.
+It checks 300 times, a tenth of a second apart, and gives 118 when the gate stays shut.
 It then appends the value of @INFECTOR_ACTIVE@ that it got, or @baseline@, to the log that its @--log@ argument names.
 Last, it traces the names of its act and ends with the act's status, or by a signal of its own.
 -}
@@ -402,6 +408,14 @@ suiteStandIn project spelled actsFile =
     , "probe=\"$root/broken-pipe-probe.$$\""
     , "( yes; echo \"$?\" > \"$probe\" ) | head -c 1 > /dev/null"
     , "[ \"$(cat \"$probe\")\" = 141 ] || exit 120"
+    , "if [ -f \"$e/gate-$active\" ]; then"
+    , "  tries=0"
+    , "  until [ -f \"$e/open-$active\" ]; do"
+    , "    [ \"$tries\" -lt 300 ] || exit 118"
+    , "    tries=$((tries + 1))"
+    , "    sleep 0.1"
+    , "  done"
+    , "fi"
     , "printf '%s\\n' \"$active\" >> \"$log\""
     , "while read -r key status names; do"
     , "  if [ \"$key\" = \"$active\" ]; then"
@@ -706,6 +720,56 @@ cabalMissing infector = withProject $ \project -> do
     endsWith (ExitFailure 5) run
     (runStandardError run, runStandardOutput run) @?= (failureBytes CabalDidNotStart, "")
 
+{- | The standard scenario with a standard error that no line can reach, since it's a pipe without a reader.
+Every line of infector fails to arrive, and the campaign still ends with its report and its status.
+The cabal stand-in of the scenario writes nothing, so the broken stream never ends it.
+-}
+closedStandardError :: FilePath -> Assertion
+closedStandardError infector = withProject $ \project -> do
+    (scenario, statuses) <- standardScenario project
+    _ <- prepare infector project scenario
+    run <- runInfectorWithBrokenError infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+    endsWith (ExitFailure 1) run
+    reportIs project ["layout-test"] statuses
+
+{- | The standard scenario, whose suite waits in each run for the test to read the line that infector wrote before the run.
+The baselines wait for the line before them, the first mutant's run for the count, and the second mutant's run for the first mutant's line.
+A line that sat in a buffer until infector ended would keep its gate shut, so the suite would give 118, or its deadline would end a mutant's run.
+-}
+streamedProgress :: FilePath -> Assertion
+streamedProgress infector = withProject $ \project -> do
+    path <- layoutPath
+    (scenario, statuses) <- standardScenario project
+    measured <- case sortOn (mutantRecordId path) [mutant | (mutant, status, _) <- statuses, status /= NotReached] of
+        [first, second] -> pure [digitsOf path first, digitsOf path second]
+        _ -> assertFailure "expected two measured mutants"
+    let gates :: [(ByteString, String)]
+        gates = zip ["infector: running 1 suite twice without a mutation", "infector: 3 mutants selected: 2 to measure, 1 not-reached", "infector: [1/2] "] ("baseline" : measured)
+    _ <- prepare infector project scenario
+    traverse_ (\(_, key) -> writeExpectation project ("gate-" <> key) "") gates
+    run <- runInfectorReadingError (openingGates project gates) infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+    completesWithReport (ExitFailure 1) run
+    reportIs project ["layout-test"] statuses
+    opened <- traverse (\(_, key) -> doesFileExist (projectExpect project </> "open-" <> key)) gates
+    opened @?= map (const True) gates
+
+{- | Reads standard error line by line, opens each gate once a line starts with the gate's text, and gives every line that it read.
+A gate opens as a file of the expectations, which the suite stand-in waits for.
+-}
+openingGates :: Project -> [(ByteString, String)] -> Handle -> IO ByteString
+openingGates project = go []
+  where
+    go :: [ByteString] -> [(ByteString, String)] -> Handle -> IO ByteString
+    go seen gates handle = do
+        atEnd <- hIsEOF handle
+        if atEnd
+            then pure (ByteString.concat (reverse seen))
+            else do
+                line <- Char8.hGetLine handle
+                let (opened, shut) = partition ((`ByteString.isPrefixOf` line) . fst) gates
+                traverse_ (\(_, key) -> writeExpectation project ("open-" <> key) "") opened
+                go ((line <> "\n") : seen) shut handle
+
 -- | The suite's baseline fails, and the failure names the baseline's two output files, which hold what the suite wrote.
 failedBaseline :: FilePath -> Assertion
 failedBaseline infector = withProject $ \project -> do
@@ -717,7 +781,8 @@ failedBaseline infector = withProject $ \project -> do
         _ -> assertFailure ("expected one run, but found " <> show (length entries) <> " entries")
     let baseline = projectDirectory project </> "dist-infector/infector/runs" </> runId </> "baseline"
     endsWith (ExitFailure 3) run
-    (runStandardError run, runStandardOutput run) @?= (failureBytes (BaselineFailedIn "layout:test:layout-test" (ExitedWith 1) (baseline </> "1.stdout") (baseline </> "1.stderr")), "")
+    (runStandardError run, runStandardOutput run)
+        @?= ("infector: checking the build's mutants\ninfector: running 1 suite twice without a mutation\n" <> failureBytes (BaselineFailedIn "layout:test:layout-test" (ExitedWith 1) (baseline </> "1.stdout") (baseline </> "1.stderr")), "")
     outputs <- traverse expectedBytes [baseline </> "1.stdout", baseline </> "1.stderr"]
     outputs @?= ["suite output\n", "suite errors\n"]
 

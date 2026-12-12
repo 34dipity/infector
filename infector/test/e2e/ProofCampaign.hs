@@ -2,14 +2,14 @@
 
 module ProofCampaign (proofCampaignTests) where
 
-import BoundaryCampaign (withEligibility)
+import BoundaryCampaign (masked, withEligibility)
 import CapturedRun (CapturedRun (runExitCode, runStandardError), describeRun)
 import Data.ByteString.Char8 qualified as Bytes
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import FixtureTree (digestTree)
-import NativeReport (Mutant (mutantId, mutantOperator, mutantRuns, mutantSpan, mutantStatus), MutantStatus (Equivalent, Killed, NotActivated, NotReached), SourceSpan (spanStartLine))
+import NativeReport (Mutant (mutantId, mutantOperator, mutantRuns, mutantSpan, mutantStatus), MutantStatus (Equivalent, Killed, NotActivated, NotReached), SourceSpan (spanStartColumn, spanStartLine))
 import System.Directory (createDirectory, doesFileExist)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, takeFileName, (</>))
@@ -75,6 +75,10 @@ proofCampaignTests =
                         let stryker = project </> "stryker.json"
                         (grouped, results) <- run ["--group-duplicates", "--report", "stryker=" <> stryker]
                         assertEqual (describeRun grouped) ExitSuccess (runExitCode grouped)
+                        let site identifier = Text.unwords ["src/Eligibility.hs:" <> Text.pack (show (spanStartLine place)) <> ":" <> Text.pack (show (spanStartColumn place)) <> " " <> identifier | m <- results, mutantId m == identifier, let place = mutantSpan m]
+                            measured = filter (Text.isPrefixOf "infector: [") (Text.lines (runStandardError grouped))
+                        -- The duplicate has no run, so its line follows the killed mutant's at once, with no time.
+                        (map masked (take 1 measured), drop 1 measured) @?= (["infector: [1/2] killed " <> site first <> " T s"], ["infector: [2/2] duplicate " <> site second <> " 0.0 s"])
                         [(mutantId m, mutantRuns m) | m <- results, mutantId m == first] @?= [(first, Map.singleton "eligibility:test:ages" Killed)]
                         [mutantRuns m | m <- results, mutantId m == second] @?= [Map.empty]
                         readFile counter >>= (@?= ["baseline", "baseline", Text.unpack first]) . lines

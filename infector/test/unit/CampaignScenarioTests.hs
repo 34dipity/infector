@@ -7,7 +7,7 @@ module CampaignScenarioTests (campaignScenarioTests) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink, Unreadable),
-    Event (DrewRandom, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, RemovedRuns, ResolvedPath, Wrote),
+    Event (DrewRandom, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, RemovedRuns, ResolvedPath, Wrote, WroteProgress),
     RunView (viewEnvironment, viewExecutable),
     SuiteAct (SuiteAct),
     World (worldCabal, worldClock, worldDeadlines, worldEntries, worldEnvironment, worldLog, worldRandom, worldRoot, worldSuites, worldUnwritable),
@@ -23,6 +23,7 @@ import Data.List (isInfixOf, isPrefixOf, sort, sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Infector.Core.BuildPlan (UnitId (UnitId), decodeBuildPlan)
@@ -151,6 +152,13 @@ campaignScenarioTests =
                     _ -> assertFailure (show outcome)
                 [viewExecutable view | RanSuite view _ _ <- worldLog after] @?= [cabalSpelling root doctestsExecutable]
             , testCase "decides not-activated from a witness in one suite and none in the other, and runs no suite after a kill or outside the reach" twoSuites
+            ]
+        , testGroup
+            "progress"
+            [ testCase "writes the phase lines before the baselines, each suite's line and the count after them, and each measured mutant's line after its run" measuredProgress
+            , testCase "writes a mutant's line after its last run in two suites and before the next mutant's first run" twoSuiteProgress
+            , testCase "writes only the line after cabal for a campaign that starts no suite" progressWithoutSuites
+            , testCase "writes the phase lines before a baseline that fails" progressBeforeFailedBaseline
             ]
         , testGroup
             "failures"
@@ -550,19 +558,7 @@ twoSuites :: Assertion
 twoSuites = do
     values <- either assertFailure pure fixture
     (killed, survived, _, notActivated) <- mutantIds values
-    let doctestsActs =
-            [ (Nothing, SuiteAct [digits killed, digits notActivated] (Just (ExitedWith 0)))
-            , (Just (digits killed), SuiteAct [digits killed] (Just (ExitedWith 1)))
-            , (Just (digits notActivated), SuiteAct [digits notActivated] (Just (ExitedWith 0)))
-            ]
-        layoutActs =
-            [ (Nothing, SuiteAct [digits killed, digits survived, digits notActivated] (Just (ExitedWith 0)))
-            , (Just (digits killed), SuiteAct [digits killed] (Just (ExitedWith 1)))
-            , (Just (digits survived), SuiteAct [digits survived] (Just (ExitedWith 0)))
-            , (Just (digits notActivated), SuiteAct [] (Just (ExitedWith 0)))
-            ]
-        suiteOf executable = if executable == cabalSpelling root doctestsExecutable then doctestsId else suiteId
-    (outcome, world) <- campaign (twoSuiteWorld values doctestsActs layoutActs) arguments
+    (outcome, world) <- campaign (twoSuiteScenario values) arguments
     snd (outcomeExit outcome) @?= UndetectedMutants
     [ (suiteOf (viewExecutable view), active)
       | RanSuite view _ _ <- reverse (worldLog world)
@@ -570,6 +566,121 @@ twoSuites = do
       ]
         @?= concat [runs | (_, runs) <- sortOn fst [(killed, [(doctestsId, digits killed)]), (survived, [(suiteId, digits survived)]), (notActivated, [(doctestsId, digits notActivated), (suiteId, digits notActivated)])]]
     Map.lookup "/work/report.json" (worldEntries world) @?= Just (RegularFile (expectedReportWithRuns values [(doctestsId, doctestsExecutable), (suiteId, suiteExecutable)] [[(doctestsId, Killed)], [(suiteId, Survived)], [], [(doctestsId, Survived), (suiteId, NotActivated)]]))
+
+{- | The project of two suites where the killed mutant fails in the first suite, the survived mutant runs only in the second, and the not-activated mutant passes in both.
+The not-activated mutant leaves a witness only in the first suite, so it runs in both.
+-}
+twoSuiteScenario :: Fixture -> World
+twoSuiteScenario values = case map digits (fixtureIds values) of
+    [killed, survived, _, notActivated] ->
+        twoSuiteWorld
+            values
+            [ (Nothing, SuiteAct [killed, notActivated] (Just (ExitedWith 0)))
+            , (Just killed, SuiteAct [killed] (Just (ExitedWith 1)))
+            , (Just notActivated, SuiteAct [notActivated] (Just (ExitedWith 0)))
+            ]
+            [ (Nothing, SuiteAct [killed, survived, notActivated] (Just (ExitedWith 0)))
+            , (Just killed, SuiteAct [killed] (Just (ExitedWith 1)))
+            , (Just survived, SuiteAct [survived] (Just (ExitedWith 0)))
+            , (Just notActivated, SuiteAct [] (Just (ExitedWith 0)))
+            ]
+    _ -> twoSuiteWorld values [] []
+
+-- | The id of the suite with this executable in the project of two suites.
+suiteOf :: FilePath -> Text
+suiteOf executable = if executable == cabalSpelling root doctestsExecutable then doctestsId else suiteId
+
+{- | The cabal runs, the suite runs, and the lines written while the campaign ran, in their order.
+A suite run shows its suite's id and its active mutant, and a baseline run shows only its suite's id.
+-}
+progressLog :: World -> [Text]
+progressLog world = concatMap shown (reverse (worldLog world))
+  where
+    shown :: Event -> [Text]
+    shown event = case event of
+        RanCabal{} -> ["cabal"]
+        RanSuite view _ _ -> [Text.unwords (("run " <> suiteOf (viewExecutable view)) : [Text.pack active | Just active <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]])]
+        WroteProgress written -> written
+        _ -> []
+
+{- | The default project with clock readings, whose baselines take 4 and 2 seconds.
+Each measured mutant reads the clock before its first run and at its decision.
+Their times are thus 0.25, 1.04, and 15.05 seconds in the ascending order of their ids.
+-}
+measuredProgress :: Assertion
+measuredProgress = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    let readings :: [Integer]
+        readings = map (* 1000000000) [40, 44, 80, 82] <> [100000000000, 100250000000, 200000000000, 201040000000, 300000000000, 315050000000]
+        measured :: [(MutantId, Text, Text)]
+        measured = sortOn (\(mutant, _, _) -> mutant) [(killed, "killed", "3"), (survived, "survived", "5"), (notActivated, "not-activated", "9")]
+    (outcome, world) <- campaign (layoutWorld values){worldClock = readings} arguments
+    snd (outcomeExit outcome) @?= UndetectedMutants
+    worldClock world @?= []
+    progressLog world
+        @?= [ "cabal"
+            , "infector: checking the build's mutants"
+            , "infector: running 1 suite twice without a mutation"
+            , "run layout:test:layout-test"
+            , "run layout:test:layout-test"
+            , "infector: baseline layout:test:layout-test 4.0 s, deadline 12.0 s"
+            , "infector: 4 mutants selected: 3 to measure, 1 not-reached"
+            ]
+            <> concat
+                [ ["run layout:test:layout-test " <> renderMutantId mutant, "infector: [" <> position <> "/3] " <> status <> " src/Layout.hs:" <> line <> ":9 " <> renderMutantId mutant <> " " <> time]
+                | (position, (mutant, status, line), time) <- zip3 ["1", "2", "3"] measured ["0.3 s", "1.0 s", "15.1 s"]
+                ]
+
+{- | The project of two suites, whose first suite's baselines take 1 and 1.5 seconds and whose second suite's take 2 and 1 seconds.
+The mutants' clock readings fall back to the length of the log, so each mutant's time rounds to zero.
+-}
+twoSuiteProgress :: Assertion
+twoSuiteProgress = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    let readings :: [Integer]
+        readings = [10000000000, 11000000000, 20000000000, 22000000000, 30000000000, 31500000000, 40000000000, 41000000000]
+        measured :: [(MutantId, [Text], Text, Text)]
+        measured = sortOn (\(mutant, _, _, _) -> mutant) [(killed, [doctestsId], "killed", "3"), (survived, [suiteId], "survived", "5"), (notActivated, [doctestsId, suiteId], "not-activated", "9")]
+    (outcome, world) <- campaign (twoSuiteScenario values){worldClock = readings} arguments
+    snd (outcomeExit outcome) @?= UndetectedMutants
+    progressLog world
+        @?= [ "cabal"
+            , "infector: checking the build's mutants"
+            , "infector: running 2 suites twice without a mutation"
+            , "run layout:test:layout-doctests"
+            , "run layout:test:layout-test"
+            , "run layout:test:layout-doctests"
+            , "run layout:test:layout-test"
+            , "infector: baseline layout:test:layout-doctests 1.5 s, deadline 5.0 s"
+            , "infector: baseline layout:test:layout-test 2.0 s, deadline 6.0 s"
+            , "infector: 4 mutants selected: 3 to measure, 1 not-reached"
+            ]
+            <> concat
+                [ ["run " <> suite <> " " <> renderMutantId mutant | suite <- suites]
+                    <> ["infector: [" <> position <> "/3] " <> status <> " src/Layout.hs:" <> line <> ":9 " <> renderMutantId mutant <> " 0.0 s"]
+                | (position, (mutant, suites, status, line)) <- zip ["1", "2", "3"] measured
+                ]
+
+-- | A campaign without a selected mutant runs no baseline, so it writes no line after the first.
+progressWithoutSuites :: Assertion
+progressWithoutSuites = do
+    values <- either assertFailure pure fixture
+    let world = withOutput "build/layout-0/build/Layout.infector.json" (Just (RegularFile (encodeManifest (manifestOf values (fixtureLayout values) "Layout" layoutSource [])))) (layoutWorld values)
+    (outcome, after) <- campaign world arguments
+    fst (outcomeExit outcome) @?= ["infector: 0 mutants selected"]
+    progressLog after @?= ["cabal", "infector: checking the build's mutants"]
+
+-- | A baseline that fails ends the run after the phase lines and before any suite's line.
+progressBeforeFailedBaseline :: Assertion
+progressBeforeFailedBaseline = do
+    values <- either assertFailure pure fixture
+    (outcome, world) <- campaign (withActs suiteExecutable [(Nothing, SuiteAct [] (Just (ExitedWith 1)))] (layoutWorld values)) arguments
+    case outcome of
+        CampaignStopped (BaselineFailedIn suite (ExitedWith 1) _ _) -> suite @?= suiteId
+        _ -> assertFailure (show outcome)
+    progressLog world @?= ["cabal", "infector: checking the build's mutants", "infector: running 1 suite twice without a mutation", "run layout:test:layout-test"]
 
 usageErrors :: Assertion
 usageErrors = do

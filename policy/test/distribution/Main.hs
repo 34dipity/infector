@@ -6,6 +6,7 @@ module Main (main) where
 import Control.Monad (filterM, forM_)
 import Data.ByteString qualified as Bytes
 import Data.ByteString.Char8 qualified as Char8
+import Data.Char (isDigit)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf)
 import Data.Text qualified as Text
 import Distribution.Compiler (CompilerFlavor (GHC))
@@ -113,7 +114,16 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
                         let transcript = output <> errors
                         assertEqual transcript code status
                         assertBool transcript ((verdict <> " " <> mutant) `isInfixOf` transcript)
-                        assertEqual transcript ["infector: 1 " <> verdict] (filter ("infector: " `isPrefixOf`) (lines errors))
+                        assertEqual
+                            transcript
+                            [ "infector: checking the build's mutants"
+                            , "infector: running 1 suite twice without a mutation"
+                            , "infector: baseline eligibility:test:ages T s, deadline T s"
+                            , "infector: 1 mutant selected: 1 to measure"
+                            , "infector: [1/1] " <> verdict <> " src/Eligibility.hs:4:31 " <> mutant <> " T s"
+                            , "infector: 1 " <> verdict
+                            ]
+                            (map masked (filter ("infector: " `isPrefixOf`) (lines errors)))
                 checkCampaign (ExitFailure 1) "survived"
                 writeFile (project </> "test/Main.hs") (unlines ["module Main (main) where", "import Control.Monad (unless)", "import Eligibility (eligible)", "import System.Exit (exitFailure)", "main :: IO ()", "main = unless (not (eligible 17 18) && eligible 18 18 && eligible 19 18) exitFailure"])
                 checkCampaign ExitSuccess "killed"
@@ -325,3 +335,12 @@ cabalAt :: FilePath -> [String] -> IO ()
 cabalAt directory arguments =
     withCreateProcess (proc "cabal" arguments){cwd = Just directory} $ \_ _ _ child ->
         assertEqual (unwords ("cabal" : arguments)) ExitSuccess =<< waitForProcess child
+
+-- | The line with each time in seconds, such as the @0.2@ of @0.2 s@, replaced by @T@, since a time differs between runs.
+masked :: String -> String
+masked = unwords . map (\word -> if isTime word then "T" else word) . words
+  where
+    isTime :: String -> Bool
+    isTime word = case span isDigit word of
+        (_ : _, ['.', digit]) -> isDigit digit
+        _ -> False

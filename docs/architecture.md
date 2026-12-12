@@ -94,8 +94,9 @@ A completed campaign carries the terminal report and result counts, which `outco
 Each check that can fail is a named pure function of the core that gives its result or a campaign failure, and the program only threads those results.
 The interpreter in the adapter answers each request and decides nothing, since every choice and the order of every step live in the program.
 A request answers the failures that its documentation names, such as a file that the interpreter can't read, and the program decides on that answer.
-Any other failure of input or output, of any request, ends the run with the status 5 and the fixed line that `abortLine` gives for the request.
+Any other failure of input or output, of any request but `WriteProgress`, ends the run with the status 5 and the fixed line that `abortLine` gives for the request.
 Every request has such a line.
+`WriteProgress` writes lines to standard error and flushes them before the next request, and a standard error that can't take them drops them instead.
 `Infector.Adapter.CampaignInterpreter` holds that interpreter: `perform` answers one request, and `interpret` performs a program's requests in order.
 `interpret` stops at the first request that it can't answer, so no later request runs.
 A fixed line never holds the text of the operating system's error, and an exception that's no failure of input or output escapes to the caller.
@@ -132,9 +133,11 @@ The core also decides the end of a run, so the executable's `main` decides nothi
 Otherwise it passes the arguments to `runCampaign` with the platform's search-path separator, and `interpret` runs the program.
 Explicit help goes to standard output with exit status 0.
 Campaign reports and diagnostics go to standard error.
+The lines that a campaign writes while it runs go there too, before its report.
 A synchronous exception that escapes ends the run through `unexpectedFailureExit`.
 In the command-line mode, infector's exit status never depends on whether a write to its standard error works.
 `main` drops a failed write of the lines, and the status stands.
+The interpreter drops a failed write of the lines during a campaign in the same way, and the campaign goes on.
 A broken standard error thus never turns a usage error or a failure into the status 1 of undetected mutants.
 A broken pipe on standard error must not end infector by its signal either.
 Infector never changes the disposition of the broken-pipe signal.
@@ -142,6 +145,7 @@ GHC's runtime catches that signal with a handler of its own, so a write into a p
 The start of a child resets a caught signal to its default, so the runtime's handler never reaches a child.
 The whole runs show both halves.
 A usage error into a pipe without a reader drops the failed final write and still ends with the status 64.
+A campaign into such a pipe still writes its report and ends with its status.
 The stand-ins of cabal and of a suite find the disposition that infector itself started with, as under plain `cabal test`.
 These rules of standard error hold for the command-line mode alone.
 In wrapper mode, a broken standard error stays one of the three known cases that end with another status.
@@ -1330,8 +1334,10 @@ Any other name there fails the campaign as an infrastructure error, since the ru
 
 The mutant phase is a pure state machine in `Infector.Core.MutantPhase`.
 `startMutantPhase` takes a map from each mutant id to its reaching suites, each suite with a value of the caller's, and gives a `MutantPhase`.
-A step is either `RunNext` or `PhaseComplete`.
+A step is `RunNext`, `MutantDecided`, or `PhaseComplete`.
 `RunNext` holds the mutant, the suite, the input's value for that pair, and a continuation that takes that run's observation and gives the next step.
+`MutantDecided` holds a mutant, its status, which the end holds too, and the next step.
+Each mutant leaves the phase through one such step, after its last run and before the next mutant's first run.
 The program gives each suite its setup and its number, which `numberedSuites` counts from 1 in ascending order of the ids, so a run needs no lookup that could miss.
 `baselineReach` likewise gives each mutant its reaching suites with the values that the caller gave beside their baselines.
 `PhaseComplete` holds every mutant's status.
@@ -1340,6 +1346,7 @@ A mutant leaves the phase once `classifyMutant` decides it, so a `killed` verdic
 A mutant without a reaching suite ends `not reached` without a run.
 The phase never asks for a run outside the reach or for one pair of a mutant and a suite twice.
 The adapter only starts the run that a step names and feeds the observation to the continuation.
+At each decision of a measured mutant, the program writes that mutant's line before it takes the next step.
 
 The campaign program runs each suite's baseline in ascending order of the suites' ids, each in a trace directory that it makes just before the run.
 A baseline's output goes to the files beside that directory, and the program then reads the directory's entries.
@@ -1499,10 +1506,24 @@ A value of `--plugin-unit-id` that isn't valid Unicode is a usage error of its o
 
 The adapter can't decide a mutant's result.
 The mutant phase gives it a run to start and a continuation, and only `classifyMutant` inside the phase turns observations into statuses.
-The adapter reaches `PhaseComplete` only by feeding an observation to each step's continuation, so every status comes from the runs that the phase asked for.
+The adapter reaches `PhaseComplete` only by feeding an observation to each run's continuation and by passing each decision on.
+Every status thus comes from the runs that the phase asked for.
 The first campaign's report takes each suite's executable, working directory, and changes from its capture, and never its resolved environment.
 
 ## Reports
+
+While a campaign runs, standard error shows its progress before the terminal report, one line for each event.
+After cabal's test command, `infector: checking the build's mutants` starts the inspection of the build.
+A campaign with a mutant to measure names the number of suites before its two baseline passes.
+After them, it names each suite's longer baseline and its deadline, in ascending order of the suites' ids.
+The count line then names the selected mutants and those to measure.
+It adds those that no suite reached and those proved equivalent only when there are any.
+Each measured mutant then gets a line once the mutant phase decides its status.
+That line holds the mutant's position among the measured mutants, its status, its location, its id, and the time from before its first run to its decision.
+A duplicate that `--group-duplicates` decides without a run gets its line with `0.0 s`.
+A time renders in seconds with one decimal, rounded half up.
+`progressLine` of `Infector.Core.Report` renders each line.
+The record [report each measured mutant while the campaign runs](adr/report-each-measured-mutant-while-the-campaign-runs.md) explains the choice of whole lines over a redrawn progress bar.
 
 The terminal lists findings in source order with the change, the reaching suites, and a replay command.
 For a surviving built-in replacement, a GHCi expression evaluates the original and replacement on the same Prelude values.

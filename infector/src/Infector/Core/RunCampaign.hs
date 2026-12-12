@@ -70,7 +70,8 @@ import Infector.Core.CampaignProgram (
         RunCabal,
         RunSuite,
         RunWithDeadline,
-        WriteFileAtomically
+        WriteFileAtomically,
+        WriteProgress
     ),
     request,
  )
@@ -78,7 +79,7 @@ import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFa
 import Infector.Core.CaptureProtocol (runIdOf, saltLength, snapshotOf, snapshotVariables)
 import Infector.Core.CommandLine (Command (GroupedRunCommand, RunCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), UsageError (ConflictingReportDestination), parseCommandLine)
 import Infector.Core.MutableSources (ComponentSources (sourcesComponent), MutableSources (mutablePaths), SourceComponent (Executable, ForeignLibrary, PublicLibrary, SubLibrary), candidatePaths, configuredSources, mutableSources, testsBuildLibrary)
-import Infector.Core.MutantPhase (MutantPhase (PhaseComplete, RunNext), startMutantPhase)
+import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), startMutantPhase)
 import Infector.Core.Pipeline (
     CaptureEntries (captureFileNames, failureMarkerNames),
     RunOutcome (CampaignCompleted, CampaignStopped, HelpRequested, UsageFailed),
@@ -100,7 +101,7 @@ import Infector.Core.Pipeline (
     usableManifest,
     writtenFile,
  )
-import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithDuplicates, encodeStrykerWithDuplicates, terminalReportForRun)
+import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingMutants, MutantMeasured, MutantsSelected, RunningBaselines), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithDuplicates, encodeStrykerWithDuplicates, progressLine, terminalReportForRun)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Killed, Survived), observationStatus, summarize)
 import Infector.Core.SuiteRun (SuiteSetup (setupExecutable), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding)
 import Infector.Core.Workspace (
@@ -130,7 +131,7 @@ import Infector.Protocol.BooleanKernel qualified as Proof
 import Infector.Protocol.BooleanProof (RuleScope (RuleScope), readRuleScope)
 import Infector.Protocol.Digest (Digest, digestOf)
 import Infector.Protocol.Manifest (Manifest (manifestSource), MutantRecord (mutantSpan), RejectedCandidate (candidateDetail, candidateReason, candidateSpan), SourceFile (sourceFilePath), rejectedCandidateId, renderRejectionReason)
-import Infector.Protocol.MutantIdentity (MutantId, SourceSpan, spanEndColumn, spanEndLine, spanStartLine)
+import Infector.Protocol.MutantIdentity (MutantId, SourcePath, SourceSpan, spanEndColumn, spanEndLine, spanStartLine)
 import Infector.Protocol.Session (SessionDigest, encodeSession, mutableSourcePath, sessionDigest)
 import Infector.Protocol.SourceText (sourceText)
 
@@ -287,6 +288,7 @@ campaign grouping root targets wrapper separator options = do
     entries <- decided . captureEntries =<< ask (DirectoryEntries captures id)
     markerLines <- traverse (fmap markerLine . readBytes . pathIn captures) (failureMarkerNames entries)
     decided (buildOutcome ending markerLines)
+    progress [CheckingMutants]
     plan <- readPlan root
     let suites = localTestSuites plan
     captureFiles <- traverse (captureOf . pathIn captures) (captureFileNames entries)
@@ -346,22 +348,33 @@ campaign grouping root targets wrapper separator options = do
                 pure (if closed then foldMap Map.keysSet (Map.restrictKeys selected (maybe Set.empty eligible missing)) else Set.empty)
     let certified = Set.intersection candidates eligibleIds
         eligiblePairs = Set.filter (\(l, r) -> Set.member l eligibleIds && Set.member r eligibleIds) pairs
+        sites = Map.unions [fmap ((path,) . mutantSpan) records | (path, records) <- Map.toList selected]
+        -- The selected mutants that a suite reached, which the campaign measures and counts in its lines.
+        sitesMeasured :: Map MutantId (Map Text value) -> Map MutantId (SourcePath, SourceSpan)
+        sitesMeasured = Map.intersection sites . Map.filter (not . Map.null)
     (baselineStatus, proven, reach) <- case Proof.schedule (`Set.member` certified) (Set.toAscList selectedIds) of
         Proof.SkipSuites ids -> pure (BaselineNotRun, ids, Map.empty)
         Proof.RunBaselines ids firstMutant remaining -> do
+            progress [RunningBaselines (Map.size numbered)]
             (firstDurations, firstReach) <- measure run
             (secondDurations, secondReach) <- measure (pathIn run "repeat")
-            let deadlines = fmap deadlineMicroseconds (Map.unionWith max firstDurations secondDurations)
+            let longest = Map.unionWith max firstDurations secondDurations
+                deadlines = fmap deadlineMicroseconds longest
                 scheduled = Map.intersectionWith (,) numbered deadlines
                 measured = Set.fromDistinctAscList (firstMutant : remaining)
-                reaching = Map.restrictKeys (Map.unionWith Map.union firstReach secondReach) measured
-            pure (BaselinePassed, ids, fmap (Map.intersection scheduled) reaching)
+                reaching = fmap (Map.intersection scheduled) (Map.restrictKeys (Map.unionWith Map.union firstReach secondReach) measured)
+            progress
+                ( [BaselineMeasured suite elapsed (deadlineMicroseconds elapsed) | (suite, elapsed) <- Map.toAscList longest]
+                    <> [MutantsSelected (Map.size (sitesMeasured reaching)) (Map.size (Map.filter Map.null reaching)) (length ids)]
+                )
+            pure (BaselinePassed, ids, reaching)
+    let measuredSites = sitesMeasured reach
     (observed, executions, duplicates) <-
         if Set.null eligiblePairs
             then do
-                (results, runsById) <- mutantPhase run Map.empty (startMutantPhase reach)
+                (results, runsById, _) <- mutantPhase run measuredSites 0 Map.empty (startMutantPhase reach)
                 pure (results, runsById, Map.empty)
-            else measureGroups run eligiblePairs reach
+            else measureGroups run measuredSites eligiblePairs reach
     let statuses = Map.union (Map.fromDistinctAscList [(key, Equivalent) | key <- proven]) observed
     reported <- decided (reportedFiles selected statuses)
     let finished = campaignReport setups reported
@@ -370,20 +383,24 @@ campaign grouping root targets wrapper separator options = do
     writeReports duplicates baselineStatus Nothing verdicts finished
     pure (statuses, terminal)
 
--- | Each selected ID either runs through the ordinary measurement path or refers to an earlier conclusive run.
-measureGroups :: FilePath -> Set.Set (MutantId, MutantId) -> Map MutantId (Map Text ((Int, SuiteSetup), Int)) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Map MutantId MutantId)
-measureGroups run pairs reach = foldM measure (Map.empty, Map.empty, Map.empty) (Map.toAscList reach)
+{- | Each selected ID either runs through the ordinary measurement path or refers to an earlier conclusive run.
+A duplicate gets its line at once with a time of zero, since it has no run.
+-}
+measureGroups :: FilePath -> Map MutantId (SourcePath, SourceSpan) -> Set.Set (MutantId, MutantId) -> Map MutantId (Map Text ((Int, SuiteSetup), Int)) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Map MutantId MutantId)
+measureGroups run sites pairs reach = (\(results, executions, duplicates, _) -> (results, executions, duplicates)) <$> foldM measure (Map.empty, Map.empty, Map.empty, 0) (Map.toAscList reach)
   where
     peers = Map.fromListWith Set.union [(r, Set.singleton l) | (l, r) <- Set.toList pairs]
-    measure (results, executions, duplicates) (key, suites) =
+    measure (results, executions, duplicates, written) (key, suites) =
         let observed candidate = Map.lookup candidate results `elem` [Just Killed, Just Survived]
             covered candidate = maybe False ((== Map.keysSet suites) . Map.keysSet) (Map.lookup candidate reach)
             candidates = Map.findWithDefault Set.empty key peers
          in case Proof.representative (`Map.member` reach) covered observed (Set.toAscList candidates) of
-                Just peer -> pure (Map.insert key Duplicate results, executions, Map.insert key peer duplicates)
+                Just peer -> do
+                    announced <- announce sites written key Duplicate 0
+                    pure (Map.insert key Duplicate results, executions, Map.insert key peer duplicates, announced)
                 Nothing -> do
-                    (measured, actualRuns) <- mutantPhase run executions (startMutantPhase (Map.singleton key suites))
-                    pure (Map.union measured results, actualRuns, duplicates)
+                    (measured, actualRuns, announced) <- mutantPhase run sites written executions (startMutantPhase (Map.singleton key suites))
+                    pure (Map.union measured results, actualRuns, duplicates, announced)
 
 -- | GHC's end column is exclusive, including at the start of the next line.
 overlaps :: [(Int, Int)] -> SourceSpan -> Bool
@@ -532,20 +549,43 @@ baseline run suite (number, setup) = do
     traced <- ask (DirectoryEntries trace id)
     pure (BaselineRun ending traced output, end - start)
 
--- | The statuses that the mutant phase gives from this step on, where each run gets a trace directory made just before it.
-mutantPhase :: FilePath -> SuiteExecutions -> MutantPhase ((Int, SuiteSetup), Int) -> Campaign (Map MutantId MutantStatus, SuiteExecutions)
-mutantPhase run executions step = case step of
-    PhaseComplete statuses -> pure (statuses, executions)
-    RunNext mutant suite ((number, setup), deadline) continue -> do
-        let paths :: MutantRunPaths
-            paths = mutantRunPaths run mutant number
-            trace :: FilePath
-            trace = mutantRunTrace paths
-        prepareSuiteDirectories trace
-        ending <- decided . startedSuite suite (setupExecutable setup) =<< ask (RunWithDeadline deadline (mutantRun setup trace mutant) (mutantRunStandardOutput paths) (mutantRunStandardError paths) id)
-        observation <- decided . observeRunEnding mutant suite ending =<< ask (DirectoryEntries trace id)
-        let executed = Map.insertWith Map.union mutant (Map.singleton suite (SuiteExecution observation paths)) executions
-        mutantPhase run executed (continue observation)
+{- | The statuses that the mutant phase gives from this step on, where each run gets a trace directory made just before it.
+Each decision of a measured mutant writes its line after the lines written so far, whose count comes first, and the result ends with the new count.
+A mutant's time runs from a clock reading before its first run to one at its decision.
+-}
+mutantPhase :: FilePath -> Map MutantId (SourcePath, SourceSpan) -> Int -> SuiteExecutions -> MutantPhase ((Int, SuiteSetup), Int) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Int)
+mutantPhase run sites = phase Nothing
+  where
+    phase :: Maybe Integer -> Int -> SuiteExecutions -> MutantPhase ((Int, SuiteSetup), Int) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Int)
+    phase started written executions step = case step of
+        PhaseComplete statuses -> pure (statuses, executions, written)
+        MutantDecided mutant status next -> do
+            elapsed <- maybe (pure 0) (\start -> subtract start <$> ask (MonotonicNanoseconds id)) started
+            announced <- announce sites written mutant status elapsed
+            phase Nothing announced executions next
+        RunNext mutant suite ((number, setup), deadline) continue -> do
+            let paths :: MutantRunPaths
+                paths = mutantRunPaths run mutant number
+                trace :: FilePath
+                trace = mutantRunTrace paths
+            start <- maybe (ask (MonotonicNanoseconds id)) pure started
+            prepareSuiteDirectories trace
+            ending <- decided . startedSuite suite (setupExecutable setup) =<< ask (RunWithDeadline deadline (mutantRun setup trace mutant) (mutantRunStandardOutput paths) (mutantRunStandardError paths) id)
+            observation <- decided . observeRunEnding mutant suite ending =<< ask (DirectoryEntries trace id)
+            let executed = Map.insertWith Map.union mutant (Map.singleton suite (SuiteExecution observation paths)) executions
+            phase (Just start) written executed (continue observation)
+
+{- | Write the line of a measured mutant's decision after this many lines, and give the count with that line.
+A mutant that no suite reached has no site in the map, so it gets no line and leaves the count unchanged.
+-}
+announce :: Map MutantId (SourcePath, SourceSpan) -> Int -> MutantId -> MutantStatus -> Integer -> Campaign Int
+announce sites written mutant status elapsed = case Map.lookup mutant sites of
+    Nothing -> pure written
+    Just (path, site) -> (written + 1) <$ progress [MutantMeasured (written + 1) (Map.size sites) status path site mutant elapsed]
+
+-- | Write the lines of this progress to standard error at once.
+progress :: [CampaignProgress] -> Campaign ()
+progress events = ask (WriteProgress (map progressLine events) ())
 
 prepareSuiteDirectories :: FilePath -> Campaign ()
 prepareSuiteDirectories trace = ask (MakeDirectories [trace, suiteTemporaryDirectory trace] ())

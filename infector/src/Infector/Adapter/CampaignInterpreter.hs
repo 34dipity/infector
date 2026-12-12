@@ -8,6 +8,7 @@ It decides nothing, since every choice and the order of every step live in the p
 
 A request's own handling turns the failures that its documentation names into answers.
 Any other @IOException@ of any request gives exactly the request's @abortLine@ and never the text of the operating system's error.
+Only @WriteProgress@ differs: it drops its lines when standard error can't take them, as the final lines of a run do.
 An exception that's no @IOException@ escapes to the caller, so an interruption still reaches it.
 A child process whose wait such an exception interrupts ends before the exception goes on.
 
@@ -84,12 +85,14 @@ import Infector.Core.CampaignProgram (
         RunCabal,
         RunSuite,
         RunWithDeadline,
-        WriteFileAtomically
+        WriteFileAtomically,
+        WriteProgress
     ),
     abortLine,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
+import Infector.Core.Pipeline (outputBytes)
 import Infector.Core.ProcessEnding (ProcessEnding, endingOfCode)
 import Infector.Core.Result (RunEnding (TimedOut))
 import Infector.Core.SuiteRun (SuiteRun (runArguments, runEnvironment, runExecutable, runWorkingDirectory), processRunEnding)
@@ -98,7 +101,7 @@ import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMis
 import System.Environment (getEnvironment, getExecutablePath)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (dropExtension, equalFilePath, isRelative, makeRelative, normalise, splitDirectories, takeDirectory, takeFileName, (</>))
-import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, openBinaryTempFileWithDefaultPermissions, stderr, withBinaryFile)
+import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, openBinaryTempFileWithDefaultPermissions, stderr, withBinaryFile)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Directory (closeDirStream, openDirStream)
 import System.Posix.Files (FileStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, isRegularFile)
@@ -148,6 +151,7 @@ performWith inspect step = case step of
     MonotonicNanoseconds continue -> answered (continue . toInteger <$> getMonotonicTimeNSec)
     RunSuite run output errors continue -> answered (continue <$> childEnding reapedEnding (startSuite False run output errors))
     RunWithDeadline deadline run output errors continue -> answered (continue <$> childEnding (waitWithDeadline deadline) (startSuite True run output errors))
+    WriteProgress progress next -> Right next <$ (try (ByteString.hPut stderr (outputBytes progress) >> hFlush stderr) :: IO (Either IOException ()))
   where
     aborted :: Either Text next
     aborted = Left (abortLine step)

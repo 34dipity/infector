@@ -22,6 +22,8 @@ module Infector.Core.Report (
     terminalReport,
     terminalReportWithRuns,
     terminalReportForRun,
+    CampaignProgress (..),
+    progressLine,
 ) where
 
 import Data.ByteString (ByteString)
@@ -43,7 +45,7 @@ import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Kille
 import Infector.Core.Workspace (MutantRunPaths (mutantRunStandardError, mutantRunStandardOutput))
 import Infector.Protocol.Json (Json (JsonArray, JsonNumber, JsonObject, JsonString), renderJson)
 import Infector.Protocol.Manifest (MutantRecord (mutantBoundaryOperand, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan, mutantVariant), RejectedCandidate, mutantKeyMembers, mutantOrder, mutantRecordId, reportedCandidateJson)
-import Infector.Protocol.MutantIdentity (MutantId, SourcePath, renderMutantId, renderOperatorId, renderSourcePath, spanEndLine, spanStartColumn, spanStartLine)
+import Infector.Protocol.MutantIdentity (MutantId, SourcePath, SourceSpan, renderMutantId, renderOperatorId, renderSourcePath, spanEndLine, spanStartColumn, spanStartLine)
 import Infector.Protocol.OperatorCatalog (OperatorSwap (swapExample, swapOriginal, swapReplacement), swapForPatch, usesComparisonOperand)
 import Infector.Protocol.SourceText (SourceText, sourceContents, spanContext, spanText, spanUtf16Columns)
 
@@ -146,6 +148,54 @@ terminalReportForRun options executions sources reach report =
             (prefix, suffix) <- spanContext source site
             covered <- spanText source site
             if covered == original then Just (prefix <> original <> suffix, prefix <> replacement <> suffix) else Nothing
+
+-- | What a campaign has reached while it runs, which a line on standard error names before the terminal report.
+type CampaignProgress :: Type
+data CampaignProgress
+    = -- | Cabal's test command succeeded, and the campaign reads the build's mutants.
+      CheckingMutants
+    | -- | The two baseline passes of this many suites start.
+      RunningBaselines Int
+    | -- | The suite with this id, the longer of its two baselines in nanoseconds, and the deadline in microseconds of its runs with an active mutant.
+      BaselineMeasured Text Integer Int
+    | -- | The selected mutants that the campaign measures, those that no suite reached, and those proved equivalent.
+      MutantsSelected Int Int Int
+    | -- | The measured mutant at this position of this many, its status, its file and span, its id, and the nanoseconds from before its first run to its decision.
+      MutantMeasured Int Int MutantStatus SourcePath SourceSpan MutantId Integer
+    deriving stock (Eq, Show)
+
+{- | The line that names the progress, which starts with @infector: @.
+A count of one names its noun in the singular, and a path or a suite id goes through @inertText@ with its line feeds escaped.
+The count of selected mutants is the sum of the three counts, since the campaign measures each selected mutant, finds it unreached, or proves it equivalent.
+The measured count always appears, and each other count appears only when it's more than zero, beside the status that @renderMutantStatus@ gives.
+A time renders in seconds with one decimal and a space before the unit, rounded half up, and a negative time renders as @0.0 s@.
+-}
+progressLine :: CampaignProgress -> Text
+progressLine progress =
+    "infector: " <> case progress of
+        CheckingMutants -> "checking the build's mutants"
+        RunningBaselines suites -> "running " <> counted suites "suite" <> " twice without a mutation"
+        BaselineMeasured suite elapsed deadline -> "baseline " <> inert suite <> " " <> seconds elapsed <> ", deadline " <> seconds (1000 * toInteger deadline)
+        MutantsSelected measured unreached equivalent ->
+            counted (measured + unreached + equivalent) "mutant"
+                <> " selected: "
+                <> Text.intercalate ", " ((number measured <> " to measure") : [number count <> " " <> renderMutantStatus status | (count, status) <- [(unreached, NotReached), (equivalent, Equivalent)], count > 0])
+        MutantMeasured position total status path site mutant elapsed ->
+            "[" <> number position <> "/" <> number total <> "] " <> renderMutantStatus status <> " " <> inert (renderSourcePath path) <> ":" <> number (spanStartLine site) <> ":" <> number (spanStartColumn site) <> " " <> renderMutantId mutant <> " " <> seconds elapsed
+  where
+    counted :: Int -> Text -> Text
+    counted count noun = number count <> " " <> noun <> if count == 1 then "" else "s"
+
+    number :: Int -> Text
+    number = Text.pack . show
+
+    inert :: Text -> Text
+    inert = inertText EscapeLineFeeds . Text.unpack
+
+    seconds :: Integer -> Text
+    seconds nanoseconds = Text.pack (show (tenths `div` 10) <> "." <> show (tenths `mod` 10) <> " s")
+      where
+        tenths = (max 0 nanoseconds + 50000000) `div` 100000000
 
 diagnosticLabel :: MutantStatus -> Maybe Text
 diagnosticLabel status = case status of

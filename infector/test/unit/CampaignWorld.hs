@@ -72,7 +72,8 @@ import Infector.Core.CampaignProgram (
         RunCabal,
         RunSuite,
         RunWithDeadline,
-        WriteFileAtomically
+        WriteFileAtomically,
+        WriteProgress
     ),
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
@@ -173,6 +174,8 @@ data Event
     | ListedEntries FilePath
     | Walked FilePath
     | RanSuite RunView FilePath FilePath
+    | -- | The lines that the program wrote to standard error at once.
+      WroteProgress [Text]
     deriving stock (Eq, Show)
 
 {- | Runs the program in the world, and gives its result and the world at its end.
@@ -261,6 +264,7 @@ answer world step = case step of
         now : later -> pure (continue now, world{worldClock = later})
     RunWithDeadline deadline run stdout stderr continue ->
         answer world{worldDeadlines = deadline : worldDeadlines world} (RunSuite run stdout stderr (continue . fmap processRunEnding))
+    WriteProgress written next -> pure (next, logged (WroteProgress written) world)
     RunSuite run standardOutput standardError continue -> do
         let environment = runEnvironment run
             view = RunView (runExecutable run) (runArguments run) (runWorkingDirectory run) (Map.toList environment) (runTraceDirectory run)
