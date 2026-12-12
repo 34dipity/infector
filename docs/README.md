@@ -8,9 +8,15 @@ Exit status 2 means a result was inconclusive and the run found no undetected mu
 A failing baseline exits with status 3, a failing build with status 4, and an infrastructure error with status 5.
 Use `infector run --mutant ID` to rerun one change after adding an assertion.
 The CLI builds its bundled plugin automatically.
-The bundled plugin serves GHC 9.14.1 with cabal-install 3.16.1.0.
-It also serves GHC 9.14.2 with cabal-install 3.18.2.0.
-Under any other pair, `infector run` exits with status 4 and names the pair that it found and each pair that the plugin serves.
+The bundled plugin serves any release of GHC 9.12 or 9.14 with cabal-install 3.16.1.0 or any later release of 3.16 or 3.18.
+Under any other toolchain, including a prerelease of GHC, `infector run` exits with status 4 before it builds anything.
+Its line names the versions it found and the series that the plugin serves.
+Under GHC 9.10.3 with cabal-install 3.18.2.0, the line reads as follows.
+
+```text
+infector: can't load the compiler plugin: the bundled plugin requires GHC 9.12 or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.10.3 with cabal-install 3.18.2.0
+```
+
 If you supply `--plugin-package-db` and `--plugin-unit-id`, use a plugin that records its mutation manifests as GHC interface dependencies.
 Infector loads the registered shared library and leaves package resolution to the target project.
 A custom plugin receives `--require-module-option` and the session path as its external plugin options.

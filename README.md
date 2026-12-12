@@ -5,7 +5,7 @@ Find changes to Haskell code that your Cabal tests miss.
 ## Installation
 
 ```sh
-# On Linux or macOS, use GHC 9.14.2 with cabal-install 3.18.2.0, or GHC 9.14.1 with cabal-install 3.16.1.0.
+# On Linux or macOS, use a release of GHC 9.12 or 9.14 with cabal-install 3.16.1.0 or a later release of 3.16 or 3.18.
 cabal update
 mkdir -p "$HOME/.local/bin"
 cabal install infector --installdir="$HOME/.local/bin" --install-method=copy

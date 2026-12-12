@@ -58,7 +58,6 @@ import Infector.Core.CampaignFailure (
         UnusableRandomBytes,
         UnwritableFile
     ),
-    Toolchain (Toolchain),
     campaignExitStatus,
     renderCampaignFailure,
  )
@@ -68,6 +67,7 @@ import Infector.Core.ExitStatus (ExitStatus (BaselineFailed, BuildFailed, Infras
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds, KeepLineFeeds), inertText)
 import Infector.Core.MutableSources (DescriptionError (DescriptionError), PackageDescriptionFailure (UnreadablePackageDescription))
 import Infector.Core.SuiteRun (ProcessEnding (ExitedWith, KilledBy))
+import Infector.Core.Toolchain (Toolchain (Toolchain))
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath, parseMutantId, parseSourcePath)
 import Infector.Protocol.Path (AbsolutePath, parseAbsolutePath)
 import Infector.Protocol.Session (SessionRejection (FileWithoutSourcePath, UnrepresentablePath))
@@ -307,8 +307,8 @@ examples = do
         , (CaptureFailed ["missing-salt", "value-not-unicode PATH"], "infector: a capture failed: missing-salt, value-not-unicode PATH")
         , (PluginProvisionFailed "offline build failed", "infector: can't load the compiler plugin: offline build failed")
         ,
-            ( UnservedToolchain (Toolchain "ghc-9.12.4" "3.18.2.0")
-            , "infector: can't load the compiler plugin: the bundled plugin requires ghc-9.14.1 with cabal-install 3.16.1.0 or ghc-9.14.2 with cabal-install 3.18.2.0, but the campaign found ghc-9.12.4 with cabal-install 3.18.2.0"
+            ( UnservedToolchain (Toolchain "ghc-9.10.3" "3.18.2.0")
+            , "infector: can't load the compiler plugin: the bundled plugin requires GHC 9.12 or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.10.3 with cabal-install 3.18.2.0"
             )
         , (CabalDidNotStart, "infector: cabal didn't start")
         , (BuildFailedWithStatus 1, "infector: the build failed with status 1")

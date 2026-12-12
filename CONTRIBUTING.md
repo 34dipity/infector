@@ -17,7 +17,7 @@ eval "$(mise env -s bash)"
 ```
 
 To try a change with the CLI, install it from the checkout.
-With GHC 9.14.1 and cabal-install 3.16.1.0, add `--project-file=cabal.project.ghc-9.14.1` to the command.
+With GHC 9.14.1, 9.12.4, or 9.12.1, add the project file of that release to the command, such as `--project-file=cabal.project.ghc-9.12.4`.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -44,10 +44,13 @@ In a pull request, link the issue and include the command and result that verify
 Run `mise x -- cabal update` and `mise run deps:outdated` to compare every package in `cabal.project` and the root freeze file with Hackage.
 Cabal lists newer major versions and updates to frozen packages.
 The check fails when a direct dependency excludes a newer release in its current major series.
-When updating the compiler or cabal-install, verify the pair with the bundled plugin and regenerate the freeze file with the selected compiler.
-Keep the previous pair reproducible with its own Cabal project file and freeze file.
+When updating the compiler or cabal-install, verify the release with the bundled plugin and regenerate the freeze file with the selected compiler.
+Keep the previous release reproducible with its own Cabal project file and freeze file.
 Run `mise run test:compatibility` to build and exercise the plugin with GHC 9.14.1, cabal-install 3.16.1.0, and `cabal.project.ghc-9.14.1.freeze`.
 Run `mise run test:plugin-ghc-9.12` to run the plugin's suites with GHC 9.12.4, cabal-install 3.18.2.0, and `cabal.project.ghc-9.12.4.freeze`.
+Run `mise run test:compatibility-ghc-9.12` to build the CLI with GHC 9.12.4 and run its unit and contract suites.
+The task then runs campaigns through that build and through a build with GHC 9.12.1, cabal-install 3.16.1.0, and `cabal.project.ghc-9.12.1.freeze`.
+Run `mise run test:distribution-ghc-9.12` to install the CLI from its source archive with GHC 9.12.4 and run a campaign with it.
 
 ## Prepare a GitHub release
 

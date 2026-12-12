@@ -16,8 +16,6 @@ Seven of them hold text from the file system, which never comes from the environ
 -}
 module Infector.Core.CampaignFailure (
     CampaignFailure (..),
-    Toolchain (..),
-    servedToolchains,
     campaignExitStatus,
     renderCampaignFailure,
 ) where
@@ -35,21 +33,10 @@ import Infector.Core.ExitStatus (ExitStatus (BaselineFailed, BuildFailed, Infras
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds, KeepLineFeeds), inertText)
 import Infector.Core.MutableSources (DescriptionError (DescriptionError), PackageDescriptionFailure (IncompletePackageConfiguration, UnreadablePackageDescription))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
+import Infector.Core.Toolchain (Release (Release), ServedToolchains (ServedToolchains), Toolchain (Toolchain), renderRelease, servedToolchains)
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath, renderMutantId, renderSourcePath)
 import Infector.Protocol.Path (AbsolutePath, renderAbsolutePath)
 import Infector.Protocol.Session (SessionRejection (FileWithoutSourcePath, UnrepresentablePath))
-
--- | A compiler id such as @ghc-9.14.2@ and the version of cabal-install, as @cabal path@ prints them.
-type Toolchain :: Type
-data Toolchain = Toolchain
-    { toolchainCompiler :: Text
-    , toolchainCabal :: Text
-    }
-    deriving stock (Eq, Show)
-
--- | The toolchains that the bundled plugin serves, in the order that the failure names them.
-servedToolchains :: [Toolchain]
-servedToolchains = [Toolchain "ghc-9.14.1" "3.16.1.0", Toolchain "ghc-9.14.2" "3.18.2.0"]
 
 -- | Why a campaign stopped before it had results.
 type CampaignFailure :: Type
@@ -215,7 +202,7 @@ renderCampaignFailure failure = case failure of
         line ("Cabal-syntax can't read " <> inert path <> " at line " <> number row <> ", column " <> number column <> ": " <> detail message)
     PluginProvisionFailed reason -> line ("can't load the compiler plugin: " <> inert (Text.unpack reason))
     UnservedToolchain found ->
-        line ("can't load the compiler plugin: the bundled plugin requires " <> Text.intercalate " or " (map toolchain servedToolchains) <> ", but the campaign found " <> toolchain found)
+        line ("can't load the compiler plugin: the bundled plugin requires " <> served servedToolchains <> ", but the campaign found " <> toolchain found)
     PackageWithoutTestSuite path -> line (inert path <> " declares no test suite")
     CaptureFailed markerLines -> line ("a capture failed: " <> Text.intercalate ", " (map inertOf markerLines))
     CabalDidNotStart -> line "cabal didn't start"
@@ -292,6 +279,16 @@ renderCampaignFailure failure = case failure of
 
     toolchain :: Toolchain -> Text
     toolchain (Toolchain compiler cabal) = inertOf compiler <> " with cabal-install " <> inertOf cabal
+
+    served :: ServedToolchains -> Text
+    served (ServedToolchains ghc cabal) = "GHC " <> alternatives ghc <> " with cabal-install " <> alternatives cabal
+      where
+        alternatives :: NonEmpty Release -> Text
+        alternatives = Text.intercalate " or " . map earliest . toList
+
+        earliest :: Release -> Text
+        earliest (Release series []) = renderRelease (Release series [])
+        earliest release@(Release series _) = renderRelease (Release series []) <> " (" <> renderRelease release <> " or later)"
 
     paths :: [FilePath] -> Text
     paths = Text.intercalate ", " . map inert

@@ -1254,17 +1254,25 @@ An advisory lock from the operating system serializes the construction of an ent
 The plugin depends only on GHC boot packages, so the build needs no store entry and no package index.
 
 Before it builds the bundled plugin, the CLI reads the compiler's path and id, its binary interface tag, and the version of cabal-install from `cabal path`.
-The bundled plugin serves GHC 9.14.1 with cabal-install 3.16.1.0.
-It also serves GHC 9.14.2 with cabal-install 3.18.2.0.
-One definition, `servedToolchains` of `Infector.Core.CampaignFailure`, lists those pairs for the check and for its failure.
-Under any other pair, the campaign stops with status 4 before cabal builds anything.
-Its line names each pair that the plugin serves and the compiler id and the cabal-install version that cabal reported.
+The bundled plugin serves any release of GHC 9.12 or 9.14 with cabal-install 3.16.1.0 or any later release of 3.16 or 3.18.
+The record [serve every patch release of a verified series](adr/serve-every-patch-release-of-a-verified-series.md) gives the reasons.
+`Infector.Core.Toolchain` reads a GHC release from a compiler id of `ghc-` and three numeric components, the last at least 1.
+It reads a cabal-install release from a version of four numeric components.
+It refuses any other text as it refuses an unserved release, so a prerelease id such as `ghc-9.14.0.20250819` gets no campaign.
+One definition, `servedToolchains` of `Infector.Core.Toolchain`, lists the earliest served release of each served series for the check and for its failure.
+The earliest served release of cabal-install 3.16 is 3.16.1.0, because `cabal path` of 3.16.0.0 reports no binary interface tag.
+Under any other toolchain, the campaign stops with status 4 before cabal builds anything.
+Its line names each served series, the earliest served release where the series' first release isn't served, and the compiler id and cabal-install version that cabal reported.
+
+```text
+infector: can't load the compiler plugin: the bundled plugin requires GHC 9.12 or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.10.3 with cabal-install 3.18.2.0
+```
+
 Both reported values go through `inertText`, as other text from outside infector does.
 The check comes before the tag, so a cabal-install that reports no tag, such as 3.14, gets the same line.
-A served pair without a tag also stops with status 4, since the tag keys the cache entry.
+A served toolchain without a tag also stops with status 4, since the tag keys the cache entry.
 With `--plugin-package-db` and `--plugin-unit-id`, the campaign skips the check.
-The plugin's package also builds with GHC 9.12.4, and a campaign under that compiler can name such a build with those two options.
-The bundled plugin still serves only the two pairs of GHC 9.14.
+The plugin's bounds admit the boot packages of GHC 9.12.1, the first release of the older served series.
 
 Experiment 3 showed that those dependencies alone don't keep cabal off the network.
 With the normal cabal directory, `--active-repositories=:none` and `--offline` built the plugin with the network blocked.
@@ -2269,7 +2277,8 @@ The compile suite runs GHC in-process through the `ghc` library and registers `I
 Besides `ghc-api`, the compile suite is thus the one component that lists the `ghc` library as a direct dependency.
 Its modules live in `test/compile` and `test/common`, except a module whose text differs between GHC series, which has one variant in `test/compile-ghc-9.12` and one in `test/compile-ghc-9.14`.
 The task `test:plugin-ghc-9.12` runs both suites of the plugin with GHC 9.12.4 and the project file `cabal.project.ghc-9.12.4`.
-The project lists only the plugin's package, because the other packages require `base` 4.22.
+The project lists the plugin's package and the CLI's package.
+It leaves out the development package, which requires `base` 4.22.
 Its freeze file pins the versions of the dependencies.
 Each session gets a fresh output directory and its own unit id, and it compiles fixture modules with `-dcore-lint`, `-dstg-lint`, and `-dcmm-lint` at `-O0` or `-O1`.
 A later session through `compileAgain` compiles as `compile` does, over the output directory and the unit id of one earlier session, so a test can observe GHC's recompilation check.
@@ -2435,7 +2444,7 @@ The content-addressed session file makes the question moot, because every change
 
 If `waitid` with `WNOWAIT` doesn't behave as expected on macOS, the contract tests of the execution engine work decide the replacement.
 
-The product's future dependencies must support GHC 9.14.1, and the work that introduces each dependency checks that support with `cabal build --dry-run`.
+The product's future dependencies must support GHC 9.12.1 and 9.14.1, and the work that introduces each dependency checks that support with `cabal build --dry-run`.
 A dependency without support gives way to an alternative with the same role.
 
 ## Later work
