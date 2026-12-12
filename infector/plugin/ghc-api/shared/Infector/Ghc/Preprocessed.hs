@@ -15,10 +15,10 @@ import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
-import GHC.Driver.Env (HscEnv (hsc_logger, hsc_tmpfs, hsc_unit_env))
+import GHC.Driver.Env (HscEnv (hsc_dflags, hsc_logger, hsc_tmpfs))
+import GHC.Driver.Pipeline.Execute (runCppPhase)
 import GHC.Driver.Session (DynFlags (includePaths, tmpDir), IncludeSpecs (includePathsQuote))
-import GHC.SysTools.Cpp (CppOpts (CppOpts), doCpp)
-import GHC.SysTools.Tasks (SourceCodePreprocessor (SCPHsCpp), runUnlit)
+import GHC.SysTools.Tasks (runUnlit)
 import GHC.Utils.CliOption (Option (FileOption, Option))
 import GHC.Utils.Logger (pushLogHook)
 import GHC.Utils.TmpFs (TempFileLifetime (TFL_CurrentModule), newTempName)
@@ -193,7 +193,7 @@ preprocessEdit phases env flags name edited = case phases of
         runUnlit logger flags [Option "-h", Option header, FileOption "" input, FileOption "" output]
         pure output
 
+    -- GHC's own phase chooses the options of the Haskell preprocessor, whose fields differ between GHC 9.10.1 and later releases.
     cpp options input = do
         output <- temporary "hspp"
-        doCpp logger temps options (hsc_unit_env env) (CppOpts SCPHsCpp True) input output
-        Bytes.readFile output
+        Bytes.readFile =<< runCppPhase env{hsc_dflags = options, hsc_logger = logger} input output
