@@ -5,27 +5,29 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes)
 import Data.Text qualified as Text
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce), Supervisor, capturedText)
 import Infector.Core.CampaignProgram (GitCommit (GitCommit))
 import Infector.Protocol.MutantIdentity (SourcePath, renderSourcePath)
 import System.Exit (ExitCode (ExitSuccess))
-import System.Process (CreateProcess (cwd), proc, readCreateProcessWithExitCode)
+import System.Process (CreateProcess (cwd), proc)
 import Text.Read (readMaybe)
 
-gitAt :: FilePath -> [String] -> IO (ExitCode, String, String)
-gitAt root arguments = readCreateProcessWithExitCode ((proc "git" ("--literal-pathspecs" : arguments)){cwd = Just root}) ""
+-- | Runs @git@ with literal pathspecs in the root as a supervised child, and gives its exit code and its standard output.
+gitAt :: Supervisor -> FilePath -> [String] -> IO (ExitCode, String)
+gitAt supervisor root arguments = capturedText supervisor KilledAtOnce ((proc "git" ("--literal-pathspecs" : arguments)){cwd = Just root})
 
-resolveCommit :: FilePath -> String -> IO (Maybe GitCommit)
-resolveCommit root reference = do
-    (status, output, _) <- gitAt root ["rev-parse", "--verify", "--end-of-options", reference <> "^{commit}"]
+resolveCommit :: Supervisor -> FilePath -> String -> IO (Maybe GitCommit)
+resolveCommit supervisor root reference = do
+    (status, output) <- gitAt supervisor root ["rev-parse", "--verify", "--end-of-options", reference <> "^{commit}"]
     pure $ case (status, lines output) of
         (ExitSuccess, [commit]) -> Just (GitCommit commit)
         _ -> Nothing
 
-changedLines :: FilePath -> GitCommit -> [SourcePath] -> IO (Map SourcePath [(Int, Int)])
-changedLines root (GitCommit commit) paths = Map.fromList <$> traverse rangesFor paths
+changedLines :: Supervisor -> FilePath -> GitCommit -> [SourcePath] -> IO (Map SourcePath [(Int, Int)])
+changedLines supervisor root (GitCommit commit) paths = Map.fromList <$> traverse rangesFor paths
   where
     checked arguments = do
-        (status, output, _) <- gitAt root arguments
+        (status, output) <- gitAt supervisor root arguments
         if status == ExitSuccess then pure output else ioError (userError "could not read Git changes")
     rangesFor path = do
         let file = Text.unpack (renderSourcePath path)

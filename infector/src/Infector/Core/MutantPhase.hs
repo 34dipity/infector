@@ -17,7 +17,6 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Semigroup (Arg (Arg))
-import Data.Set (Set)
 import Data.Text (Text)
 import Infector.Core.Result (Classification (Decided, Undecided), MutantStatus, RunObservation, classifyMutant)
 import Infector.Protocol.MutantIdentity (MutantId)
@@ -67,14 +66,15 @@ startMutantPhase reach = nextMutant (Map.toAscList reach) Map.empty
         Undecided (key@(Arg suite value) :| _) -> RunNext mutant suite value (\observation -> nextRun mutant (Map.insert key (Just observation) observed) rest statuses)
 
 {- | The mutants of this reach whose status these observations alone decide, so that the phase asks for no run of theirs that the observations lack.
+Each has that status and the runs that the phase asks for, each suite's id with the input's value.
 The phase of each mutant alone gives the runs that it asks for, since a mutant's runs follow from its own observations.
-A mutant without a reaching suite needs no run, so it always belongs to them.
+A mutant without a reaching suite needs no run, so it always belongs to them as @not-reached@ without a run.
 -}
-decidedFrom :: forall suite. (MutantId -> Text -> Maybe RunObservation) -> Map MutantId (Map Text suite) -> Set MutantId
-decidedFrom observed reach = Map.keysSet (Map.filterWithKey (\mutant suites -> decides (startMutantPhase (Map.singleton mutant suites))) reach)
+decidedFrom :: forall suite. (MutantId -> Text -> Maybe RunObservation) -> Map MutantId (Map Text suite) -> Map MutantId (MutantStatus, Map Text suite)
+decidedFrom observed = Map.mapMaybeWithKey (\mutant suites -> decision Map.empty (startMutantPhase (Map.singleton mutant suites)))
   where
-    decides :: MutantPhase suite -> Bool
-    decides step = case step of
-        RunNext mutant suite _ continue -> maybe False (decides . continue) (observed mutant suite)
-        MutantDecided _ _ next -> decides next
-        PhaseComplete _ -> True
+    decision :: Map Text suite -> MutantPhase suite -> Maybe (MutantStatus, Map Text suite)
+    decision runs step = case step of
+        RunNext mutant suite value continue -> decision (Map.insert suite value runs) . continue =<< observed mutant suite
+        MutantDecided _ status _ -> Just (status, runs)
+        PhaseComplete _ -> Nothing

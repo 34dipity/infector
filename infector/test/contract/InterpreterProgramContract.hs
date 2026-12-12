@@ -14,6 +14,7 @@ import Infector.Core.CampaignProgram (
     abortLine,
     request,
  )
+import Infector.Core.Interruption (Waited (Answered))
 import Infector.Protocol.Digest (fingerprintOf)
 import InterpreterTree (namesIn, withBase)
 import System.Directory (createDirectory)
@@ -69,7 +70,7 @@ interfaceReads = withBase $ \base -> do
         _ <- request (WriteFileAtomically interface (responseOf [(spanning rules, "other")]) id)
         changed <- request (ReadInterfaceEvidence compiler interface (Just (rules, "rules")) id)
         pure (edits, scope, changed)
-    result @?= Right (True, UsesManifest, UnknownInterface)
+    result @?= Right (Answered True, Answered UsesManifest, Answered UnknownInterface)
     invocations <- Bytes.readFile (interface <> ".reads")
     Bytes.lines invocations @?= ["read", "read"]
 
@@ -88,7 +89,7 @@ failedInterfaceRead = withBase $ \base -> do
     accepted <- evidence
     writeCompiler compiler 1
     rejected <- evidence
-    (accepted, rejected) @?= (Right (True, UsesManifest), Right (False, UnknownInterface))
+    (accepted, rejected) @?= (Right (Answered True, Answered UsesManifest), Right (Answered False, Answered UnknownInterface))
 
 {- | A program that makes a directory, a new directory below it, writes a file there, reads the file back, and asks for the new directory again.
 Its value holds each answer in order, so a request performed twice or out of order changes it.

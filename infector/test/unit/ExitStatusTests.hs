@@ -9,6 +9,7 @@ import Infector.Core.ExitStatus (
     completedExitStatus,
     exitStatusCode,
  )
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate))
 import Infector.Core.Result (MutantStatus (Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), summarize)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
@@ -18,8 +19,8 @@ exitStatusTests :: TestTree
 exitStatusTests =
     testGroup
         "exit status"
-        [ testCase "gives each status its code" $
-            [(status, exitStatusCode status) | status <- [GatePassed, UndetectedMutants, InconclusiveResults, BaselineFailed, BuildFailed, InfrastructureError, UsageError, Interrupted]]
+        [ testCase "gives each status its code, and an interruption 128 plus its signal's number" $
+            [(status, exitStatusCode status) | status <- [GatePassed, UndetectedMutants, InconclusiveResults, BaselineFailed, BuildFailed, InfrastructureError, UsageError] <> map Interrupted [minBound .. maxBound]]
                 @?= [ (GatePassed, 0)
                     , (UndetectedMutants, 1)
                     , (InconclusiveResults, 2)
@@ -27,7 +28,9 @@ exitStatusTests =
                     , (BuildFailed, 4)
                     , (InfrastructureError, 5)
                     , (UsageError, 64)
-                    , (Interrupted, 130)
+                    , (Interrupted Hangup, 129)
+                    , (Interrupted Interrupt, 130)
+                    , (Interrupted Terminate, 143)
                     ]
         , completedTests
         ]

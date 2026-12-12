@@ -47,6 +47,8 @@ data MutantStatus
       Equivalent
     | -- | Another selected ID represents the same edit and has a conclusive measurement.
       Duplicate
+    | -- | A signal interrupted the campaign before it decided the mutant, so the same command measures it later.
+      Pending
     deriving stock (Bounded, Enum, Eq, Ord, Show)
 
 {- | Render the status field of a native report.
@@ -63,6 +65,7 @@ renderMutantStatus status = case status of
     Ignored -> "ignored"
     Equivalent -> "equivalent"
     Duplicate -> "duplicate"
+    Pending -> "pending"
 
 -- | How one run of a suite ended.
 type RunEnding :: Type
@@ -175,6 +178,7 @@ data Summary = Summary
     , summaryIgnored :: Int
     , summaryEquivalent :: Int
     , summaryDuplicate :: Int
+    , summaryPending :: Int
     }
     deriving stock (Eq, Show)
 
@@ -191,6 +195,7 @@ summarize statuses =
         , summaryIgnored = count Ignored
         , summaryEquivalent = count Equivalent
         , summaryDuplicate = count Duplicate
+        , summaryPending = count Pending
         }
   where
     count :: MutantStatus -> Int
@@ -208,3 +213,4 @@ summaryCount status summary = case status of
     Ignored -> summaryIgnored summary
     Equivalent -> summaryEquivalent summary
     Duplicate -> summaryDuplicate summary
+    Pending -> summaryPending summary

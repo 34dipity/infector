@@ -25,10 +25,11 @@ import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Text.Read (decimal)
 import Infector.Adapter.CampaignInterpreter (perform)
 import Infector.Core.CampaignProgram (Step (RunSuite, RunWithDeadline))
+import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Result (RunEnding (TimedOut))
 import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
-import InterpreterTree (answer, expectedBytes, namesIn, withBase)
+import InterpreterTree (answer, answered, expectedBytes, namesIn, withBase)
 import ProcessLock (exclusively)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
@@ -103,7 +104,7 @@ runWithin :: ParentInput -> SuiteRun -> FilePath -> FilePath -> IO (Maybe Proces
 runWithin input run standardOutput standardError =
     exclusively . parent $
         timeout (20 * 1000000) (answer (RunSuite run standardOutput standardError id))
-            >>= maybe (assertFailure "the run passed its deadline of 20 seconds") pure
+            >>= maybe (assertFailure "the run passed its deadline of 20 seconds") answered
   where
     parent :: IO a -> IO a
     parent = case input of
@@ -136,7 +137,7 @@ deadlineEndsChild = withBase $ \base -> do
                 Right _ -> pure False
     bracket reader closeFd $ \descriptor -> withFile release ReadWriteMode $ \control ->
         flip finally (hPutStrLn control "") $ do
-            ending <- answer run
+            ending <- answered =<< answer run
             childStarted <- doesFileExist started
             closed <- timeout 1000000 (waitForClose descriptor)
             (ending, childStarted, closed) @?= (Just TimedOut, True, Just True)
@@ -332,7 +333,7 @@ noOtherDescriptor = withBase $ \base -> exclusively $ do
     ended <- timeout 1000000 (ByteString.hGetContents reader)
     result <- timeout (20 * 1000000) (takeMVar finished)
     (running, ended, fmap (either (\(failure :: IOException) -> Left (show failure)) (either (Left . show) Right)) result)
-        @?= (True, Just "", Just (Right (Just (ExitedWith 0))))
+        @?= (True, Just "", Just (Right (Answered (Just (ExitedWith 0)))))
   where
     -- Whether the file appears, asked every tenth of a second for this many tries.
     waitFor :: FilePath -> Int -> IO Bool

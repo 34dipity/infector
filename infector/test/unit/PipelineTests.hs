@@ -23,10 +23,11 @@ import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler), Step (R
 import Infector.Core.CaptureProtocol (renderSalt, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), usageText)
-import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, UndetectedMutants, UsageError), exitStatusCode)
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), RunOutcome (CampaignCompleted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, captureEntries, currentHashes, interpretedExit, markerLine, outcomeExit, protocolPath, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), Waited (Answered, InterruptedBy))
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, captureEntries, currentHashes, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
-import Infector.Core.Result (MutantStatus (Killed, Survived, Timeout), summarize)
+import Infector.Core.Result (MutantStatus (Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
 import Infector.Protocol.Digest (digestOf)
 import Infector.Protocol.Manifest (MutantRecord (MutantRecord), mutantRecordId)
@@ -189,6 +190,24 @@ pipelineTests =
             , testCase "writes the report lines for a completed campaign and exits with the status of its counts" $
                 [outcomeExit (CampaignCompleted (summarize statuses) ["result"]) | statuses <- [[], [Killed, Survived], [Killed, Timeout]]]
                     @?= [(["result"], GatePassed), (["result"], UndetectedMutants), (["result"], InconclusiveResults)]
+            , testCase "writes one line for an interruption before the first mutant ran, and ends by the signal" $
+                [outcomeExit (CampaignInterrupted signal BeforeMutantRuns) | signal <- [minBound .. maxBound]]
+                    @?= [ (["infector: interrupted by SIGHUP before the first mutant ran"], Interrupted Hangup)
+                        , (["infector: interrupted by SIGINT before the first mutant ran"], Interrupted Interrupt)
+                        , (["infector: interrupted by SIGTERM before the first mutant ran"], Interrupted Terminate)
+                        ]
+            , testCase "writes the counts and the mutants left for an interruption among the mutant runs, a count of one in the singular, and ends by the signal" $
+                [ outcomeExit (CampaignInterrupted signal (DuringMutantRuns (summarize statuses) measured))
+                | (signal, statuses, measured) <- [(Interrupt, replicate 20 Killed <> [Survived] <> replicate 44 NotReached <> replicate 24 Pending, 45), (Terminate, [Pending], 1)]
+                ]
+                    @?= [ (["infector: 20 killed, 1 survived, 44 not-reached, 24 pending", "infector: interrupted by SIGINT with 24 of the 45 mutants to measure left, and the same command continues from the journal"], Interrupted Interrupt)
+                        , (["infector: 1 pending", "infector: interrupted by SIGTERM with 1 of the 1 mutant to measure left, and the same command continues from the journal"], Interrupted Terminate)
+                        ]
+            , testCase "takes a program's own outcome after the project's lock, and an interruption of the lock's wait as one before the first mutant ran" $
+                [outcomeAfterProjectLock (Answered (UsageFailed (UnknownCommand "build"))), outcomeAfterProjectLock (InterruptedBy Hangup)]
+                    @?= [UsageFailed (UnknownCommand "build"), CampaignInterrupted Hangup BeforeMutantRuns]
+            , testCase "names the wait for the project's lock in one line" $
+                projectLockWaitLine @?= "infector: waiting for another campaign in this project to end"
             , testCase "ends a request that the interpreter couldn't answer with its one line and the status 5" $ do
                 interpretedExit (Left (abortLine (RandomBytes 16 id))) @?= (["infector: can't get random bytes"], InfrastructureError)
                 exitStatusCode InfrastructureError @?= 5

@@ -17,6 +17,7 @@ module LayoutProject (
     runDirectoryOf,
     expectedReport,
     expectedReportWithRuns,
+    interruptedReport,
     planWith,
     actsOf,
     twoSuiteWorld,
@@ -29,7 +30,7 @@ module LayoutProject (
     otherSource,
 ) where
 
-import CampaignWorld (Entry (Directory, RegularFile), SuiteAct (SuiteAct), World (World, worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldElapsed, worldEntries, worldEnvironment, worldExecutable, worldLog, worldRandom, worldRoot, worldSeparator, worldSuites, worldUnwritable), WorldCabal (WorldCabal, cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalPrepended, cabalRemoved, cabalSession, cabalSuites), cabalSpelling, (</>))
+import CampaignWorld (Entry (Directory, RegularFile), SuiteAct (SuiteAct), World (World, worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldElapsed, worldEntries, worldEnvironment, worldExecutable, worldInterruption, worldLog, worldRandom, worldRoot, worldSeparator, worldSuites, worldUnwritable, worldWaits), WorldCabal (WorldCabal, cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalPrepended, cabalRemoved, cabalSession, cabalSuites), cabalSpelling, (</>))
 import CompositionExamples (composedOf)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString (ByteString)
@@ -45,6 +46,8 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Infector.Core.CaptureProtocol (RunId, runIdOf, saltFromBytes)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (Removed, SetTo))
+import Infector.Core.ExitStatus (ExitStatus (Interrupted))
+import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
 import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithSources)
 import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Survived))
@@ -241,6 +244,8 @@ projectWorld values suites =
         , worldSuites = Map.fromList [(executable, acts) | (_, executable, acts) <- suites]
         , worldUnwritable = Set.empty
         , worldCapacity = Map.empty
+        , worldInterruption = Nothing
+        , worldWaits = 0
         , worldLog = []
         }
 
@@ -287,10 +292,22 @@ expectedReport values =
     expectedReportWithRuns values [(suiteId, suiteExecutable)] [[(suiteId, Killed)], [(suiteId, Survived)], [], [(suiteId, NotActivated)]]
 
 expectedReportWithRuns :: Fixture -> [(Text, FilePath)] -> [[(Text, MutantStatus)]] -> ByteString
-expectedReportWithRuns values suites runs =
+expectedReportWithRuns values = reportOf values Nothing (map snd (fixtureRecords values))
+
+{- | The report of a campaign of the default project that this signal interrupted among the mutant runs.
+The mutants have these statuses and these runs, both in the order of the fixture's ids.
+-}
+interruptedReport :: Fixture -> InterruptingSignal -> [MutantStatus] -> [[(Text, MutantStatus)]] -> ByteString
+interruptedReport values signal statuses = reportOf values (Just (Interrupted signal)) statuses [(suiteId, suiteExecutable)]
+
+{- | The report with this exit status of a failure, these statuses of the mutants, these suites, and these runs.
+The statuses and the runs follow the order of the fixture's ids.
+-}
+reportOf :: Fixture -> Maybe ExitStatus -> [MutantStatus] -> [(Text, FilePath)] -> [[(Text, MutantStatus)]] -> ByteString
+reportOf values failure statuses suites runs =
     encodeReportWithSources
         (Map.mapMaybe sourceText (Map.fromList [(fixtureLayout values, layoutSource), (fixtureOther values, otherSource)]))
-        Nothing
+        failure
         Map.empty
         (Map.fromList (zip (fixtureIds values) (map Map.fromList runs)))
         ( Report
@@ -310,7 +327,7 @@ expectedReportWithRuns values suites runs =
                 ]
             )
             ( Map.fromList
-                [ (fixtureLayout values, [ReportedMutant record status | (record, status) <- sortOn (mutantRecordId (fixtureLayout values) . fst) (fixtureRecords values)])
+                [ (fixtureLayout values, [ReportedMutant record status | (record, status) <- sortOn (mutantRecordId (fixtureLayout values) . fst) (zip (map fst (fixtureRecords values)) statuses)])
                 , (fixtureOther values, [])
                 ]
             )

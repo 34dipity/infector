@@ -109,14 +109,14 @@ Cabal is the program `cabal` that infector's own search path names, run with exa
 Its standard input is at its end from the start, so it never reads infector's own standard input.
 Cabal gets infector's standard error itself for both of its output streams, and the interpreter relays nothing.
 Cabal's bytes thus arrive in the order in which cabal wrote them, and before any line that infector writes after cabal ended.
-An exception that interrupts the wait for cabal or a suite terminates and reaps that process first, so no zombie remains.
+An exception that interrupts the wait for cabal or a suite ends that process's group as an interruption does and reaps the process first, so no zombie remains.
 The working directory and the executable's path come from the operating system, and the interpreter canonicalizes both.
 The interpreter finds `cabal` on infector's own search path and makes the found path absolute, and a search path without `cabal` answers that cabal didn't start.
 The found `cabal` is the first executable file of that name along `PATH`, and a directory of that name never counts.
 An empty entry of `PATH` names infector's own working directory, and an unset `PATH` answers that cabal didn't start.
 Cabal's two output streams get duplicates of infector's standard error, since a start closes the handles that it gets.
 Cabal and every suite start through one shared helper, which gives the child `/dev/null` as its standard input and no descriptor of infector apart from its three standard streams.
-An interrupted wait sends the process library's termination signal and then waits for the process again.
+Every child leads a process group of its own, and cabal a session of its own, as [Interruption](#interruption) describes.
 The other twelve requests act on the real file system and real processes.
 One shared handler gives a request's fixed line for each `IOException` that the request didn't answer.
 A regular file is what a status that follows symbolic links calls one, so a directory, a dangling link, and a loop of links never count.
@@ -131,7 +131,8 @@ The core also decides the end of a run, so the executable's `main` decides nothi
 `outputBytes` encodes each line in UTF-8 with one trailing line feed.
 `unexpectedFailureExit` gives the fixed line `infector: unexpected failure` and the status 5 for a synchronous exception that escaped the interpreter, without any text of the exception.
 `main` keeps the wrapper's mode first, which the environment decides before any argument counts.
-Otherwise it passes the arguments to `runCampaign` with the platform's search-path separator, and `interpret` runs the program.
+Otherwise it installs the handlers of the interrupting signals, passes the arguments to `runCampaign` with the platform's search-path separator, and `interpretProjectWithin` runs the program under the handlers' supervisor.
+After the output, `endWith` ends the process with the outcome's status, which is the death by its signal for an interrupted campaign.
 Explicit help goes to standard output with exit status 0.
 Campaign reports and diagnostics go to standard error.
 The lines that a campaign writes while it runs go there too, before its report.
@@ -1389,7 +1390,7 @@ The native report counts expired runs under `timeout`.
 ### Process supervision
 
 Each run starts a fresh process with `close_fds = True`.
-The active mutant run also gets a process group that the adapter kills on timeout before waiting for the leader.
+Every run, like every other child, leads a process group of its own, which the adapter ends with `SIGKILL` on timeout before it reaps the leader.
 Standard input comes from `/dev/null`, and standard output and standard error go to separate files, so no pipe can apply back-pressure.
 Each run gets its own `TMPDIR` and `HPCTIXFILE`.
 The run-specific paths override the values inherited from Cabal.
@@ -1399,11 +1400,11 @@ A `SIGKILL` of infector thus loses at most the run in flight, and after a power 
 That run's process group outlives infector as an orphan, and nothing enforces its deadline anymore, so a mutant that loops forever never ends.
 The project lock closes on exec, so the orphan holds none, and the next campaign can overlap it in the same build directory.
 Stop the orphan's process group before the next campaign.
-A later change supervises suites so that no run outlives infector.
+An interrupting signal ends the run's group instead, so only `SIGKILL` of infector leaves an orphan.
 The run's directory stays until a later campaign removes it.
 
 The proposed supervision state machine adds the states running, terminating, killing, sweeping, and reaped.
-A deadline, the output limit, or cancellation moves a run from running to terminating and sends `SIGTERM` to the group.
+A deadline or the output limit moves a run from running to terminating and sends `SIGTERM` to the group.
 After a grace period, the run moves to killing and the group receives `SIGKILL`.
 Sweeping signals the whole group, and only then does the adapter reap the leader.
 A leader that exits on its own also passes through sweeping, so no grandchild process outlives its run.
@@ -1414,6 +1415,59 @@ A process that the adapter can't reap is an infrastructure error, and the error 
 A process id, which the system can reuse, never proves ownership of a process, and neither does a lock file.
 The executable links with `-threaded`.
 The record [run test suites as opaque processes](adr/run-test-suites-as-opaque-processes.md) explains why the engine treats each suite as an opaque process.
+
+### Interruption
+
+The record [report an interrupted campaign and end by its signal](adr/report-an-interrupted-campaign-and-end-by-its-signal.md) explains this design.
+`main` installs a handler for `SIGINT`, `SIGTERM`, and `SIGHUP`, and the first of them only sets the record of the supervisor in `Infector.Adapter.Supervisor`.
+The supervisor is an explicit capability of `interpretProjectWithin` and `performWithin`, and no exception reaches the pure program.
+The project's lock waits, and so do ten requests.
+They're cabal, a suite's run with or without a deadline, the two reads of an interface, and the plugin's provision and registration.
+The compiler's information and the two reads of Git wait as well.
+Each notices the record before it starts and at every poll of its wait.
+The polls start a tenth of a millisecond apart and back off to ten milliseconds.
+It then ends its child's group, reaps the child, and answers `InterruptedBy` of the core's `Waited` with the signal.
+A suite's group gets `SIGKILL` at once, as at its deadline, and so does the group of each helper that writes nothing into a build directory.
+Those helpers are Git, the compiler's information, the package tool, and the two reads of an interface.
+Cabal's group, for the build, the plugin's provision, and the compiler's path, gets `SIGTERM` first, so cabal and GHC can remove the files that they wrote half.
+The supervisor then polls cabal for a grace of two seconds and sends the group `SIGKILL` only when cabal still hasn't ended, before it reaps cabal.
+In six interruptions of parsec's cold build, infector ended within a tenth of a second of the signal and left no process of cabal's group behind.
+The grace thus leaves room for a loaded machine and still bounds the delay of an interruption.
+A child that ended while the record held a signal counts as interrupted too, since the signal may have reached it as well.
+A request that doesn't wait never looks at the record, so it completes, and the next request that waits answers at once.
+The supervisor signals a group only before it reaps the group's leader, so the group's id can't belong to another group yet.
+Every child leads a group of its own, so a signal to infector's group reaches infector alone.
+Cabal leads a session of its own, so it has no controlling terminal, and a terminal's signals and job control never reach it or its compilers.
+Its writes to the terminal thus never stop under `stty tostop`.
+The cost is that no program under cabal can open `/dev/tty`.
+Git and SSH ask there for a credential when cabal fetches a `source-repository-package` over HTTPS or SSH, so such a fetch fails instead of asking.
+A credential helper or an SSH agent has to supply the credential.
+Cabal and GHC write the same bytes to the terminal as before.
+Two campaigns on parsec under a pseudo-terminal of 120 columns compared them.
+One ran cabal in infector's own group and session, and the other in a session of its own.
+Their output before infector's first line was identical byte for byte, apart from the clone's directory and the process ids in GHC's temporary paths.
+That output held GHC's coloured warnings with their links, 84 lines with escape sequences, and 42 lines of `[n of m] Compiling` and `Linking`.
+Both signals reach GHC and the linker in cabal's group together with cabal, and the next campaign builds again from what cabal left.
+Once cabal ended and the supervisor reaped it, the supervisor signals its group no more.
+A member that ignored `SIGTERM` and outlived cabal would thus stay, and no test pins that case.
+
+The core decides the rest.
+An interruption before the first mutant's run gives one line, such as `infector: interrupted by SIGTERM before the first mutant ran`, and writes no report.
+Among the mutants' runs, the run that the signal cut gets no record, and every selected mutant without a decided status is `pending`.
+The campaign then writes each requested report and the two lines below, and it neither compacts the journal nor removes a run's directory.
+
+```text
+infector: 20 killed, 1 survived, 44 not-reached, 24 pending
+infector: interrupted by SIGINT with 24 of the 45 mutants to measure left, and the same command continues from the journal
+```
+
+The status `Interrupted` of `Infector.Core.ExitStatus` names the signal.
+`endWith` ends the process by the signal's default action through the runtime's `shutdownHaskellAndSignal`, so a shell reports 130, 143, or 129.
+A second signal sends `SIGKILL` to the group of every running child, cabal's in its grace included, and then ends the process by that signal at once.
+A `SIGHUP` or `SIGTERM` that infector started with ignored stays ignored, and the check of that disposition loses a signal that arrives in its instant.
+While another campaign holds the project's lock, the interpreter writes `infector: waiting for another campaign in this project to end` once and polls the lock.
+`SIGKILL` of infector, a grace period for a suite to release its resources, and parallel runs stay outside this design.
+A signal after the last request that waits leaves the campaign completed, and a report that an interrupted campaign can't write ends it with the status 5.
 
 ### Scheduler
 
@@ -1557,7 +1611,8 @@ Status 3 means that the baseline failed or proved unstable, and status 4 means t
 Status 5 means an infrastructure error and status 64 means a usage error.
 A reused record gives its pair the observation of its run, which `classifyMutant` decides as it decides a run's.
 The statuses, both reports, and the exit status thus equal those of a campaign that measured every pair itself.
-A campaign that a signal ends has no status of its own, and the next campaign resumes from the journal.
+A campaign that `SIGINT`, `SIGTERM`, or `SIGHUP` interrupts ends by that signal, which a shell reports as 128 plus the signal's number, and the next campaign resumes from the journal.
+`SIGKILL` leaves no status of infector's own.
 
 Every way the first campaign can fail before it has results is one constructor of `Infector.Core.CampaignFailure`.
 A failed build exits with status 4, a failed baseline with status 3, and every other such failure with status 5.
@@ -1628,7 +1683,8 @@ Later fields join the subset without renaming or retyping any field in it, and a
 The keys use kebab-case, so the summary names each result's counter exactly as the result's status.
 
 The top-level object carries `format` with the value `infector-report`, `format-number`, `baseline`, `suites`, `summary`, and `files`.
-The format number is 3 if the report contains a skipped duplicate and 2 otherwise.
+The format number is 4 if the report contains a `pending` mutant, 3 if it contains a skipped duplicate, and 2 otherwise.
+A reader of a number knows every member of the lower numbers, so a completed campaign's report keeps the number that it had before.
 Each element of `suites` describes one test suite, and its `id` is the suite's Cabal target, such as `layout:test:layout-test`.
 Its `executable` is the absolute path of the suite executable, and its `working-directory` is the directory where cabal ran the suite.
 Its `cabal-environment` object maps each variable that cabal added or changed to its value, so a user can run the suite outside cabal.
@@ -1648,6 +1704,7 @@ A report with no suite launches records `baseline` as `not-run`.
 A completed measurement records `passed`.
 The encoder derives the counters from the statuses of the listed mutants.
 A completed campaign also derives its exit code from the mutant statuses.
+An interrupted campaign records 128 plus its signal's number, and its `summary` counts `pending`.
 A request for a rejected candidate records exit code 64.
 Each element of `files` names a mutable source file by its `path` relative to the project root and lists its `mutants` and `rejected` candidates.
 A rejected candidate carries its operator, variant, span, reason, detail, and the available source text.
@@ -1659,7 +1716,7 @@ Suites skipped after detection have no entry.
 An absent `runs` field means that the report contains no per-suite verdicts for the mutant.
 The `variant` distinguishes the replacements that one operator offers at one site.
 The `span` object holds `start-line`, `start-column`, `end-line`, and `end-column`, which count from 1 as GHC reports them, with the end column one past the last character.
-The `status` field holds `killed`, `survived`, `not-reached`, `not-activated`, `timeout`, `output-limit`, `ignored`, `equivalent`, or `duplicate`.
+The `status` field holds `killed`, `survived`, `not-reached`, `not-activated`, `timeout`, `output-limit`, `ignored`, `equivalent`, `duplicate`, or `pending`.
 A skipped duplicate carries the representative ID in `duplicate-of`.
 
 The file [`infector/fixtures/reports/example.json`](../infector/fixtures/reports/example.json) shows a whole report with two suites and three files.
@@ -1674,6 +1731,7 @@ infector maps `killed` to `Killed`, `survived` to `Survived`, `not reached` to `
 The `equivalent` status maps to `Ignored` with `statusReason` set to `equivalent`.
 A duplicate maps to `Ignored` with the reason `Duplicate of ID`.
 The three inconclusive results map to `RuntimeError` with the reason in `statusReason`.
+A `pending` mutant of an interrupted campaign maps to `Pending`, and `mise run test:report-schema` validates an interrupted report beside a completed one.
 Stryker counts its own `Timeout` as detected, so this mapping keeps the schema-side score equal to the native score.
 The record [export the Stryker report schema](adr/export-the-stryker-report-schema.md) explains the mapping.
 
@@ -2060,11 +2118,27 @@ Others pin seven failures, a start through links with a repeated name, a second 
 One kills infector with `SIGKILL` in a suite's run and pins the two runs after it.
 That suite stand-in writes its parent's process id and its own into a named pipe of the test.
 The test thus kills at a known run without a clock.
+Others start infector as the leader of a process group and send each interrupting signal to infector alone and to that group.
+They interrupt the wait for the project's lock, cabal's build, a baseline, a mutant's run, and the time between two runs of mutants.
+A held stand-in and two children of its own keep a liveness pipe open, so the pipe's end shows that the stand-in's whole group ended.
+Only one of those children reads the pipe that releases them, since a second reader of a named pipe on macOS once stayed blocked after the pipe's end.
+Between two runs, the test fills infector's standard error, so infector waits to write the first run's line after its record reached the journal.
+Each run must end by its signal with the core's lines and keep the journal's records of the runs before the signal.
+Its standard error must reach its end, which shows that no process still writes to it.
+The same command then completes with the report of a campaign that nothing interrupted.
+Further runs pin a second signal, both reports with `pending` mutants, and a hang-up and a termination signal that infector started with ignored.
+The second signal follows a termination signal, whose default action would end infector before the held group, so the group's end shows that infector recorded the first signal.
+Two runs hold a cabal stand-in whose group outlives `SIGTERM` and whose leader notes each `SIGTERM` in a file.
+After the first signal, the note appears and the group ends no sooner than two seconds later.
+After a second signal that follows the note, infector ends by the second signal and the group ends with it.
+The contract of the supervisor pins the same three endings with a grace of its own, and a suite whose group ignores `SIGTERM` still ends at once.
 The exact report of the first whole run checks the expectation that parent and wrapper hold the same `__CF_USER_TEXT_ENCODING`, since the name would otherwise appear among cabal's changes.
 
 What the whole runs can't check stays open.
-No whole run pins the descriptors or the interrupted wait of cabal, only those of a suite inside the interpreter's contract.
-Cabal starts and waits through the suite's own helper, so the suite's pins cover that code for cabal as well.
+No whole run pins the descriptors of cabal, only those of a suite inside the interpreter's contract.
+Cabal starts through the suite's own helper, so the suite's pins cover that code for cabal as well.
+No test interrupts the plugin's provision, the compiler's information, or a read of Git.
+They wait through the same supervisor, which the interpreter's contract pins for a package tool and for a building child.
 A working directory and an executable path that skip canonicalization pass the whole runs on macOS, since the system calls there already give the physical path.
 In the verifier's gate, the real cabal changed no search path.
 A search path composed from an added segment and the inherited value thus reaches the real wrapper only through the cabal stand-in of the whole runs.
@@ -2588,7 +2662,6 @@ The native report writes a path of the file system as text character by characte
 The plugin inside GHC still reads paths in GHC's locale, so a project path beyond ASCII under a locale that isn't UTF-8 stays unverified.
 On a platform whose variable names ignore case, such as Windows, a name that cabal spells differently would look added, and the Windows work decides how the capture compares names.
 Publication on Hackage waits for a separate decision after the release gate passes.
-An interruption that ends with the status 130 stays with the supervisor's unit, and the journal already resumes a campaign that a signal ended.
 Deadlines, the precedence of inconclusive results, and the exclusive confirmation of a timeout stay with the engine's unit as well.
 The composed and removed channels with the real cabal stay with the zero-configuration unit, since that cabal changed no search path and removed nothing in the verifier's gate.
 Cabal's spelling of a suite in a package below the project root, or in a project of more than one package, stays with that unit too.
@@ -2601,10 +2674,6 @@ It misses a header whose file touches text with a colon and no space between, su
 Reading the location from the right end of the word would close that case.
 A message of GHC without such a header doesn't count either, and those four are what the rule misses after the colours and the preprocessors.
 
-The first campaign's unit leaves three limits of the process to the supervisor's unit, without tests.
+The first campaign's unit leaves one limit of the process to the supervisor's unit, without tests.
 A process that starts with one of its three standard descriptors closed isn't handled yet, so a file that infector opens could receive that number.
 The supervisor's unit opens the null device at each closed standard descriptor at the start.
-The termination of a child after an interrupted wait sends only the termination signal.
-A child that ignores it keeps infector waiting, and cabal's own children get no signal.
-The supervisor's unit replaces that with a process group, a grace period, and a final `SIGKILL`.
-The executable's runtime isn't threaded, so an interruption of infector itself stays unspecified until that unit.

@@ -7,10 +7,11 @@ module CampaignScenarioTests (campaignScenarioTests) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink, Unreadable),
-    Event (Appended, DrewRandom, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, RemovedRuns, RemovedTemporary, ResolvedPath, Wrote, WroteDurably, WroteProgress),
+    Event (Appended, DrewRandom, InterruptedWait, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, RemovedRuns, RemovedTemporary, ResolvedPath, Wrote, WroteDurably, WroteProgress),
+    Interruption (Interruption),
     RunView (viewEnvironment, viewExecutable),
     SuiteAct (SuiteAct),
-    World (worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldEntries, worldEnvironment, worldLog, worldRandom, worldRoot, worldSuites, worldUnwritable),
+    World (worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldEntries, worldEnvironment, worldInterruption, worldLog, worldRandom, worldRoot, worldSuites, worldUnwritable, worldWaits),
     WorldCabal (cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalRemoved, cabalSession, cabalSuites),
     cabalSpelling,
     interpret,
@@ -26,7 +27,7 @@ import Data.Foldable (for_)
 import Data.List (isInfixOf, isPrefixOf, sort, sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -72,10 +73,11 @@ import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromB
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (UsageError (EmptyValue, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
-import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, UndetectedMutants))
-import Infector.Core.Pipeline (RunOutcome (CampaignCompleted, CampaignStopped, UsageFailed), outcomeExit)
+import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants))
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
+import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
-import Infector.Core.Result (MutantStatus (Killed, NotActivated, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
+import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Pending, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), summarize)
 import Infector.Core.RunCampaign (runCampaign)
 import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
 import Infector.Core.Workspace (
@@ -109,6 +111,7 @@ import LayoutProject (
     expectedReport,
     expectedReportWithRuns,
     fixture,
+    interruptedReport,
     layoutSource,
     layoutWorld,
     manifestOf,
@@ -140,7 +143,7 @@ campaignScenarioTests =
             , testCase "removes no entry for a run without one, and refuses a runs directory that doesn't exist" removalWithoutEntry
             , testCase "walks a link to a directory through its target and follows no link below it" linkedWalk
             , testCase "appends to a file and creates a missing one, answers false for a directory and an unwritable path, and refuses a missing parent" worldAppends
-            , testCase "stops a program after this many requests with the world at that point, and finishes one that makes fewer" worldInterruption
+            , testCase "stops a program after this many requests with the world at that point, and finishes one that makes fewer" worldStop
             ]
         , testGroup
             "completed campaigns"
@@ -190,6 +193,15 @@ campaignScenarioTests =
             , testCase "digests each executable before it reads the next" digestsOneAtATime
             , testCase "names exactly the inputs that one change reaches, and reuses no record after it" eachInputAlone
             , testCase "ends a campaign whose journal fills up with the status 5, and the next campaign cuts off the incomplete line and takes the complete record" fullDisk
+            ]
+        , testGroup
+            "interrupted campaigns"
+            [ testCase "ends at each request that waits by the signal, with one line before the first mutant run and with the decided and the pending mutants after it, and changes nothing after the request" interruptedAtEachWait
+            , testCase "leaves a mutant pending whose suites only partly ran, keeps the record of the run that ended, and runs only the rest in the next campaign" partlyRunMutant
+            , testCase "reports the requested mutant as the one pending mutant to measure, in the singular" requestedMutantInterrupted
+            , testCase "takes a status that the journal decides for a mutant after the interrupted run" journalAfterInterruption
+            , testCase "ends a campaign with --group-duplicates as one without it at the same interruption" groupedInterrupted
+            , testCase "ends an interrupted campaign whose report can't be written with the status 5" unwritableInterruptedReport
             ]
         , testGroup
             "progress"
@@ -357,8 +369,8 @@ worldAppends = do
     assertRefused "append to" (interpret world (void (request (AppendDurably (root </> "missing" </> "journal.jsonl") "first\n" id))))
 
 -- | A program of three appends, stopped after none, two, and three of them, and one of four that finishes.
-worldInterruption :: Assertion
-worldInterruption = do
+worldStop :: Assertion
+worldStop = do
     values <- either assertFailure pure fixture
     let journal = root </> "journal.jsonl"
         program :: Program [Bool]
@@ -514,9 +526,9 @@ journalOf world = case Map.lookup (journalPath root) (worldEntries world) of
     Just (RegularFile bytes) -> decodeJournal bytes
     _ -> []
 
--- | The world after a campaign, with its log emptied and one salt of 16 bytes from this byte on for the next campaign.
+-- | The world after a campaign, with its log emptied, no signal, and one salt of 16 bytes from this byte on for the next campaign.
 nextCampaign :: Word8 -> World -> World
-nextCampaign first world = world{worldLog = [], worldRandom = [ByteString.pack [first .. first + 15]]}
+nextCampaign first world = world{worldLog = [], worldRandom = [ByteString.pack [first .. first + 15]], worldInterruption = Nothing, worldWaits = 0}
 
 -- | The paths after @Test stdout: @ and @Test stderr: @ in a campaign's lines.
 namedOutputs :: RunOutcome -> [FilePath]
@@ -1595,3 +1607,150 @@ randomBytes = do
   where
     counts :: [Int]
     counts = [8, 17]
+
+-- | The world with a signal that interrupts the request that waits after this many others, before that request started.
+interruptedBefore :: InterruptingSignal -> Int -> World -> World
+interruptedBefore signal at world = world{worldInterruption = Just (Interruption at signal False)}
+
+-- | The number of requests that wait before the first run of a mutant in the campaign that nothing interrupted, which ended in this world.
+waitsBeforeMutantRuns :: World -> Int
+waitsBeforeMutantRuns whole = worldWaits whole - length (mutantRuns whole)
+
+-- | The requests that change the journal, the runs, or the build, or start a process, after the request that a signal interrupted.
+changesAfterInterruption :: World -> [Event]
+changesAfterInterruption world = filter changes (drop 1 (dropWhile (not . interruption) (reverse (worldLog world))))
+  where
+    interruption :: Event -> Bool
+    interruption event = case event of
+        InterruptedWait _ -> True
+        _ -> False
+
+    changes :: Event -> Bool
+    changes event = case event of
+        InterruptedWait _ -> False
+        Wrote{} -> False
+        WroteProgress _ -> False
+        ReadBytes _ -> False
+        _ -> True
+
+-- | The two lines of a campaign that this signal interrupted among the mutant runs, with these counts and this many mutants left of this many to measure.
+interruptedLines :: InterruptingSignal -> Text -> Int -> Int -> [Text]
+interruptedLines signal counts left measured =
+    [ "infector: " <> counts
+    , "infector: interrupted by " <> signalName signal <> " with " <> Text.pack (show left) <> " of the " <> Text.pack (show measured) <> (if measured == 1 then " mutant" else " mutants") <> " to measure left, and the same command continues from the journal"
+    ]
+
+{- | The default project, interrupted before each of its requests that wait in turn.
+They're the compiler's path, the plugin's library, cabal's run, the check of the two manifests, the two baselines, and the three runs of the measured mutants.
+Before the first mutant run, each signal ends the campaign with its one line, and the campaign writes no report.
+Among the mutant runs, the report holds the mutants that the runs before the signal decided, the not-reached one, and the others as pending.
+The journal holds a record of each of those runs.
+No request after the interrupted one changes anything but the report.
+-}
+interruptedAtEachWait :: Assertion
+interruptedAtEachWait = do
+    values <- either assertFailure pure fixture
+    (killed, survived, notReached, notActivated) <- mutantIds values
+    (_, whole) <- campaign (layoutWorld values) arguments
+    results <- traverse (\at -> campaign (interruptedBefore Interrupt at (layoutWorld values)) arguments) [0 .. worldWaits whole - 1]
+    [name | (_, after) <- results, InterruptedWait name <- worldLog after]
+        @?= ["ReadProjectCompiler", "RegisteredPluginLibrary", "RunCabal", "InterfaceUsesManifest", "InterfaceUsesManifest", "RunSuite", "RunSuite", "RunWithDeadline", "RunWithDeadline", "RunWithDeadline"]
+    concatMap (changesAfterInterruption . snd) results @?= []
+    let (before, among) = splitAt (waitsBeforeMutantRuns whole) results
+    [(outcome, Map.lookup "/work/report.json" (worldEntries after)) | (outcome, after) <- before] @?= replicate 7 (CampaignInterrupted Interrupt BeforeMutantRuns, Nothing)
+    signals <- traverse (\signal -> fst <$> campaign (interruptedBefore signal 0 (layoutWorld values)) arguments) [minBound .. maxBound]
+    map outcomeExit signals
+        @?= [ (["infector: interrupted by " <> signalName signal <> " before the first mutant ran"], Interrupted signal)
+            | signal <- [minBound .. maxBound]
+            ]
+    let measured = sortOn fst [(killed, Killed), (survived, Survived), (notActivated, NotActivated)]
+        expected decided =
+            [ fromMaybe (if mutant == notReached then NotReached else Pending) (lookup mutant decided)
+            | mutant <- [killed, survived, notReached, notActivated]
+            ]
+        runsOf :: [(MutantId, MutantStatus)] -> [[(Text, MutantStatus)]]
+        runsOf decided = [[(suiteId, status) | Just status <- [lookup mutant decided]] | mutant <- [killed, survived, notReached, notActivated]]
+    [(outcome, Map.lookup "/work/report.json" (worldEntries after), length [() | Appended _ _ True <- worldLog after]) | (outcome, after) <- among]
+        @?= [ ( CampaignInterrupted Interrupt (DuringMutantRuns (summarize (expected decided)) 3)
+              , Just (RegularFile (interruptedReport values Interrupt (expected decided) (runsOf decided)))
+              , ran
+              )
+            | ran <- [0 .. 2]
+            , let decided = take ran measured
+            ]
+    map (fst . outcomeExit . fst) (take 1 among) @?= [interruptedLines Interrupt "1 not-reached, 3 pending" 3 3]
+
+{- | The project of two suites, where both reach the survived mutant, interrupted before the survived mutant's run in the second suite.
+The mutant stays pending with the run in the first suite in its report, and the journal keeps that run's record.
+The next campaign takes the record and runs the mutant only in the second suite, and ends as a campaign that nothing interrupted.
+-}
+partlyRunMutant :: Assertion
+partlyRunMutant = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let world = twoSuiteWorld values [(Nothing, SuiteAct [digits survived] (Just (ExitedWith 0))), (Just (digits survived), SuiteAct [digits survived] (Just (ExitedWith 0)))] (actsOf values)
+    (complete, whole) <- campaign world arguments
+    at <- maybe (assertFailure "expected a run of the survived mutant in layout:test:layout-test") pure (lookup (suiteId, digits survived) (zip (mutantRuns whole) [waitsBeforeMutantRuns whole ..]))
+    (outcome, after) <- campaign (interruptedBefore Terminate at world) arguments
+    snd (outcomeExit outcome) @?= Interrupted Terminate
+    [(recordMutant record, recordSuite record) | JournalEntry record <- journalOf after, recordMutant record == survived] @?= [(survived, doctestsId)]
+    report <- maybe (assertFailure "expected the report") pure (Map.lookup "/work/report.json" (worldEntries after))
+    case report of
+        RegularFile bytes -> assertBool (show bytes) (("\"" <> encodeUtf8 (renderMutantId survived) <> "\"") `ByteString.isInfixOf` bytes && "\"status\": \"pending\"" `ByteString.isInfixOf` bytes)
+        _ -> assertFailure "expected the report's bytes"
+    (again, rerun) <- campaign (nextCampaign 17 after) arguments
+    [run | run@(_, active) <- mutantRuns rerun, active == digits survived] @?= [(suiteId, digits survived)]
+    snd (outcomeExit again) @?= snd (outcomeExit complete)
+    summaryLine again @?= summaryLine complete
+
+-- | A campaign of one requested mutant, interrupted before its run, which counts that mutant pending in the singular.
+requestedMutantInterrupted :: Assertion
+requestedMutantInterrupted = do
+    values <- either assertFailure pure fixture
+    (killed, _, _, _) <- mutantIds values
+    let requested = arguments <> ["--mutant", digits killed]
+    (_, whole) <- campaign (layoutWorld values) requested
+    (outcome, after) <- campaign (interruptedBefore Hangup (waitsBeforeMutantRuns whole) (layoutWorld values)) requested
+    outcomeExit outcome @?= (interruptedLines Hangup "1 pending" 1 1, Interrupted Hangup)
+    case Map.lookup "/work/report.json" (worldEntries after) of
+        Just (RegularFile bytes) -> [field `ByteString.isInfixOf` bytes | field <- ["\"format-number\": 4", "\"status\": \"pending\"", "\"pending\": 1", "\"exit-code\": 129"]] @?= replicate 4 True
+        _ -> assertFailure "expected the report"
+    mutantRuns after @?= []
+
+{- | A campaign of the measured mutant with the greatest id, and then a campaign of every mutant that a signal interrupts before its first mutant run.
+The journal decides that mutant, which comes after the interrupted run, so the report holds its status, and not pending.
+-}
+journalAfterInterruption :: Assertion
+journalAfterInterruption = do
+    values <- either assertFailure pure fixture
+    (killed, survived, notReached, notActivated) <- mutantIds values
+    let measured = sortOn fst [(killed, Killed), (survived, Survived), (notActivated, NotActivated)]
+    (lastMutant, lastStatus) <- maybe (assertFailure "expected three measured mutants") pure (listToMaybe (reverse measured))
+    (_, afterFirst) <- campaign (layoutWorld values) (arguments <> ["--mutant", digits lastMutant])
+    (_, whole) <- campaign (nextCampaign 17 afterFirst) arguments
+    (outcome, after) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole) (nextCampaign 17 afterFirst)) arguments
+    let statuses = [if mutant == lastMutant then lastStatus else if mutant == notReached then NotReached else Pending | mutant <- [killed, survived, notReached, notActivated]]
+    outcome @?= CampaignInterrupted Interrupt (DuringMutantRuns (summarize statuses) 3)
+    Map.lookup "/work/report.json" (worldEntries after)
+        @?= Just (RegularFile (interruptedReport values Interrupt statuses [[(suiteId, status) | mutant == lastMutant] | (mutant, status) <- zip [killed, survived, notReached, notActivated] statuses]))
+
+-- | A campaign with @--group-duplicates@ that a signal interrupts, which ends with the same outcome and report as one without it.
+groupedInterrupted :: Assertion
+groupedInterrupted = do
+    values <- either assertFailure pure fixture
+    (_, whole) <- campaign (layoutWorld values) arguments
+    let world = interruptedBefore Interrupt (waitsBeforeMutantRuns whole + 1) (layoutWorld values)
+    (outcome, after) <- campaign world arguments
+    (grouped, afterGrouped) <- campaign world (arguments <> ["--group-duplicates"])
+    (grouped, Map.lookup "/work/report.json" (worldEntries afterGrouped)) @?= (outcome, Map.lookup "/work/report.json" (worldEntries after))
+    case grouped of
+        CampaignInterrupted _ (DuringMutantRuns _ 3) -> pure ()
+        _ -> assertFailure ("expected an interruption among the mutant runs, but got " <> show grouped)
+
+-- | A campaign that a signal interrupts among the mutant runs and that can't write its report, which ends with that failure as a completed campaign does.
+unwritableInterruptedReport :: Assertion
+unwritableInterruptedReport = do
+    values <- either assertFailure pure fixture
+    (_, whole) <- campaign (layoutWorld values) arguments
+    (outcome, _) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole) (layoutWorld values){worldUnwritable = Set.singleton "/work/report.json"}) arguments
+    outcome @?= stopped (UnwritableFile "/work/report.json")

@@ -8,14 +8,15 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Maybe (isJust)
 import GHC.IO.Encoding (mkTextEncoding, setFileSystemEncoding, setForeignEncoding)
-import Infector.Adapter.CampaignInterpreter (interpretProject)
+import Infector.Adapter.CampaignInterpreter (interpretProjectWithin)
 import Infector.Adapter.CaptureWrapper (captureSuite)
+import Infector.Adapter.Supervisor (endWith, installInterruptHandlers, newSupervisor)
 import Infector.Core.CaptureWrapper (captureDirectoryOf)
-import Infector.Core.ExitStatus (ExitStatus, exitStatusCode)
-import Infector.Core.Pipeline (RunOutcome (HelpRequested), interpretedExit, outputBytes, unexpectedFailureExit)
+import Infector.Core.Interruption (Waited (Answered))
+import Infector.Core.Pipeline (RunOutcome (HelpRequested), interpretedExit, outcomeAfterProjectLock, outputBytes, unexpectedFailureExit)
 import Infector.Core.RunCampaign (runCampaign)
 import System.Environment (getArgs, getEnvironment)
-import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitWith)
+import System.Exit (exitWith)
 import System.FilePath (searchPathSeparator)
 import System.IO (Handle, hFlush, stderr, stdout)
 
@@ -24,10 +25,12 @@ The environment, the arguments, and paths then decode as UTF-8 under any locale,
 Messages go out as UTF-8 bytes, never through a handle's encoding.
 The environment, read once, decides the mode through 'captureDirectoryOf' before any argument counts.
 
-Outside the wrapper's mode, @runCampaign@ takes the arguments with the platform's search-path separator, and @interpretProject@ runs its program.
-@interpretedExit@ and @outputBytes@ give the status and the UTF-8 output.
+Outside the wrapper's mode, the handlers of the interrupting signals record the first signal in a supervisor.
+@runCampaign@ takes the arguments with the platform's search-path separator, and @interpretProjectWithin@ runs its program under that supervisor.
+@outcomeAfterProjectLock@, @interpretedExit@, and @outputBytes@ give the status and the UTF-8 output.
 A synchronous exception that escapes the interpreter ends the run through @unexpectedFailureExit@, and an asynchronous one goes on.
 Requested help goes to standard output and campaign diagnostics go to standard error.
+After the output, @endWith@ ends the process with the status, which is the death by its signal for an interrupted campaign.
 -}
 main :: IO ()
 main = do
@@ -39,17 +42,19 @@ main = do
         Just directory -> captureSuite directory environment >>= exitWith
         Nothing -> do
             arguments <- getArgs
-            ending <- try @SomeException (interpretProject (runCampaign searchPathSeparator arguments))
+            supervisor <- newSupervisor
+            installInterruptHandlers supervisor
+            ending <- try @SomeException (interpretProjectWithin supervisor (runCampaign searchPathSeparator arguments))
             (outputLines, status) <- case ending of
-                Right result -> pure (interpretedExit result)
+                Right result -> pure (interpretedExit (outcomeAfterProjectLock <$> result))
                 Left exception
                     | isAsynchronous exception -> throwIO exception
                     | otherwise -> pure unexpectedFailureExit
             let stream = case ending of
-                    Right (Right HelpRequested) -> stdout
+                    Right (Right (Answered HelpRequested)) -> stdout
                     _ -> stderr
             deliver stream (outputBytes outputLines)
-            exitWith (exitCodeOf status)
+            endWith status
 
 {- | Write and flush the final output while preserving the exit status if the reader closes the pipe.
 Infector never changes the disposition of the broken-pipe signal.
@@ -61,9 +66,3 @@ deliver stream bytes = handle (\(_ :: IOException) -> pure ()) (ByteString.hPut 
 -- | Whether an exception is asynchronous, such as an interruption, which goes on instead of ending the run as an unexpected failure.
 isAsynchronous :: SomeException -> Bool
 isAsynchronous exception = isJust (fromException exception :: Maybe SomeAsyncException)
-
--- | The exit code of a status, where the status 0 is success, since no exit code fails with 0.
-exitCodeOf :: ExitStatus -> ExitCode
-exitCodeOf status = case exitStatusCode status of
-    0 -> ExitSuccess
-    code -> ExitFailure code

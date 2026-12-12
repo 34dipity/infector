@@ -10,6 +10,7 @@ The cases follow the branches of the model world's answers, so the interpreter a
 module InterpreterTree (
     withBase,
     answer,
+    answered,
     abortsWithItsLine,
     superuser,
     withMode,
@@ -29,6 +30,7 @@ import Data.Text qualified as Text
 import Infector.Adapter.CampaignInterpreter (perform)
 import Infector.Core.CampaignProgram (Step, abortLine)
 import Infector.Core.CaptureProtocol (RunId (RunId))
+import Infector.Core.Interruption (Waited, waited)
 import Infector.Protocol.Digest (parseDigest, renderDigest)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, listDirectory)
 import System.FilePath (takeFileName, (</>))
@@ -52,6 +54,10 @@ withBase action =
 -- | The answer to a request, which must be an answer and not a fixed line.
 answer :: Step a -> IO a
 answer step = perform step >>= either (\line -> assertFailure ("expected an answer, but the interpreter gave the line " <> show line)) pure
+
+-- | The answer of a wait, which must be the request's own answer and not an interruption.
+answered :: Waited a -> IO a
+answered = waited (\signal -> assertFailure ("expected an answer, but the wait was interrupted by " <> show signal)) pure
 
 -- | Expects the request to end with exactly its fixed line.
 abortsWithItsLine :: Step a -> Assertion

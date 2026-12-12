@@ -8,6 +8,7 @@ module Infector.Core.ExitStatus (
 ) where
 
 import Data.Kind (Type)
+import Infector.Core.Interruption (InterruptingSignal, signalNumber)
 import Infector.Core.Result (MutantStatus (NotActivated, NotReached, OutputLimit, Survived, Timeout), Summary, summaryCount)
 
 -- | How a run of @infector@ ends.
@@ -27,11 +28,13 @@ data ExitStatus
       InfrastructureError
     | -- | The command line was wrong.
       UsageError
-    | -- | A signal interrupted the campaign, and a later run can resume it.
-      Interrupted
-    deriving stock (Bounded, Enum, Eq, Show)
+    | {- | This signal interrupted the campaign, and the same command continues it from the journal.
+      The process ends by the signal itself, so a shell reports 128 plus the signal's number.
+      -}
+      Interrupted InterruptingSignal
+    deriving stock (Eq, Show)
 
--- | The status that the process exits with: 0, 1, 2, 3, 4, 5, 64, and 130, in the order of the constructors.
+-- | The status that the process ends with: 0, 1, 2, 3, 4, 5, 64, and 128 plus the signal's number, in the order of the constructors.
 exitStatusCode :: ExitStatus -> Int
 exitStatusCode status = case status of
     GatePassed -> 0
@@ -41,7 +44,7 @@ exitStatusCode status = case status of
     BuildFailed -> 4
     InfrastructureError -> 5
     UsageError -> 64
-    Interrupted -> 130
+    Interrupted signal -> 128 + signalNumber signal
 
 {- | The status of a completed campaign, from the counts of its results.
 A @survived@ or a @not-reached@ mutant gives 'UndetectedMutants', also beside inconclusive results.

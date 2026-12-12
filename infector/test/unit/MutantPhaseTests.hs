@@ -62,7 +62,7 @@ mutantPhaseTests =
         , testProperty "asks only for runs of the reach, decides every mutant as the classification does, and follows the model's order" (withTests 300 (property phase))
         , testProperty "announces every mutant once with the status that the end holds, after its last run and before the next mutant's first run" (withTests 300 (property announcements))
         , testProperty "gives each requested run the input's value for that mutant and that suite" (withTests 300 (property values))
-        , testCase "takes a mutant as decided by observations that hold a kill in its first suite, and not by observations that lack its first suite" $ do
+        , testCase "takes a mutant as decided by observations that hold a kill in its first suite with its status and that run, and not by observations that lack its first suite" $ do
             killed <- mutantId 1
             lacking <- mutantId 2
             unreached <- mutantId 3
@@ -70,8 +70,8 @@ mutantPhaseTests =
                 reach = Map.fromList [(killed, Map.fromSet id (Set.fromList ["pkg:test:a", "pkg:test:b"])), (lacking, Map.fromSet id (Set.fromList ["pkg:test:a", "pkg:test:b"])), (unreached, Map.empty)]
                 journaled :: Map (MutantId, Text) RunObservation
                 journaled = Map.fromList [((killed, "pkg:test:a"), failedWithWitness), ((lacking, "pkg:test:b"), passedWithWitness)]
-            decidedFrom (\mutant suite -> Map.lookup (mutant, suite) journaled) reach @?= Set.fromList [killed, unreached]
-        , testProperty "takes exactly the mutants whose runs in the model's order all have an observation as decided by the observations" (withTests 300 (property decidedByObservations))
+            decidedFrom (\mutant suite -> Map.lookup (mutant, suite) journaled) reach @?= Map.fromList [(killed, (Killed, Map.singleton "pkg:test:a" "pkg:test:a")), (unreached, (NotReached, Map.empty))]
+        , testProperty "takes exactly the mutants whose runs in the model's order all have an observation as decided by the observations, each with the status of the whole phase and the runs that the model makes" (withTests 300 (property decidedByObservations))
         ]
 
 -- | The phase of a reach whose value for each suite is the suite's id.
@@ -206,7 +206,9 @@ decidedByObservations = do
         expected = Set.fromList [mutant | mutant <- Map.keys reach, all (`Map.member` observations) [run | run@(other, _) <- model reach oracle, other == mutant]]
     cover 10 "a mutant with a reaching suite is decided" (any (\(mutant, suites) -> not (Set.null suites) && Set.member mutant expected) (Map.toList reach))
     cover 10 "a mutant is undecided" (Set.size expected < Map.size reach)
-    decidedFrom (\mutant suite -> Map.lookup (mutant, suite) observations) (Map.map (Map.fromSet id) reach) === expected
+    (_, ended) <- either (\problem -> annotate problem >> failure) pure (steps (length (model reach oracle)) oracle (phaseOf reach))
+    decidedFrom (\mutant suite -> Map.lookup (mutant, suite) observations) (Map.map (Map.fromSet id) reach)
+        === Map.fromList [(mutant, (status, Map.fromList [(suite, suite) | (other, suite) <- model reach oracle, other == mutant])) | (mutant, status) <- ended, Set.member mutant expected]
 
 -- | A generated reach whose value for each pair is the pair itself, so a run that carries another pair's value shows.
 values :: PropertyT IO ()

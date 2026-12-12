@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "2",
+  "thresholds": {
+    "low": 60,
+    "high": 80
+  },
+  "files": {
+    "src/Eligibility.hs": {
+      "language": "haskell",
+      "source": "module Eligibility (eligible) where\n\neligible :: Int -> Int -> Bool\neligible age minimumAge = age >= minimumAge\n",
+      "mutants": [
+        {
+          "id": "3675ea67442a428a",
+          "mutatorName": "comparison-boundary",
+          "replacement": ">",
+          "location": {
+            "start": {
+              "line": 4,
+              "column": 31
+            },
+            "end": {
+              "line": 4,
+              "column": 33
+            }
+          },
+          "status": "Pending"
+        }
+      ]
+    }
+  }
+}

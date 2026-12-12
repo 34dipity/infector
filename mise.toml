@@ -113,8 +113,8 @@ run = [
 ]
 
 [tasks."test:report-schema"]
-description = "Validate the encoded Stryker fixture against the published schema"
-run = "jsonschema validate infector/fixtures/reports/mutation-testing-report-schema.json infector/fixtures/reports/stryker.json"
+description = "Validate the encoded Stryker fixtures of a completed and an interrupted campaign against the published schema"
+run = "jsonschema validate infector/fixtures/reports/mutation-testing-report-schema.json infector/fixtures/reports/stryker.json infector/fixtures/reports/stryker-interrupted.json"
 
 [tasks."check:staged"]
 description = "Run the gates that check single files over the staged files given as arguments"

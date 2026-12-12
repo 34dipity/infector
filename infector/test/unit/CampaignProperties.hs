@@ -9,37 +9,43 @@ module CampaignProperties (campaignProperties) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink),
-    Event (Appended, AskedExecutable, AskedWorkingDirectory, CheckedExisting, DrewRandom, ListedDirectories, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, RemovedTemporary, ResolvedPath, Walked, Wrote, WroteDurably, WroteProgress),
+    Event (Appended, AskedExecutable, AskedWorkingDirectory, CheckedExisting, DrewRandom, InterruptedWait, ListedDirectories, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, RemovedTemporary, ResolvedPath, Walked, Wrote, WroteDurably, WroteProgress),
+    Interruption (Interruption),
     RunView (viewArguments, viewDirectory, viewEnvironment, viewExecutable, viewTrace),
     SuiteAct (SuiteAct),
-    World (worldEntries, worldEnvironment, worldLog, worldRandom),
+    World (worldEntries, worldEnvironment, worldInterruption, worldLog, worldRandom, worldWaits),
     cabalSpelling,
     interpret,
     interruptAfter,
     requestCount,
     (</>),
  )
+import Data.Aeson (Key, Object, Value, eitherDecodeStrict, withObject, (.:))
+import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.Foldable (for_)
 import Data.Kind (Type)
 import Data.List (isPrefixOf, nub, sort, sortOn, uncons)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (listToMaybe)
+import Data.Maybe (isJust, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import Hedgehog (Gen, PropertyT, annotate, assert, classify, cover, evalEither, evalMaybe, forAll, forAllWith, property, withTests, (===))
+import Hedgehog (Gen, PropertyT, annotate, assert, classify, cover, evalEither, evalMaybe, failure, forAll, forAllWith, property, withTests, (/==), (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.CampaignProgram (temporaryPath)
 import Infector.Core.CaptureProtocol (cabalEnvironment, runIdOf, saltFromBytes, snapshotOf)
+import Infector.Core.ExitStatus (ExitStatus (Interrupted))
+import Infector.Core.Interruption (signalName)
 import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), startMutantPhase)
-import Infector.Core.Pipeline (RunOutcome, outcomeExit)
+import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
-import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
+import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, NotReached, Pending), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), summaryCount)
 import Infector.Core.RunCampaign (runCampaign)
 import Infector.Core.Workspace (JournalLine (JournalEntry), JournalRecord (recordInputs, recordMutant, recordObservation, recordRun, recordSuite), captureDirectory, decodeJournal, journalPath, runDirectory, runsDirectory)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
@@ -58,6 +64,7 @@ campaignProperties =
         , testProperty "makes the same requests for the same world and for a world with its environment in another order" (withTests 100 (property determinism))
         , testProperty "removes exactly the earlier runs and leaves an entry of the runs directory that's no run" (withTests 100 (property earlierRunsRemoved))
         , testProperty "keeps every record's run at any stop of two campaigns after any earlier journal, and ends a third as one that nothing stopped, running only what the journal lacks" (withTests 300 (property stoppedAndRerun))
+        , testProperty "ends a campaign that a signal interrupts at any request that waits with the decided statuses and the pending ones, changes nothing after it, and lets the same command end as one that nothing interrupted" (withTests 300 (property interruptedAndRerun))
         ]
 
 -- | A generated world: its suites by id with their executables and acts, the command line, its report targets, and the world itself.
@@ -219,6 +226,7 @@ noLeak = do
         Walked directory -> [directory]
         RanSuite view standardOutput standardError -> [viewExecutable view, viewDirectory view, viewTrace view, standardOutput, standardError] <> viewArguments view
         WroteProgress written -> map Text.unpack written
+        InterruptedWait _ -> []
 
     splitOn :: String -> [String]
     splitOn value = case break (== ':') value of
@@ -399,6 +407,128 @@ stoppedAndRerun = do
 
     journalOf :: World -> [JournalRecord]
     journalOf after = case Map.lookup (journalPath root) (worldEntries after) of
+        Just (RegularFile bytes) -> [record | JournalEntry record <- decodeJournal bytes]
+        _ -> []
+
+{- | A campaign that a signal interrupts at any request that waits, after that request's work or before the request started.
+It ends by the signal, and after the interrupted request it makes no request that waits, starts no process, and appends, compacts, and removes nothing.
+It appends a record for each run of a mutant that ended before the signal and for no other run.
+Every record names a run whose entry is a directory.
+An interruption before the first mutant run gives one line and writes no report.
+An interruption among the mutant runs writes each report target, where each mutant is @pending@ or has the status that the campaign that nothing interrupted gives it.
+The pending mutants are those left of the mutants to measure, which are as many as the campaign that nothing interrupted measures.
+The same command then ends as the campaign that nothing interrupted, with the same lines up to the runs' directories, the same status, and the same reports.
+-}
+interruptedAndRerun :: PropertyT IO ()
+interruptedAndRerun = do
+    (_, generated, outcome, world) <- generatedCampaign
+    let original = generatedWorld generated
+        program = runCampaign ':' (generatedArguments generated)
+        targets = generatedTargets generated
+        next bytes state = state{worldLog = [], worldRandom = [bytes], worldInterruption = Nothing, worldWaits = 0}
+    uninterrupted <- case outcome of
+        CampaignCompleted summary _ -> pure summary
+        _ -> annotate "the campaign that nothing interrupted didn't complete" >> failure
+    salt <- evalMaybe (listToMaybe (worldRandom original))
+    let secondSalt = ByteString.map (+ 1) salt
+        thirdSalt = ByteString.map (+ 2) salt
+    runs <- traverse (fmap (runDirectory root . runIdOf) . evalMaybe . saltFromBytes) [salt, secondSalt, thirdSalt]
+    -- Two campaigns that a signal interrupts, where the second takes the journal of the first.
+    let interruptedCampaign :: World -> PropertyT IO (World, [[(Text, Text)]])
+        interruptedCampaign start = do
+            (_, whole) <- evalEither (interpret start program)
+            at <- forAll (Gen.int (Range.constant 0 (max 0 (worldWaits whole - 1))))
+            signal <- forAll Gen.enumBounded
+            acted <- forAll Gen.bool
+            (cut, halted) <- evalEither (interpret start{worldInterruption = Just (Interruption at signal acted)} program)
+            let events = reverse (worldLog halted)
+                (before, after) = break isInterruptedWait events
+                isInterruptedWait event = case event of InterruptedWait _ -> True; _ -> False
+                interrupted = [name | InterruptedWait name <- events]
+                mutantRunsIn = length . filter isMutantRun
+                isMutantRun event = case event of RanSuite view _ _ -> isJust (lookup "INFECTOR_ACTIVE" (viewEnvironment view)); _ -> False
+                cutRun = interrupted == ["RunWithDeadline"] && acted
+            interrupted === take 1 interrupted
+            assert (not (null interrupted))
+            [event | event <- drop 1 after, changes event] === []
+            snd (outcomeExit cut) === Interrupted signal
+            length [() | Appended _ _ True <- events] === mutantRunsIn before - fromEnum cutRun
+            missingRuns halted === []
+            classify "the signal came among the mutant runs" (interrupted == ["RunWithDeadline"])
+            classify "the signal came after the request's work" acted
+            reports <- case cut of
+                CampaignInterrupted _ BeforeMutantRuns -> do
+                    interrupted /== ["RunWithDeadline"]
+                    fst (outcomeExit cut) === ["infector: interrupted by " <> signalName signal <> " before the first mutant ran"]
+                    [path | Wrote path _ _ <- events, path `elem` targets] === []
+                    pure []
+                CampaignInterrupted _ (DuringMutantRuns summary measured) -> do
+                    interrupted === ["RunWithDeadline"]
+                    measured === sum [summaryCount status uninterrupted | status <- [minBound .. maxBound], status `notElem` [NotReached, Equivalent, Duplicate, Pending]]
+                    assert (summaryCount Pending summary > 0)
+                    reportStatuses <- traverse (\target -> evalEither . statusesIn =<< evalMaybe (fileBytes halted target)) targets
+                    completeStatuses <- traverse (\target -> evalEither . statusesIn =<< evalMaybe (fileBytes world target)) targets
+                    for_ (zip reportStatuses completeStatuses) $ \(statuses, complete) -> do
+                        map fst statuses === map fst complete
+                        [(identifier, status) | (identifier, status) <- statuses, status /= "pending"] === [(identifier, status) | ((identifier, status), (_, cutStatus)) <- zip complete statuses, cutStatus /= "pending"]
+                        [identifier | ((identifier, "not-reached"), (_, cutStatus)) <- zip complete statuses, cutStatus /= "not-reached"] === []
+                        length (filter ((== "pending") . snd) statuses) === summaryCount Pending summary
+                    classify "a pending mutant ran in a suite before the signal" (any (any (\(identifier, status) -> status == "pending" && Text.unpack identifier `elem` [active | RanSuite view _ _ <- before, Just active <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]])) reportStatuses)
+                    pure reportStatuses
+                _ -> annotate "the interrupted campaign didn't end by its signal" >> failure
+            pure (halted, reports)
+    (firstHalted, firstReports) <- interruptedCampaign original
+    (secondHalted, secondReports) <- interruptedCampaign (next secondSalt firstHalted)
+    -- The second campaign takes the first one's records, so every status that the first decided stays decided.
+    let decidedIn :: [[(Text, Text)]] -> Set Text
+        decidedIn reports = Set.fromList [identifier | statuses <- reports, (identifier, status) <- statuses, status /= "pending"]
+        firstDecided = decidedIn firstReports
+    cover 2 "the journal decides a mutant that the second campaign reports" (not (null secondReports) && not (Set.null firstDecided))
+    if null firstReports || null secondReports then pure () else assert (firstDecided `Set.isSubsetOf` decidedIn secondReports)
+    (again, rerun) <- evalEither (interpret (next thirdSalt secondHalted) program)
+    let normalized = foldr (\run -> map (Text.replace (Text.pack run) (Text.pack (headOr "" runs)))) (fst (outcomeExit again)) (drop 1 runs)
+    normalized === fst (outcomeExit outcome)
+    snd (outcomeExit again) === snd (outcomeExit outcome)
+    [Map.lookup target (worldEntries rerun) | target <- targets] === [Map.lookup target (worldEntries world) | target <- targets]
+  where
+    -- Whether a request changes the journal, the runs, or the build, or starts a process.
+    changes :: Event -> Bool
+    changes event = case event of
+        Appended{} -> True
+        WroteDurably{} -> True
+        RemovedRuns{} -> True
+        RemovedTemporary{} -> True
+        RanCabal{} -> True
+        RanSuite{} -> True
+        MadeNewDirectory{} -> True
+        _ -> False
+
+    fileBytes :: World -> FilePath -> Maybe ByteString
+    fileBytes state path = case Map.lookup path (worldEntries state) of
+        Just (RegularFile bytes) -> Just bytes
+        _ -> Nothing
+
+    -- The id and the status of each mutant of a native report, in the report's order.
+    statusesIn :: ByteString -> Either String [(Text, Text)]
+    statusesIn bytes = eitherDecodeStrict bytes >>= parseEither (withObject "report" (\report -> concat <$> (traverse fileStatuses =<< values report "files")))
+      where
+        fileStatuses :: Value -> Parser [(Text, Text)]
+        fileStatuses = withObject "file" (\file -> traverse mutantStatus =<< values file "mutants")
+
+        mutantStatus :: Value -> Parser (Text, Text)
+        mutantStatus = withObject "mutant" (\mutant -> (,) <$> mutant .: "id" <*> mutant .: "status")
+
+        values :: Object -> Key -> Parser [Value]
+        values = (.:)
+
+    missingRuns :: World -> [FilePath]
+    missingRuns state = [run | record <- journalOf state, let run = runDirectory root (recordRun record), Map.lookup run (worldEntries state) /= Just Directory]
+
+    headOr :: a -> [a] -> a
+    headOr fallback values = maybe fallback fst (uncons values)
+
+    journalOf :: World -> [JournalRecord]
+    journalOf state = case Map.lookup (journalPath root) (worldEntries state) of
         Just (RegularFile bytes) -> [record | JournalEntry record <- decodeJournal bytes]
         _ -> []
 

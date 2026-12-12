@@ -9,29 +9,42 @@ module ExactEnvironment (
     runExactlyFrom,
     runExactlyIntoClosedPipe,
     runExactlyReadingError,
+    Interruptible (..),
+    StartingSignals (..),
+    runExactlyInterruptible,
     describeRun,
 ) where
 
-import Control.Exception (bracket)
+import Control.Concurrent.MVar (modifyMVar_, newMVar)
+import Control.Exception (IOException, bracket, finally, onException, try)
+import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Foldable (traverse_)
 import Data.Kind (Type)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient)
+import Foreign.Ptr (castPtr)
 import ProcessLock (exclusively)
 import System.Exit (ExitCode)
 import System.FilePath ((</>))
 import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hSetBinaryMode, withBinaryFile)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, dup, fdToHandle, setFdOption)
+import System.Posix.IO (FdOption (CloseOnExec, NonBlockingRead), closeFd, createPipe, dup, fdToHandle, fdWriteBuf, setFdOption)
+import System.Posix.Process (getProcessGroupIDOf)
+import System.Posix.Signals (Handler (Default, Ignore), installHandler, sigHUP, sigKILL, sigTERM, signalProcess)
+import System.Posix.Types (Fd, ProcessID)
 import System.Process (
-    CreateProcess (cwd, env, std_err, std_in, std_out),
+    CreateProcess (create_group, cwd, env, std_err, std_in, std_out),
     StdStream (CreatePipe, UseHandle),
+    createProcess,
+    getPid,
     proc,
     waitForProcess,
     withCreateProcess,
  )
+import Test.Tasty.HUnit (assertFailure)
 
 -- | A finished process and the exact bytes of its two output streams.
 type Run :: Type
@@ -127,6 +140,105 @@ runFrom input stream executable directory arguments environment =
                 duplicate <- dup writeEnd
                 setFdOption duplicate CloseOnExec True
                 bracket (fdToHandle duplicate) hClose (action . UseHandle)
+
+-- | What a test gets of a process that it may interrupt.
+type Interruptible :: Type
+data Interruptible = Interruptible
+    { interruptibleProcess :: ProcessID
+    -- ^ The process's id, which also names the process group that the process leads, and which no other process can take before the run waits for the process.
+    , interruptibleError :: Handle
+    -- ^ The reading end of the process's standard error.
+    , interruptibleFill :: IO ()
+    -- ^ Fills the pipe of the process's standard error with the byte 1 until no further byte fits, so the process's next write waits for a read.
+    , interruptibleDrain :: IO ByteString
+    -- ^ Closes the test's writing end of that pipe and reads the rest of the pipe to its end, without the bytes of the fill.
+    }
+
+-- | The dispositions of the hang-up and termination signals that a process starts with.
+type StartingSignals :: Type
+data StartingSignals
+    = -- | Both start with their default action.
+      DefaultSignals
+    | -- | The hang-up signal starts ignored, as under @nohup@, and the termination signal with its default action.
+      IgnoredHangup
+    | -- | The termination signal starts ignored, and the hang-up signal with its default action.
+      IgnoredTermination
+    deriving stock (Eq)
+
+{- | Runs an executable as 'runExactlyFrom' does, as the leader of a process group of its own, while this action may interrupt it.
+Its standard error is a pipe whose reading end and whose fill the action gets, and the bytes that the action gives become the run's standard error.
+The test keeps a writing end of that pipe, so the action must drain the pipe to reach its end.
+The process starts with the given dispositions of the hang-up and termination signals, which the suite's own process takes only for the start.
+The action may signal the process and its group before it gives its bytes, and the run waits for the process only after that.
+An exception of the action ends the process with @SIGKILL@ before it goes on.
+-}
+runExactlyInterruptible :: StartingSignals -> (Interruptible -> IO ByteString) -> FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run
+runExactlyInterruptible signals action input executable directory arguments environment =
+    exclusively . withSystemTempDirectory "infector-contract-streams" $ \streams -> do
+        let outputPath = streams </> "stdout"
+        (exitCode, bytes) <- withErrorPipe $ \errors writeEnd given ->
+            withBinaryFile outputPath WriteMode $ \outputHandle ->
+                withBinaryFile input ReadMode $ \inputHandle -> do
+                    childError <- dup writeEnd >>= \descriptor -> setFdOption descriptor CloseOnExec True >> fdToHandle descriptor
+                    (_, _, _, process) <-
+                        withStartingSignals signals $
+                            createProcess
+                                (proc executable arguments)
+                                    { cwd = Just directory
+                                    , env = Just environment
+                                    , std_in = UseHandle inputHandle
+                                    , std_out = UseHandle outputHandle
+                                    , std_err = UseHandle childError
+                                    , create_group = True
+                                    }
+                    leader <- getPid process >>= maybe (assertFailure "the started process has no id") pure
+                    let interrupted = do
+                            group <- getProcessGroupIDOf leader
+                            unless (leader > 1 && group == leader) (assertFailure "the started process must lead a process group of its own")
+                            action (Interruptible leader errors (fill writeEnd) (given >> ByteString.filter (/= 1) <$> ByteString.hGetContents errors))
+                    bytes <- interrupted `onException` (signalProcess sigKILL leader >> waitForProcess process)
+                    (,bytes) <$> waitForProcess process
+        Run exitCode <$> ByteString.readFile outputPath <*> pure bytes
+
+{- | Runs an action with a pipe for a process's standard error.
+The action gets the reading end as a handle, the test's writing end, and the action that closes that writing end once.
+Both ends close on exec, and both close after the action.
+-}
+withErrorPipe :: (Handle -> Fd -> IO () -> IO a) -> IO a
+withErrorPipe action = bracket open (\(errors, _, given) -> given >> hClose errors) (\(errors, writeEnd, given) -> action errors writeEnd given)
+  where
+    open :: IO (Handle, Fd, IO ())
+    open = do
+        (readEnd, writeEnd) <- createPipe
+        traverse_ (\descriptor -> setFdOption descriptor CloseOnExec True) [readEnd, writeEnd]
+        errors <- fdToHandle readEnd
+        hSetBinaryMode errors True
+        stillOpen <- newMVar True
+        pure (errors, writeEnd, modifyMVar_ stillOpen (\isOpen -> False <$ when isOpen (closeFd writeEnd)))
+
+-- | Runs the start of a process with these dispositions of the hang-up and termination signals, and restores the suite's own afterward.
+withStartingSignals :: StartingSignals -> IO a -> IO a
+withStartingSignals signals start = bracket (traverse swap dispositions) (traverse_ swap) (const start)
+  where
+    dispositions = [(sigHUP, if signals == IgnoredHangup then Ignore else Default), (sigTERM, if signals == IgnoredTermination then Ignore else Default)]
+    swap (signal, handler) = (,) signal <$> installHandler signal handler Nothing
+
+{- | Fills the pipe through its writing end with the byte 1 until no further byte fits.
+The writes don't block while they fill, and the end blocks again afterward, so the process that shares the end waits in its next write.
+A write that doesn't fit halves the size of the next one, down to a single byte.
+-}
+fill :: Fd -> IO ()
+fill descriptor = do
+    setFdOption descriptor NonBlockingRead True
+    go chunk `finally` setFdOption descriptor NonBlockingRead False
+  where
+    chunk :: ByteString
+    chunk = ByteString.replicate 65536 1
+
+    go :: ByteString -> IO ()
+    go bytes = unless (ByteString.null bytes) $ do
+        written <- try @IOException (unsafeUseAsCStringLen bytes (\(pointer, size) -> fdWriteBuf descriptor (castPtr pointer) (fromIntegral size)))
+        go (either (const (ByteString.take (ByteString.length bytes `div` 2) bytes)) (const bytes) written)
 
 -- | The exit status and both output streams of a run, which hold only what the synthetic environment gave the process.
 describeRun :: Run -> String

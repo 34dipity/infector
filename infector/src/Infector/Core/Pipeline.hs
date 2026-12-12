@@ -11,8 +11,11 @@ module Infector.Core.Pipeline (
     currentHashes,
     reportedFiles,
     RunOutcome (..),
+    InterruptionPoint (..),
     outcomeExit,
     interpretedExit,
+    outcomeAfterProjectLock,
+    projectLockWaitLine,
     outputBytes,
     standardErrorBytes,
     unexpectedFailureExit,
@@ -84,10 +87,12 @@ import Infector.Core.CaptureProtocol (CabalEnvironmentFailure (SnapshotWithoutVa
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderUsageError, usageText)
 import Infector.Core.EnvironmentChange (unicodeText)
-import Infector.Core.ExitStatus (ExitStatus (GatePassed, InfrastructureError, UsageError), completedExitStatus)
+import Infector.Core.ExitStatus (ExitStatus (GatePassed, InfrastructureError, Interrupted, UsageError), completedExitStatus)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
+import Infector.Core.Interruption (InterruptingSignal, Waited, signalName, waited)
 import Infector.Core.ManifestFile (decodeManifest)
-import Infector.Core.Result (MutantStatus, Summary)
+import Infector.Core.Report (summaryLine)
+import Infector.Core.Result (MutantStatus (Pending), Summary, summaryCount)
 import Infector.Core.Toolchain (Toolchain (toolchainCompiler), servedToolchains, servesToolchain)
 import Infector.Core.Workspace (buildDirectory, projectPath, reportPath, sessionFilePath)
 import Infector.Protocol.Digest (Digest, parseDigest)
@@ -170,6 +175,19 @@ data RunOutcome
       CampaignStopped CampaignFailure
     | -- | The campaign completed with these counts of its results.
       CampaignCompleted Summary [Text]
+    | -- | This signal interrupted the campaign at this point.
+      CampaignInterrupted InterruptingSignal InterruptionPoint
+    deriving stock (Eq, Show)
+
+-- | Where a signal interrupted a campaign.
+type InterruptionPoint :: Type
+data InterruptionPoint
+    = -- | Before the first run of a mutant, so the campaign wrote no report.
+      BeforeMutantRuns
+    | {- | Among the runs of the mutants, with the counts of every selected mutant's status, @pending@ included, and the number of mutants to measure.
+      The campaign wrote each requested report with these statuses.
+      -}
+      DuringMutantRuns Summary Int
     deriving stock (Eq, Show)
 
 {- | The output lines and exit status of the requested command.
@@ -184,6 +202,24 @@ outcomeExit outcome = case outcome of
     UsageFailed failure -> (renderUsageError failure : Text.lines usageText, UsageError)
     CampaignStopped failure -> (Text.lines (renderCampaignFailure failure), campaignExitStatus failure)
     CampaignCompleted summary lines' -> (lines', completedExitStatus summary)
+    CampaignInterrupted signal point -> (interruptedLines signal point, Interrupted signal)
+
+{- | The lines of an interrupted campaign, which name the signal.
+Among the mutant runs, the counts of the statuses come first, and the last line names the mutants left to measure, which are the @pending@ ones.
+-}
+interruptedLines :: InterruptingSignal -> InterruptionPoint -> [Text]
+interruptedLines signal point = case point of
+    BeforeMutantRuns -> [interrupted <> " before the first mutant ran"]
+    DuringMutantRuns summary measured ->
+        [ summaryLine summary
+        , interrupted <> " with " <> number (summaryCount Pending summary) <> " of the " <> number measured <> (if measured == 1 then " mutant" else " mutants") <> " to measure left, and the same command continues from the journal"
+        ]
+  where
+    interrupted :: Text
+    interrupted = "infector: interrupted by " <> signalName signal
+
+    number :: Int -> Text
+    number = Text.pack . show
 
 {- | The lines and the status of a run from the interpreter's result: the program's outcome, or the fixed line of a request that the interpreter couldn't answer.
 Such a line stands alone and gives @InfrastructureError@, the status 5.
@@ -193,6 +229,16 @@ interpretedExit :: Either Text RunOutcome -> ([Text], ExitStatus)
 interpretedExit result = case result of
     Left line -> ([line], InfrastructureError)
     Right outcome -> outcomeExit outcome
+
+{- | The outcome of a program that ran while it held the project's lock.
+A signal that interrupted the wait for the lock interrupted the campaign before its first mutant ran.
+-}
+outcomeAfterProjectLock :: Waited RunOutcome -> RunOutcome
+outcomeAfterProjectLock = waited (`CampaignInterrupted` BeforeMutantRuns) id
+
+-- | The line that the interpreter writes once when another campaign holds the project's lock, before it waits for the lock.
+projectLockWaitLine :: Text
+projectLockWaitLine = "infector: waiting for another campaign in this project to end"
 
 -- | Encode each output line as UTF-8 followed by one line feed.
 outputBytes :: [Text] -> ByteString

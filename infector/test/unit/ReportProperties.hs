@@ -31,7 +31,7 @@ import Infector.Core.Report (
     SuiteRecord (SuiteRecord, suiteEnvironment, suiteExecutable, suiteWorkingDirectory),
     encodeReport,
  )
-import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), renderMutantStatus)
+import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Pending, Survived, Timeout), renderMutantStatus)
 import Infector.Protocol.Digest (digestOf)
 import Infector.Protocol.Manifest (
     Instrumentation (instrumentationMutants),
@@ -286,3 +286,4 @@ statusName status = case status of
     Ignored -> "ignored"
     Equivalent -> "equivalent"
     Duplicate -> "duplicate"
+    Pending -> "pending"

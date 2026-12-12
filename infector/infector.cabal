@@ -92,6 +92,7 @@ library
   exposed-modules:
     Infector.Adapter.CampaignInterpreter
     Infector.Adapter.CaptureWrapper
+    Infector.Adapter.Supervisor
     Infector.Core.BuildPlan
     Infector.Core.CabalInvocation
     Infector.Core.Campaign
@@ -105,6 +106,7 @@ library
     Infector.Core.ExitStatus
     Infector.Core.InertText
     Infector.Core.InterfaceUsage
+    Infector.Core.Interruption
     Infector.Core.ManifestFile
     Infector.Core.MutableSources
     Infector.Core.MutantPhase
@@ -245,10 +247,13 @@ test-suite infector-contract-test
     InfectorRun
     InterfaceUsageContract
     InterpreterFileContract
+    InterpreterInterruptionContract
     InterpreterProgramContract
     InterpreterRunContract
     InterpreterTree
+    InterruptedRunContract
     ProcessLock
+    StandInPipes
     WholeRunContract
 
   -- The threaded runtime lets a deadline interrupt the wait for a suite stand-in.

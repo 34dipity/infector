@@ -18,6 +18,8 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedSegment, InheritedValue), VariableChange (Removed, SetTo))
+import Infector.Core.ExitStatus (ExitStatus (Interrupted))
+import Infector.Core.Interruption (InterruptingSignal (Interrupt))
 import Infector.Core.Report (
     CampaignProgress (BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, RunningBaselines, SuitesChanged),
     Report (Report, reportFiles, reportSuites),
@@ -25,12 +27,14 @@ import Infector.Core.Report (
     SuiteExecution (SuiteExecution),
     SuiteRecord (SuiteRecord, suiteEnvironment, suiteExecutable, suiteWorkingDirectory),
     encodeReport,
+    encodeReportWithRejections,
     encodeStrykerReport,
     progressLine,
+    summaryLine,
     terminalReport,
     terminalReportWithRuns,
  )
-import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus)
+import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Pending, Survived, Timeout), RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize)
 import Infector.Core.Workspace (CampaignInput (ToolInput), mutantRunPaths)
 import Infector.Protocol.Manifest (
     MutantRecord (
@@ -60,13 +64,25 @@ reportTests =
             golden <- readToolFixture "reports/example.json"
             report <- exampleReport
             encodeReport report @?= golden
+        , testCase "encodes an interrupted campaign's report as the golden file infector/fixtures/reports/interrupted.json, with the format number 4, the pending count, and the signal's status" $ do
+            golden <- readToolFixture "reports/interrupted.json"
+            report <- exampleReport
+            let pending = report{reportFiles = fmap (map (\reported@(ReportedMutant record status) -> if status == Timeout then ReportedMutant record Pending else reported)) (reportFiles report)}
+            encodeReportWithRejections (Just (Interrupted Interrupt)) Map.empty Map.empty pending @?= golden
+        , testCase "counts each status above zero on the last line in the order of the statuses, pending last, and names an empty selection" $
+            [summaryLine (summarize statuses) | statuses <- [replicate 20 Killed <> [Survived] <> replicate 44 NotReached <> replicate 24 Pending, [Pending, Duplicate, Killed], []]]
+                @?= ["infector: 20 killed, 1 survived, 44 not-reached, 24 pending", "infector: 1 killed, 1 duplicate, 1 pending", "infector: 0 mutants selected"]
+        , testCase "counts a pending mutant in the summary only when the report holds one, so a completed campaign's report keeps its bytes" $ do
+            report <- exampleReport
+            let keys bytes = either (const []) (\(summary :: Map Text Value) -> Map.keys summary) (eitherDecodeStrict bytes >>= parseEither (withObject "report" (.: "summary")))
+            ("pending" `elem` keys (encodeReport report), ByteString.isInfixOf "\"format-number\": 2" (encodeReport report)) @?= (False, True)
         , testCase "maps every native outcome to a Stryker status and preserves inconclusive reasons" $ do
             path <- valid (parseSourcePath "src/Eligibility.hs")
             source <- readToolFixture "e2e/eligibility/src/Eligibility.hs" >>= maybe (assertFailure "invalid fixture source") pure . sourceText
             record <- mutantOf "comparison-boundary" (4, 31, 4, 33) "greater-equal-to-greater" ">=" ">"
             let encoded status = encodeStrykerReport (Map.singleton path source) (Report Map.empty (Map.singleton path [ReportedMutant record status]))
                 outcomes :: [(MutantStatus, Text)]
-                outcomes = [(Killed, "Killed"), (Survived, "Survived"), (NotReached, "NoCoverage"), (Ignored, "Ignored"), (NotActivated, "RuntimeError"), (Timeout, "RuntimeError"), (OutputLimit, "RuntimeError"), (Equivalent, "Ignored")]
+                outcomes = [(Killed, "Killed"), (Survived, "Survived"), (NotReached, "NoCoverage"), (Ignored, "Ignored"), (NotActivated, "RuntimeError"), (Timeout, "RuntimeError"), (OutputLimit, "RuntimeError"), (Equivalent, "Ignored"), (Pending, "Pending")]
                 verdict :: Value -> Parser (Text, Maybe Text)
                 verdict = withObject "report" $ \report -> do
                     files <- report .: "files"
@@ -85,6 +101,9 @@ reportTests =
             survived <- valid (encoded Survived) >>= valid . eitherDecodeStrict
             golden <- readToolFixture "reports/stryker.json" >>= valid . eitherDecodeStrict
             (survived :: Value) @?= golden
+            pending <- valid (encoded Pending) >>= valid . eitherDecodeStrict
+            interrupted <- readToolFixture "reports/stryker-interrupted.json" >>= valid . eitherDecodeStrict
+            (pending :: Value) @?= interrupted
         , testCase "renders complete lines on each side of a multiline edit" $ do
             path <- valid (parseSourcePath "Example.hs")
             let before :: Text
