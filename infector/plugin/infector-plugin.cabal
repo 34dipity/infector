@@ -77,7 +77,7 @@ library
 
 library ghc-api
   import: language
-  hs-source-dirs: ghc-api/ghc-9.14
+  hs-source-dirs: ghc-api/shared
   exposed-modules:
     Infector.Ghc.BooleanRegion
     Infector.Ghc.Catalog
