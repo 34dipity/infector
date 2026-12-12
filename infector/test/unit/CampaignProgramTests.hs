@@ -8,6 +8,7 @@ import Data.Text (Text)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     Step (
+        AppendDurably,
         CanonicalPath,
         CanonicalWorkingDirectory,
         DirectoryEntries,
@@ -67,6 +68,7 @@ campaignProgramTests =
         , (MakeNewDirectory "/work/run" (const ()), "infector: can't make the directory /work/run")
         , (RemoveRuns "/work/runs" [run] (), "infector: can't remove the earlier runs in /work/runs")
         , (WriteFileAtomically "/work/report.json" "{}" (const ()), "infector: can't write the file /work/report.json")
+        , (AppendDurably "/work/journal.jsonl" "{}\n" (const ()), "infector: can't append to the file /work/journal.jsonl")
         , (RunCabal ["test"] Map.empty "/work/layout" (const ()), "infector: can't run cabal")
         , (DirectoryEntries "/work/run/captures" (const ()), "infector: can't list /work/run/captures")
         , (RegularFilesBelow "/work/layout/dist-infector/build" (const ()), "infector: can't walk /work/layout/dist-infector/build")

@@ -18,7 +18,7 @@ Expectation files, which may hold markers, sit outside the project.
 -}
 module WholeRunContract (wholeRunTests) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, bracket, try)
 import Control.Monad (filterM, unless, when)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString (ByteString)
@@ -36,6 +36,7 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Version (showVersion)
 import ExactEnvironment (Run (runExitCode, runStandardError, runStandardOutput), runExactly)
+import GHC.IO.Handle.FD (openFileBlocking)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed))
 import Infector.Core.CampaignProgram (Step (MakeDirectories), abortLine)
@@ -46,6 +47,7 @@ import Infector.Core.Pipeline (RunOutcome (CampaignStopped, UsageFailed), outcom
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
 import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithSources)
 import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Survived))
+import Infector.Core.Workspace (JournalLine (JournalEntry), JournalRecord (recordMutant), decodeJournal)
 import Infector.Protocol.Digest (digestOf, fingerprintOf)
 import Infector.Protocol.Manifest (
     Instrumentation (Instrumentation),
@@ -63,14 +65,17 @@ import Infector.Protocol.Session (encodeSession, requireModuleOption, session, s
 import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (deepEnough, runInfector, runInfectorReadingError, runInfectorWithBrokenError)
 import InterpreterTree (expectedBytes)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, setOwnerExecutable, setPermissions)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, removeFile, setOwnerExecutable, setPermissions)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, (</>))
-import System.IO (Handle, hIsEOF)
+import System.IO (Handle, IOMode (ReadMode), hClose, hIsEOF)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Info (fullCompilerVersion, os)
+import System.Posix.Files (createNamedPipe)
+import System.Posix.Signals (sigKILL, signalProcess, signalProcessGroup)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
+import Text.Read (readMaybe)
 
 wholeRunTests :: FilePath -> TestTree
 wholeRunTests infector =
@@ -108,7 +113,8 @@ wholeRunTests infector =
             , testCase "ends a run whose dist-infector is a regular file with the fixed line of the workspace's directories and the status 5" (workspaceOnFile infector)
             ]
         , testCase "gives cabal the canonical root, build directory, and wrapper after a start through links and beside another PWD, and the first entry of a repeated name" (processState infector)
-        , testCase "removes the first run's directory in a second run and leaves an entry that's no run" (secondRun infector)
+        , testCase "removes the first run's directory in a second run with --fresh and leaves an entry that's no run" (secondRun infector)
+        , testCase "journals the first mutant of a run killed in its second mutant's run, and measures only the second mutant in the next run and none in the one after" (killedCampaign infector)
         ]
 
 checkReplayArguments :: FilePath -> Text -> Assertion
@@ -383,6 +389,7 @@ An empty per-test root in the expectations also gives 125, since the pattern of 
 It then checks by behaviour that it started with the default disposition of the broken-pipe signal, and it gives 120 otherwise.
 A writer into a pipe whose reader has gone must die of the signal, status 141, instead of getting a write error.
 The writer stops once its reader does, so the check can't hang, and it records the status in a file inside the per-test root.
+When the expectations hold a named pipe for its value of @INFECTOR_ACTIVE@, it writes its parent's process id and its own there, which waits until the test reads them.
 When the expectations hold a gate for its value of @INFECTOR_ACTIVE@, or @baseline@, it waits until the test opens the gate.
 It checks 300 times, a tenth of a second apart, and gives 118 when the gate stays shut.
 It then appends the value of @INFECTOR_ACTIVE@ that it got, or @baseline@, to the log that its @--log@ argument names.
@@ -408,6 +415,7 @@ suiteStandIn project spelled actsFile =
     , "probe=\"$root/broken-pipe-probe.$$\""
     , "( yes; echo \"$?\" > \"$probe\" ) | head -c 1 > /dev/null"
     , "[ \"$(cat \"$probe\")\" = 141 ] || exit 120"
+    , "if [ -p \"$e/hold-$active\" ]; then printf '%s %s\\n' \"$PPID\" \"$$\" > \"$e/hold-$active\"; fi"
     , "if [ -f \"$e/gate-$active\" ]; then"
     , "  tries=0"
     , "  until [ -f \"$e/open-$active\" ]; do"
@@ -835,7 +843,7 @@ processState infector = withProject $ \project -> do
     completesWithReport (ExitFailure 1) run
     reportIs project ["layout-test"] statuses
 
--- | Two runs in one project, with an entry that's no run beside the first run's directory before the second run.
+-- | Two runs in one project, the second with @--fresh@, with an entry that's no run beside the first run's directory before the second run.
 secondRun :: FilePath -> Assertion
 secondRun infector = withProject $ \project -> do
     (scenario, _) <- standardScenario project
@@ -843,8 +851,84 @@ secondRun infector = withProject $ \project -> do
     completesWithReport (ExitFailure 1) first
     afterFirst <- runsEntries project
     ByteString.writeFile (projectDirectory project </> "dist-infector/infector/runs/notes") "notes\n"
-    second <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+    second <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--fresh"]) (scenarioEnvironment scenario)
     completesWithReport (ExitFailure 1) second
     afterSecond <- runsEntries project
     let runsAfterSecond = filter (/= "notes") afterSecond
     (length afterFirst, length runsAfterSecond, "notes" `elem` afterSecond, any (`elem` afterFirst) runsAfterSecond) @?= (1, 1, True, False)
+
+{- | The standard scenario, killed by @SIGKILL@ while its suite runs the second measured mutant, and then run twice more.
+That run of the suite writes its parent's process id and its own into a named pipe, which waits until the test has read the first mutant's line.
+The run then waits at a gate that never opens.
+The test then kills infector and the suite's process group, so no clock decides when, and the journal holds exactly the first mutant's record.
+The second run measures only the second mutant, and the third measures none, while each writes the report of a campaign that measured both.
+-}
+killedCampaign :: FilePath -> Assertion
+killedCampaign infector = withProject $ \project -> do
+    path <- layoutPath
+    (scenario, statuses) <- standardScenario project
+    (first, second) <- case sortOn (mutantRecordId path) [mutant | (mutant, status, _) <- statuses, status /= NotReached] of
+        [one, other] -> pure (digitsOf path one, digitsOf path other)
+        _ -> assertFailure "expected two measured mutants"
+    _ <- prepare infector project scenario
+    let hold = projectExpect project </> "hold-" <> second
+        gate = projectExpect project </> "gate-" <> second
+        again = runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+    createNamedPipe hold 0o600
+    writeExpectation project ("gate-" <> second) ""
+    killed <- runInfectorReadingError (killingAt "infector: [1/2] " hold) infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+    assertBool ("expected an end by SIGKILL, but " <> describeEnd killed) (runExitCode killed == ExitFailure (-9))
+    journaled <- journalMutants project
+    journaled @?= [first]
+    traverse_ removeFile [hold, gate]
+    resumed <- again
+    completesWithReport (ExitFailure 1) resumed
+    reportIs project ["layout-test"] statuses
+    journalLines resumed @?= ["infector: the journal decides 1 of the 2 mutants to measure", "infector: [2/2]"]
+    logOf project "layout-test" >>= (@?= ["baseline", "baseline", first, "baseline", "baseline", second])
+    third <- again
+    completesWithReport (ExitFailure 1) third
+    reportIs project ["layout-test"] statuses
+    journalLines third @?= ["infector: the journal decides 2 of the 2 mutants to measure"]
+    logOf project "layout-test" >>= (@?= ["baseline", "baseline", first, "baseline", "baseline", second, "baseline", "baseline"])
+    journalMutants project >>= (@?= [first, second])
+  where
+    -- The journal's line on standard error, and the position of each mutant's line, whose time varies.
+    journalLines :: Run -> [ByteString]
+    journalLines run =
+        [ if "infector: [" `ByteString.isPrefixOf` line then ByteString.take 15 line else line
+        | line <- Char8.lines (runStandardError run)
+        , any (`ByteString.isPrefixOf` line) ["infector: the journal", "infector: ["]
+        ]
+
+{- | Reads standard error line by line, and after the first line that starts with this text, reads two process ids from the named pipe at this path.
+It kills the first process and the process group of the second with @SIGKILL@, and it gives every line that it read to the end of standard error.
+The pipe's open waits until the suite opens it for its write, so the test needs no clock.
+-}
+killingAt :: ByteString -> FilePath -> Handle -> IO ByteString
+killingAt text hold = go []
+  where
+    go :: [ByteString] -> Handle -> IO ByteString
+    go seen handle = do
+        atEnd <- hIsEOF handle
+        if atEnd
+            then pure (ByteString.concat (reverse seen))
+            else do
+                line <- Char8.hGetLine handle
+                when (text `ByteString.isPrefixOf` line) $ do
+                    ids <- bracket (openFileBlocking hold ReadMode) hClose (fmap (map Char8.unpack . Char8.words) . Char8.hGetLine)
+                    case traverse readMaybe ids :: Maybe [Int] of
+                        Just [parent, suite] -> signalProcess sigKILL (fromIntegral parent) >> signalProcessGroup sigKILL (fromIntegral suite)
+                        _ -> assertFailure ("expected two process ids in the named pipe, but read " <> show ids)
+                go ((line <> "\n") : seen) handle
+
+-- | The mutants of the journal's lines in their order, by their digits, where a line without a record fails the case.
+journalMutants :: Project -> IO [String]
+journalMutants project = do
+    bytes <- expectedBytes (projectDirectory project </> "dist-infector/infector/journal.jsonl")
+    traverse mutantOf (decodeJournal bytes)
+  where
+    mutantOf :: JournalLine -> IO String
+    mutantOf line = case line of
+        JournalEntry record -> pure (Text.unpack (renderMutantId (recordMutant record)))
+        _ -> assertFailure ("expected only records in the journal, but found " <> show line)

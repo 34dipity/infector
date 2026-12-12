@@ -9,20 +9,23 @@ module CampaignProperties (campaignProperties) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink),
-    Event (AskedExecutable, AskedWorkingDirectory, CheckedExisting, DrewRandom, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, ResolvedPath, Walked, Wrote, WroteProgress),
+    Event (Appended, AskedExecutable, AskedWorkingDirectory, CheckedExisting, DrewRandom, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, ResolvedPath, Walked, Wrote, WroteProgress),
     RunView (viewArguments, viewDirectory, viewEnvironment, viewExecutable, viewTrace),
     SuiteAct (SuiteAct),
     World (worldEntries, worldEnvironment, worldLog, worldRandom),
     cabalSpelling,
     interpret,
+    interruptAfter,
+    requestCount,
     (</>),
  )
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Kind (Type)
-import Data.List (isPrefixOf, nub, sort)
+import Data.List (isPrefixOf, nub, sort, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -37,7 +40,7 @@ import Infector.Core.Pipeline (RunOutcome, outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
 import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
 import Infector.Core.RunCampaign (runCampaign)
-import Infector.Core.Workspace (captureDirectory, runDirectory, runsDirectory)
+import Infector.Core.Workspace (JournalLine (JournalEntry), JournalRecord (recordMutant, recordObservation, recordSuite), captureDirectory, decodeJournal, journalPath, runDirectory, runsDirectory)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
 import LayoutProject (Fixture (fixtureIds), doctestsExecutable, doctestsId, fixture, projectWorld, root, sessionFile, suiteExecutable, suiteId)
 import Test.Tasty (TestTree, testGroup)
@@ -53,6 +56,7 @@ campaignProperties =
         , testProperty "runs the baselines in ascending order of the suites and then exactly the runs that the mutant phase asks for" (withTests 100 (property suiteRuns))
         , testProperty "makes the same requests for the same world and for a world with its environment in another order" (withTests 100 (property determinism))
         , testProperty "removes exactly the earlier runs and leaves an entry of the runs directory that's no run" (withTests 100 (property earlierRunsRemoved))
+        , testProperty "ends a campaign after a stop at any request and a second campaign as one that nothing stopped, running only what the journal lacks" (withTests 300 (property stoppedAndRerun))
         ]
 
 -- | A generated world: its suites by id with their executables and acts, the command line, its report targets, and the world itself.
@@ -151,6 +155,7 @@ containment = do
                 <> [path | MadeNewDirectory path _ <- events]
                 <> [directory </> name | RemovedRuns directory names <- events, name <- names]
                 <> [path | Wrote path _ _ <- events, path `notElem` reports]
+                <> [path | Appended path _ _ <- events]
                 <> concat [[standardOutput, standardError] | RanSuite _ standardOutput standardError <- events]
                 <> [Text.unpack directory | RanCabal cabalArguments _ _ <- events, Just directory <- map (Text.stripPrefix "--builddir=" . Text.pack) cabalArguments]
     cover 20 "two report targets" (length reports == 2)
@@ -182,7 +187,7 @@ noLeak = do
     let inherited :: [ByteString]
         inherited = [encodeUtf8 (Text.pack segment) | (_, value) <- worldEnvironment (generatedWorld generated), segment <- splitOn value, not (null segment)]
         channels :: [ByteString]
-        channels = [bytes | Wrote _ bytes _ <- worldLog world] <> map (encodeUtf8 . Text.pack) (concatMap texts (worldLog world)) <> map encodeUtf8 (fst (outcomeExit outcome))
+        channels = [bytes | Wrote _ bytes _ <- worldLog world] <> [bytes | Appended _ bytes _ <- worldLog world] <> map (encodeUtf8 . Text.pack) (concatMap texts (worldLog world)) <> map encodeUtf8 (fst (outcomeExit outcome))
     assert (sessionFile values `elem` [path | Wrote path _ True <- worldLog world])
     annotate (show [channel | channel <- channels, any (`ByteString.isInfixOf` channel) inherited])
     assert (not (any (\channel -> any (`ByteString.isInfixOf` channel) inherited) channels))
@@ -202,6 +207,7 @@ noLeak = do
         MadeNewDirectory path _ -> [path]
         RemovedRuns directory names -> directory : names
         Wrote path _ _ -> [path]
+        Appended path _ _ -> [path]
         RanCabal cabalArguments _ directory -> directory : cabalArguments
         ListedEntries directory -> [directory]
         Walked directory -> [directory]
@@ -286,6 +292,48 @@ earlierRunsRemoved = do
     [(path, Map.lookup path (worldEntries world)) | (name, RunLink) <- generatedEarlier generated, (path, _) <- linkTarget name]
         === [(path, Just entry) | (name, RunLink) <- generatedEarlier generated, (path, entry) <- linkTarget name]
     [Map.lookup (runsDirectory root </> "notes") (worldEntries world) | not (null earlier)] === [Just (RegularFile "notes\n") | not (null earlier)]
+
+{- | A campaign that stops after any number of its requests, as a signal would stop the process, and a second campaign with other random bytes.
+The second campaign ends as the campaign that nothing stopped.
+It has the same lines up to its run's directory, the same status, the same reports, and records of the same observations.
+It runs exactly the runs of mutants that the stopped campaign hadn't journaled, in their order, and every output file that its lines name exists.
+-}
+stoppedAndRerun :: PropertyT IO ()
+stoppedAndRerun = do
+    (_, generated, outcome, world) <- generatedCampaign
+    let start = generatedWorld generated
+        program = runCampaign ':' (generatedArguments generated)
+    total <- evalEither (requestCount start program)
+    stop <- forAll (Gen.int (Range.constant 0 total))
+    (_, halted) <- evalEither (interruptAfter stop start program)
+    salt <- evalMaybe (listToMaybe (worldRandom start))
+    let other = ByteString.map (+ 1) salt
+        journaled = Set.fromList [(recordSuite record, Text.unpack (renderMutantId (recordMutant record))) | record <- journalOf halted]
+    firstRun <- runDirectory root . runIdOf <$> evalMaybe (saltFromBytes salt)
+    secondRun <- runDirectory root . runIdOf <$> evalMaybe (saltFromBytes other)
+    cover 10 "the stopped campaign journaled a run" (not (Set.null journaled))
+    cover 5 "the stopped campaign journaled every run" (not (Set.null journaled) && Set.fromList (mutantRuns world) == journaled)
+    (again, rerun) <- evalEither (interpret halted{worldLog = [], worldRandom = [other]} program)
+    map (Text.replace (Text.pack secondRun) (Text.pack firstRun)) (fst (outcomeExit again)) === fst (outcomeExit outcome)
+    snd (outcomeExit again) === snd (outcomeExit outcome)
+    [Map.lookup target (worldEntries rerun) | target <- generatedTargets generated] === [Map.lookup target (worldEntries world) | target <- generatedTargets generated]
+    mutantRuns rerun === [run | run <- mutantRuns world, Set.notMember run journaled]
+    [path | line <- fst (outcomeExit again), Just path <- map (`Text.stripPrefix` line) ["Test stdout: ", "Test stderr: "], Map.notMember (Text.unpack path) (worldEntries rerun)] === []
+    observations rerun === observations world
+  where
+    observations :: World -> [((MutantId, Text), RunObservation)]
+    observations after = sortOn fst [((recordMutant record, recordSuite record), recordObservation record) | record <- journalOf after]
+
+    suiteOf :: FilePath -> Text
+    suiteOf executable = if executable == cabalSpelling root doctestsExecutable then doctestsId else suiteId
+
+    mutantRuns :: World -> [(Text, String)]
+    mutantRuns after = [(suiteOf (viewExecutable view), active) | RanSuite view _ _ <- reverse (worldLog after), Just active <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
+
+    journalOf :: World -> [JournalRecord]
+    journalOf after = case Map.lookup (journalPath root) (worldEntries after) of
+        Just (RegularFile bytes) -> [record | JournalEntry record <- decodeJournal bytes]
+        _ -> []
 
 determinism :: PropertyT IO ()
 determinism = do

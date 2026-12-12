@@ -63,6 +63,17 @@ The representative contributes once to the score.
 The default measures each ID independently, including when a suite reads `INFECTOR_ACTIVE`.
 Use `--mutant ID` to measure any member on its own.
 
+## Resume an interrupted campaign
+
+Each completed run of a mutant goes to `dist-infector/infector/journal.jsonl` before the next run starts.
+A later `infector run` runs both baselines again and takes each journaled run whose inputs still match instead of running it again.
+The inputs are the `infector` executable, the plugin, the compiler, the build's units and manifests, the mutable sources, each suite's captured invocation, and the suite's executable.
+The selection isn't an input, so `--mutant` and `--since` keep the journal.
+`--mutate-package` decides which packages the build instruments, so in a project of more than one package, another package selection reuses nothing.
+Standard error names how many measured mutants the journal decides, and which inputs or suite executables changed since the journal.
+`--mutant ID` always runs its mutant again.
+Use `--fresh` to reuse nothing and start another journal, for example after a change to a file or a variable that a suite reads outside those inputs.
+
 ## Export reports
 
 Run `infector run --report json=native.json --report stryker=stryker.json` to capture both formats from one campaign.

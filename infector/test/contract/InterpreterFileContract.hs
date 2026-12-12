@@ -10,6 +10,7 @@ import Data.Set qualified as Set
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     Step (
+        AppendDurably,
         CanonicalPath,
         DirectoryEntries,
         ExistingRegularFiles,
@@ -67,6 +68,8 @@ interpreterFileTests =
             , testCase "refreshes a registration only when its installed directories disagree with the active build" libraryRegistration
             , testCase "answers false for a missing parent and a directory, leaves the directory, and leaves no other entry" writeFailures
             , testCase "gives a written file the permission bits of a plainly created file beside it" writePermissions
+            , testCase "appends the exact bytes after a file's bytes, creates a missing file with the bits of a plain creation, and leaves no other entry" appendExactBytes
+            , testCaseInfo "answers false for an append below a missing parent, onto a directory, and onto a file without write permission, and changes none of them" appendFailures
             ]
         , testCaseInfo "gives exactly the fixed line of each request that can't be answered" abortLines
         ]
@@ -339,6 +342,45 @@ writePermissions = withBase $ \base -> do
     plainBits <- expectedMode (base </> "plain")
     writtenBits <- expectedMode (base </> "written")
     (written, writtenBits) @?= (True, plainBits)
+
+{- | Two appends to a missing file: the first creates it, and the second puts its bytes after the first's.
+A sync leaves nothing that a test can see without a crash of the system, so the case checks the bytes and the entries alone.
+-}
+appendExactBytes :: Assertion
+appendExactBytes = withBase $ \base -> do
+    let directory = base </> "journal"
+        path = directory </> "journal.jsonl"
+    createDirectory directory
+    ByteString.writeFile (base </> "plain") "plain\n"
+    created <- answer (AppendDurably path "first\n" id)
+    appended <- answer (AppendDurably path exactBytes id)
+    bytes <- expectedBytes path
+    names <- namesIn directory
+    plainBits <- expectedMode (base </> "plain")
+    appendedBits <- expectedMode path
+    (created, appended, bytes, names, appendedBits) @?= (True, True, "first\n" <> exactBytes, ["journal.jsonl"], plainBits)
+
+{- | A path below a missing parent, a path that names a directory with a file in it, and a file without write permission.
+Each answers false and keeps its earlier contents, which for the file without write permission only a user other than the superuser can see.
+-}
+appendFailures :: IO String
+appendFailures = withBase $ \base -> do
+    createDirectoryIfMissing True (base </> "target")
+    ByteString.writeFile (base </> "target" </> "inside") "inside\n"
+    ByteString.writeFile (base </> "closed") "closed\n"
+    before <- namesIn base
+    results <- traverse (\path -> answer (AppendDurably path "bytes\n" id)) [base </> "missing" </> "journal.jsonl", base </> "target"]
+    after <- namesIn base
+    inside <- namesIn (base </> "target")
+    (results, after, inside) @?= ([False, False], before, ["inside"])
+    root <- superuser
+    if root
+        then pure "the superuser writes any file, so the case of a missing write permission didn't run"
+        else do
+            closed <- withMode (base </> "closed") 0o444 (answer (AppendDurably (base </> "closed") "bytes\n" id))
+            bytes <- expectedBytes (base </> "closed")
+            (closed, bytes) @?= (False, "closed\n")
+            pure "the case of a missing write permission ran"
 
 {- | One case for each request with a fixed line that reads or changes the file system, in which the interpreter can't answer it.
 Five cases need a missing permission, which only a user other than the superuser can see.

@@ -157,6 +157,13 @@ data Step next
       The written file has the permissions that a plain creation of the file gives under the process's umask, and never the narrower permissions of a temporary file.
       -}
       WriteFileAtomically FilePath ByteString (Bool -> next)
+    | {- | Append these bytes at the end of the file at this path, sync the file to its storage, and answer whether both worked, which the program decides on.
+      A file that doesn't exist yet gets created with the permissions that a plain creation of the file gives under the process's umask.
+      The request opens the file for appending, so the bytes land after whatever any writer appended before.
+      Every failure answers 'False', a missing parent and a path that names a directory included, and a sync that failed answers 'False' as well.
+      The answer comes after the sync, so a process that dies after the answer leaves the bytes in the file.
+      -}
+      AppendDurably FilePath ByteString (Bool -> next)
     | {- | Run the program @cabal@ that infector's own search path names, with exactly these arguments, exactly this environment, and this working directory.
       That program is the first executable file @cabal@ along infector's own @PATH@, and a directory of that name never counts.
       An empty entry names infector's own working directory, and a relative entry names a directory below it, never below the request's working directory.
@@ -216,7 +223,7 @@ request step = Perform (fmap Finish step)
 
 {- | The line that the interpreter prints when this request fails in a way that its answer doesn't carry, and then ends the run with the status 5.
 Every request has one, also a request whose answer carries the failures that its documentation names.
-The interpreter never prints the lines of @ReadFileBytes@ and @WriteFileAtomically@, since every failure of input or output of those two is an answer.
+The interpreter never prints the lines of @ReadFileBytes@, @WriteFileAtomically@, and @AppendDurably@, since every failure of input or output of those three is an answer.
 It never prints the line of @WriteProgress@ either, since that request drops its lines on every such failure.
 Each line starts with @infector: @, names the request's directory, path, or executable through @inertText@, and holds no value of the environment.
 -}
@@ -237,6 +244,7 @@ abortLine step = case step of
     MakeNewDirectory directory _ -> line ("can't make the directory " <> inert directory)
     RemoveRuns directory _ _ -> line ("can't remove the earlier runs in " <> inert directory)
     WriteFileAtomically path _ _ -> line ("can't write the file " <> inert path)
+    AppendDurably path _ _ -> line ("can't append to the file " <> inert path)
     ProvisionPlugin{} -> line "can't provision the bundled plugin"
     ReadProjectCompiler{} -> line "can't find the compiler selected by Cabal"
     RegisteredPluginLibrary{} -> line "can't locate the registered plugin library"

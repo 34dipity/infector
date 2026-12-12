@@ -109,24 +109,28 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
                 inherited <- getEnvironment
                 let environment = ("XDG_CACHE_HOME", cache) : [(key, value) | (key, value) <- inherited, key /= "XDG_CACHE_HOME", not ("INFECTOR_" `isPrefixOf` key)]
                     campaign = (proc (bin </> "infector") ["run", "--mutant", mutant]){cwd = Just project, env = Just environment}
-                    checkCampaign code verdict = do
+                    checkCampaign code verdict journal = do
                         (status, output, errors) <- readCreateProcessWithExitCode campaign ""
                         let transcript = output <> errors
                         assertEqual transcript code status
                         assertBool transcript ((verdict <> " " <> mutant) `isInfixOf` transcript)
                         assertEqual
                             transcript
-                            [ "infector: checking the build's mutants"
-                            , "infector: running 1 suite twice without a mutation"
-                            , "infector: baseline eligibility:test:ages T s, deadline T s"
-                            , "infector: 1 mutant selected: 1 to measure"
-                            , "infector: [1/1] " <> verdict <> " src/Eligibility.hs:4:31 " <> mutant <> " T s"
-                            , "infector: 1 " <> verdict
-                            ]
+                            ( [ "infector: checking the build's mutants"
+                              , "infector: running 1 suite twice without a mutation"
+                              , "infector: baseline eligibility:test:ages T s, deadline T s"
+                              , "infector: 1 mutant selected: 1 to measure"
+                              ]
+                                <> journal
+                                <> [ "infector: [1/1] " <> verdict <> " src/Eligibility.hs:4:31 " <> mutant <> " T s"
+                                   , "infector: 1 " <> verdict
+                                   ]
+                            )
                             (map masked (filter ("infector: " `isPrefixOf`) (lines errors)))
-                checkCampaign (ExitFailure 1) "survived"
+                checkCampaign (ExitFailure 1) "survived" []
                 writeFile (project </> "test/Main.hs") (unlines ["module Main (main) where", "import Control.Monad (unless)", "import Eligibility (eligible)", "import System.Exit (exitFailure)", "main :: IO ()", "main = unless (not (eligible 17 18) && eligible 18 18 && eligible 19 18) exitFailure"])
-                checkCampaign ExitSuccess "killed"
+                -- The requested mutant runs whatever the journal holds, and the journal's record names the suite's earlier executable.
+                checkCampaign ExitSuccess "killed" ["infector: the executable of 1 suite changed since the journal: eligibility:test:ages"]
             , testCase "a separate Cabal package imports both libraries and tests a standalone package with an unused executable" $ do
                 let consumer = scratch </> "library-consumer"
                     target = scratch </> "library-target"

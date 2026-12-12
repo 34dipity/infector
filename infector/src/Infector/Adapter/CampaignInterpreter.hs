@@ -58,6 +58,7 @@ import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
     Program (Finish, Perform),
     Step (
+        AppendDurably,
         CanonicalPath,
         CanonicalWorkingDirectory,
         DirectoryEntries,
@@ -105,10 +106,12 @@ import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, openBina
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Directory (closeDirStream, openDirStream)
 import System.Posix.Files (FileStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, isRegularFile)
-import System.Posix.IO (FdOption (CloseOnExec), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, setFdOption)
+import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (append, cloexec, creat), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, openFd, setFdOption)
+import System.Posix.IO.ByteString qualified as ByteStringIO
 import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Posix.Temp (mkdtemp)
 import System.Posix.Types (Fd (Fd))
+import System.Posix.Unistd (fileSynchronise)
 import System.Process (CreateProcess (close_fds, create_group, cwd, env, std_err, std_in, std_out), ProcessHandle, StdStream (UseHandle), createProcess, getPid, getProcessExitCode, proc, readCreateProcessWithExitCode, terminateProcess, waitForProcess)
 
 {- | The answer to one request, or the request's fixed line when the interpreter can't answer it.
@@ -138,6 +141,7 @@ performWith inspect step = case step of
     MakeNewDirectory directory continue -> answered (continue <$> newDirectory directory)
     RemoveRuns directory runs next -> answered (next <$ removeRuns directory runs)
     WriteFileAtomically path bytes continue -> answered (continue <$> writeAtomically path bytes)
+    AppendDurably path bytes continue -> answered (continue <$> appendDurably path bytes)
     ProvisionPlugin compiler abi continue -> answered (continue <$> provisionPlugin compiler abi)
     ReadProjectCompiler root continue -> answered (continue <$> readProjectCompiler root)
     RegisteredPluginLibrary root compiler location continue -> answered (continue <$> registeredPluginLibrary root compiler location)
@@ -453,6 +457,21 @@ writeAtomically path bytes =
                 (\(temporary, handle) -> hClose handle >> removeFile temporary)
                 (\(temporary, handle) -> ByteString.hPut handle bytes >> hClose handle >> renameFile temporary path)
             )
+
+{- | Appends the bytes at the file's end through a descriptor opened for appending, creating a missing file, syncs the file, and answers whether the append and the sync worked.
+A created file has the permissions of a plain creation under the umask, and the descriptor closes on exec and at the end.
+Every failure answers 'False'.
+-}
+appendDurably :: FilePath -> ByteString -> IO Bool
+appendDurably path bytes =
+    either (\(_ :: IOException) -> False) (const True)
+        <$> try (bracket (openFd path WriteOnly defaultFileFlags{append = True, creat = Just 0o666, cloexec = True}) closeFd (\descriptor -> writeAll descriptor bytes >> fileSynchronise descriptor))
+  where
+    -- A write may take fewer bytes than it got, so the rest follows in another write.
+    writeAll :: Fd -> ByteString -> IO ()
+    writeAll descriptor remaining = unless (ByteString.null remaining) $ do
+        written <- ByteStringIO.fdWrite descriptor remaining
+        writeAll descriptor (ByteString.drop (fromIntegral written) remaining)
 
 -- | Makes this one directory and answers 'True', or answers 'False' and changes nothing when any entry already exists at the path.
 newDirectory :: FilePath -> IO Bool

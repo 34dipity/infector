@@ -40,6 +40,13 @@ gitSelectionTests =
                 git ["add", "src/Eligibility.hs"]
                 (changed, selected) <- run ["--since=HEAD"]
                 assertEqual (describeRun changed) (ExitFailure 1, [(">=", ">"), (">=", "<")]) (runExitCode changed, [(mutantOriginal m, mutantReplacement m) | m <- selected])
+                -- The selection is no input, so a full campaign takes the two records, and a repeated selection runs no mutant.
+                let journalLines result = filter (\line -> any (`Text.isPrefixOf` line) ["infector: the journal", "infector: these", "infector: the executable", "infector: ["]) (Text.lines (runStandardError result))
+                (full, _) <- run []
+                assertBool (describeRun full) (take 1 (map (Text.take 39) (journalLines full)) == ["infector: the journal decides 2 of the "])
+                assertBool (describeRun full) (not (any (\line -> any (`Text.isPrefixOf` line) ["infector: these", "infector: the executable"]) (journalLines full)))
+                (again, _) <- run ["--since=HEAD"]
+                assertEqual (describeRun again) ["infector: the journal decides 2 of the 2 mutants to measure"] (journalLines again)
                 let runs = project </> "dist-infector/infector/runs"
                 before <- listDirectory runs
                 Bytes.writeFile (project </> "eligibility.cabal") "invalid package\n"

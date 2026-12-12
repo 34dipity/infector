@@ -210,6 +210,8 @@ projectWorld values suites =
                 , (root </> "src/Other.hs", RegularFile otherSource)
                 , (root </> "test", Directory)
                 , (root </> "test/Main.hs", RegularFile "main :: IO ()\nmain = pure ()\n")
+                , ("/work/bin", Directory)
+                , ("/work/bin/infector", RegularFile "infector executable\n")
                 ]
         , worldEnvironment = [("PATH", "/usr/bin:/bin"), ("HOME", "/work/home"), ("LANG", "C"), ("INFECTOR_ACTIVE", "0000000000000000")]
         , worldRandom = [firstRandom, ByteString.pack [17 .. 32]]

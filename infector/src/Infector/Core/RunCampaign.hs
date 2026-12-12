@@ -19,6 +19,7 @@ import Data.Maybe (catMaybes, isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Text.Encoding (encodeUtf8)
 import Infector.BundledPlugin (bundledPluginBuild)
 import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planPlatform), ComponentName (ExecutableComponent, ForeignLibraryComponent, LibraryComponent, SubLibraryComponent), LocalTestSuite (suiteExecutable, suiteId), LocalUnit (localPackageName), PlanComponent (componentName), PlanUnit (unitComponents, unitDistDir, unitId), UnitId (UnitId), localTestSuites, localUnits, testBuildComponents, testBuildComponentsFor, testBuildUnits)
 import Infector.Core.CabalInvocation (cabalTestCommands)
@@ -42,8 +43,9 @@ import Infector.Core.CampaignFailure (CampaignFailure (CabalDidNotStart, Invalid
 import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
     Program (Finish),
-    ProjectCompiler (ProjectCompiler),
+    ProjectCompiler (ProjectCompiler, compilerAbiTag),
     Step (
+        AppendDurably,
         CanonicalPath,
         CanonicalWorkingDirectory,
         DirectoryEntries,
@@ -76,10 +78,10 @@ import Infector.Core.CampaignProgram (
     request,
  )
 import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFailure, decodeCaptureFile)
-import Infector.Core.CaptureProtocol (runIdOf, saltLength, snapshotOf, snapshotVariables)
-import Infector.Core.CommandLine (Command (GroupedRunCommand, RunCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), UsageError (ConflictingReportDestination), parseCommandLine)
+import Infector.Core.CaptureProtocol (RunId, runIdOf, saltLength, snapshotOf, snapshotVariables)
+import Infector.Core.CommandLine (Command (GroupedRunCommand, RunCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), UsageError (ConflictingReportDestination), parseCommandLine)
 import Infector.Core.MutableSources (ComponentSources (sourcesComponent), MutableSources (mutablePaths), SourceComponent (Executable, ForeignLibrary, PublicLibrary, SubLibrary), candidatePaths, configuredSources, mutableSources, testsBuildLibrary)
-import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), startMutantPhase)
+import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), decidedFrom, startMutantPhase)
 import Infector.Core.Pipeline (
     CaptureEntries (captureFileNames, failureMarkerNames),
     RunOutcome (CampaignCompleted, CampaignStopped, HelpRequested, UsageFailed),
@@ -101,20 +103,31 @@ import Infector.Core.Pipeline (
     usableManifest,
     writtenFile,
  )
-import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingMutants, MutantMeasured, MutantsSelected, RunningBaselines), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithDuplicates, encodeStrykerWithDuplicates, progressLine, terminalReportForRun)
+import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, RunningBaselines, SuitesChanged), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithDuplicates, encodeStrykerWithDuplicates, progressLine, terminalReportForRun)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Killed, Survived), observationStatus, summarize)
-import Infector.Core.SuiteRun (SuiteSetup (setupExecutable), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding)
+import Infector.Core.SuiteRun (SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding)
 import Infector.Core.Workspace (
     BaselineOutputPaths (baselineOutputStandardError, baselineOutputStandardOutput),
+    CampaignInput (CompilerInput, EnvironmentInput, ManifestsInput, PluginInput, SourcesInput, ToolInput, UnitsInput),
+    CampaignInputs,
+    JournalLine (JournalEntry),
+    JournalRecord (JournalRecord, recordObservation, recordRun),
+    JournalReuse (journalChangedInputs, journalChangedSuites, journalKept, journalReused),
     MutantRunPaths (mutantRunStandardError, mutantRunStandardOutput, mutantRunTrace),
     baselineOutputPaths,
     baselineTraceDirectory,
     buildDirectory,
+    campaignInputs,
     captureDirectory,
+    decodeJournal,
     earlierRuns,
+    encodeJournalRecord,
     gitignoreContent,
     gitignorePath,
     isManifestFile,
+    journalPath,
+    journalReuse,
+    journalRunPaths,
     manifestDirectory,
     mutantRunPaths,
     numberedSuites,
@@ -130,7 +143,7 @@ import Infector.Core.Workspace (
 import Infector.Protocol.BooleanKernel qualified as Proof
 import Infector.Protocol.BooleanProof (RuleScope (RuleScope), readRuleScope)
 import Infector.Protocol.Digest (Digest, digestOf)
-import Infector.Protocol.Manifest (Manifest (manifestSource), MutantRecord (mutantSpan), RejectedCandidate (candidateDetail, candidateReason, candidateSpan), SourceFile (sourceFilePath), rejectedCandidateId, renderRejectionReason)
+import Infector.Protocol.Manifest (Manifest (manifestPlugin, manifestSource), MutantRecord (mutantSpan), RejectedCandidate (candidateDetail, candidateReason, candidateSpan), SourceFile (sourceFilePath), rejectedCandidateId, renderRejectionReason)
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath, SourceSpan, spanEndColumn, spanEndLine, spanStartLine)
 import Infector.Protocol.Session (SessionDigest, encodeSession, mutableSourcePath, sessionDigest)
 import Infector.Protocol.SourceText (sourceText)
@@ -142,7 +155,8 @@ Help and usage errors finish before any project request.
 The session covers mutable sources in local Cabal components built for the tests.
 A project with multiple packages uses Cabal's dry run to resolve the local dependency graph.
 It takes the environment's snapshot, 16 random bytes for the salt, and the path of the running executable.
-It then makes the workspace's directories, lists the runs directory, removes the earlier runs if there are any, and makes the run's new directory.
+It then makes the workspace's directories, lists the runs directory, and reads the journal, or empties the journal with @--fresh@.
+It removes the earlier runs that no record names and makes the run's new directory.
 It writes the @.gitignore@ and the session file.
 It makes the capture directory just before it runs cabal once with the capture's environment.
 It then reads the capture directory, the markers' lines, and the build's outcome.
@@ -150,8 +164,9 @@ It reads the plan and the captures and decodes the captures.
 It asks for the canonical path of each suite's @bin-file@ in the plan's order and then of each capture's executable, and it takes the suites' setups.
 It reads the manifests from the active local units' build outputs and checks them against the mutable files' hashes.
 If any selected mutant needs measurement, two baseline runs per suite establish reach and measure the time allowed for active mutations.
-The mutant phase then asks for each run, which gets a trace directory made just before it.
-The run's observation comes from its ending and that directory's entries.
+The program then digests the shared inputs and the suites' executables, keeps the journal's matching records, and removes the earlier runs that no kept record names.
+The mutant phase then asks for each run without a kept record, which gets a trace directory made just before it.
+The run's observation comes from its ending and that directory's entries, and the program appends the run's record to the journal before the next step.
 The program writes each requested format from the verified source snapshot and ends with the completed campaign's counts.
 The program resolves relative report paths from the project root.
 When both formats resolve to the same output file, it reports a usage error before running Cabal.
@@ -164,10 +179,10 @@ runCampaign :: Char -> [String] -> Program RunOutcome
 runCampaign separator arguments = case parseCommandLine arguments of
     Left usage -> Finish (UsageFailed usage)
     Right ShowHelp -> Finish HelpRequested
-    Right (RunCommand options) -> launch MeasureIndividually options
-    Right (GroupedRunCommand options) -> launch GroupDuplicates options
+    Right (RunCommand journal options) -> launch MeasureIndividually journal options
+    Right (GroupedRunCommand journal options) -> launch GroupDuplicates journal options
   where
-    launch grouping options = fst <$> runWithOptions grouping (ask (ExecutablePath id)) separator options
+    launch grouping journal options = fst <$> runWithOptions grouping journal (ask (ExecutablePath id)) separator options
 
 {- | Run a campaign inside a Haskell program using the supplied Infector CLI as Cabal's test wrapper.
 Pass the platform's search path separator and interpret the program in the target project.
@@ -179,12 +194,12 @@ runCampaignWithWrapper wrapper separator options = fst <$> runCampaignWithProofs
 runCampaignWithProofs :: FilePath -> Char -> RunOptions -> Program (RunOutcome, Map MutantId MutantStatus)
 runCampaignWithProofs = runCampaignWithGrouping MeasureIndividually
 
--- | Choose whether conclusive representatives may stand for proven duplicate edits.
+-- | Choose whether conclusive representatives may stand for proven duplicate edits, where the campaign takes the journal's matching records.
 runCampaignWithGrouping :: Grouping -> FilePath -> Char -> RunOptions -> Program (RunOutcome, Map MutantId MutantStatus)
-runCampaignWithGrouping grouping wrapper = runWithOptions grouping (ask (CanonicalPath wrapper id))
+runCampaignWithGrouping grouping wrapper = runWithOptions grouping ReuseJournal (ask (CanonicalPath wrapper id))
 
-runWithOptions :: Grouping -> Campaign FilePath -> Char -> RunOptions -> Program (RunOutcome, Map MutantId MutantStatus)
-runWithOptions grouping wrapper separator options = do
+runWithOptions :: Grouping -> JournalUse -> Campaign FilePath -> Char -> RunOptions -> Program (RunOutcome, Map MutantId MutantStatus)
+runWithOptions grouping journal wrapper separator options = do
     root <- request (CanonicalWorkingDirectory id)
     let outputs = reportRequests root (optionReports options)
         native = [path | JsonReport path <- outputs]
@@ -194,7 +209,7 @@ runWithOptions grouping wrapper separator options = do
     case conflict of
         Just path -> pure (UsageFailed (ConflictingReportDestination path), Map.empty)
         Nothing -> do
-            result <- campaignProgram (campaign grouping root outputs wrapper separator options)
+            result <- campaignProgram (campaign grouping journal root outputs wrapper separator options)
             pure $ case result of
                 Left failure -> (CampaignStopped failure, Map.empty)
                 Right (results, output) -> (CampaignCompleted (summarize results) output, results)
@@ -230,8 +245,8 @@ writeBytes :: FilePath -> ByteString -> Campaign ()
 writeBytes path bytes = decided . writtenFile path =<< ask (WriteFileAtomically path bytes id)
 
 -- | The campaign of these run options, which ends with the counts of its results.
-campaign :: Grouping -> FilePath -> [ReportRequest] -> Campaign FilePath -> Char -> RunOptions -> Campaign (Map MutantId MutantStatus, [Text])
-campaign grouping root targets wrapper separator options = do
+campaign :: Grouping -> JournalUse -> FilePath -> [ReportRequest] -> Campaign FilePath -> Char -> RunOptions -> Campaign (Map MutantId MutantStatus, [Text])
+campaign grouping journal root targets wrapper separator options = do
     let resolve reference = decided . maybe (Left (InvalidGitReference reference)) Right =<< ask (ResolveGitCommit root reference id)
     commit <- traverse resolve (optionSince options)
     entriesAtRoot <- ask (RegularFilesIn root id)
@@ -266,9 +281,14 @@ campaign grouping root targets wrapper separator options = do
     executable <- wrapper
     ask (MakeDirectories [sessionsDirectory root, runsDirectory root] ())
     runs <- ask (DirectoryEntries (runsDirectory root) id)
-    case earlierRuns (runIdOf salt) runs of
+    (journalBytes, journaled) <- openJournal root journal
+    let earlier = earlierRuns (runIdOf salt) runs
+        named = Set.fromList (map recordRun journaled)
+        -- The earlier runs that a record names, which stay until the campaign knows which records hold.
+        present = Set.intersection named (Set.fromList earlier)
+    case filter (`Set.notMember` named) earlier of
         [] -> pure ()
-        earlier -> ask (RemoveRuns (runsDirectory root) earlier ())
+        unnamed -> ask (RemoveRuns (runsDirectory root) unnamed ())
     decided . newRunDirectory run =<< ask (MakeNewDirectory run id)
     writeBytes (gitignorePath root) gitignoreContent
     writeBytes (sessionFilePath root digest) sessionBytes
@@ -352,29 +372,52 @@ campaign grouping root targets wrapper separator options = do
         -- The selected mutants that a suite reached, which the campaign measures and counts in its lines.
         sitesMeasured :: Map MutantId (Map Text value) -> Map MutantId (SourcePath, SourceSpan)
         sitesMeasured = Map.intersection sites . Map.filter (not . Map.null)
-    (baselineStatus, proven, reach) <- case Proof.schedule (`Set.member` certified) (Set.toAscList selectedIds) of
-        Proof.SkipSuites ids -> pure (BaselineNotRun, ids, Map.empty)
+    (baselineStatus, proven, reach, measuring) <- case Proof.schedule (`Set.member` certified) (Set.toAscList selectedIds) of
+        Proof.SkipSuites ids -> pure (BaselineNotRun, ids, Map.empty, pure (Map.empty, Map.empty, Map.empty))
         Proof.RunBaselines ids firstMutant remaining -> do
             progress [RunningBaselines (Map.size numbered)]
             (firstDurations, firstReach) <- measure run
             (secondDurations, secondReach) <- measure (pathIn run "repeat")
+            tool <- readBytes executable
+            executables <- Map.mapMaybe (fmap digestOf) <$> traverse (\setup -> ask (ReadFileBytes (setupExecutable setup) id)) setups
             let longest = Map.unionWith max firstDurations secondDurations
                 deadlines = fmap deadlineMicroseconds longest
                 scheduled = Map.intersectionWith (,) numbered deadlines
                 measured = Set.fromDistinctAscList (firstMutant : remaining)
                 reaching = fmap (Map.intersection scheduled) (Map.restrictKeys (Map.unionWith Map.union firstReach secondReach) measured)
+                inputDigest :: CampaignInput -> Digest
+                inputDigest ToolInput = digestOf tool
+                inputDigest PluginInput = shownDigest (Set.toAscList (Set.fromList [show (manifestPlugin manifest) | ((_, Just manifest), Just _) <- zip manifests verified]))
+                inputDigest CompilerInput = shownDigest (planCompilerId plan, planPlatform plan, compilerAbiTag projectCompiler)
+                inputDigest UnitsInput = shownDigest (Set.toAscList (Set.fromList [name | unit <- testBuildUnits plan, let UnitId name = unitId unit]))
+                inputDigest ManifestsInput = shownDigest [(path, digestOf bytes) | Just (path, bytes) <- verified]
+                inputDigest SourcesInput = shownDigest (digest, Map.toAscList hashes)
+                inputDigest EnvironmentInput = shownDigest [(suite, setupArguments setup, setupWorkingDirectory setup, Map.toAscList (setupChanges setup)) | (suite, setup) <- Map.toAscList setups]
+                inputs = campaignInputs inputDigest
+                reuse = journalReuse inputs executables present requested journaled
+                -- The measured mutants that the journal's records decide, without a mutant that may stand for a duplicate's measurement.
+                decidedByJournal = decidedFrom (\mutant suite -> recordObservation <$> Map.lookup (mutant, suite) (journalReused reuse)) (Map.filter (not . Map.null) reaching) `Set.difference` Set.map snd eligiblePairs
+                measuredCount = Map.size (sitesMeasured reaching)
+                journaling = Journaling root (runIdOf salt) inputs executables (journalReused reuse) decidedByJournal
             progress
                 ( [BaselineMeasured suite elapsed (deadlineMicroseconds elapsed) | (suite, elapsed) <- Map.toAscList longest]
-                    <> [MutantsSelected (Map.size (sitesMeasured reaching)) (Map.size (Map.filter Map.null reaching)) (length ids)]
+                    <> [MutantsSelected measuredCount (Map.size (Map.filter Map.null reaching)) (length ids)]
+                    <> [JournalDecided (Set.size decidedByJournal) measuredCount | not (Set.null decidedByJournal)]
+                    <> [InputsChanged (journalChangedInputs reuse) | not (null (journalChangedInputs reuse))]
+                    <> [SuitesChanged (journalChangedSuites reuse) | not (null (journalChangedSuites reuse))]
                 )
-            pure (BaselinePassed, ids, reaching)
-    let measuredSites = sitesMeasured reach
-    (observed, executions, duplicates) <-
-        if Set.null eligiblePairs
-            then do
-                (results, runsById, _) <- mutantPhase run measuredSites 0 Map.empty (startMutantPhase reach)
-                pure (results, runsById, Map.empty)
-            else measureGroups run measuredSites eligiblePairs reach
+            -- The journal keeps the records that hold, and the runs that none of them names go, before the first run appends a record.
+            let kept = journalKept reuse
+            when (foldMap encodeJournalRecord kept /= journalBytes) (writeBytes (journalPath root) (foldMap encodeJournalRecord kept))
+            case Set.toAscList (present `Set.difference` Set.fromList (map recordRun kept)) of
+                [] -> pure ()
+                stale -> ask (RemoveRuns (runsDirectory root) stale ())
+            let measuredSites = sitesMeasured reaching
+                phase
+                    | Set.null eligiblePairs = (\(results, runsById, _) -> (results, runsById, Map.empty)) <$> mutantPhase journaling measuredSites (Set.size decidedByJournal) Map.empty (startMutantPhase reaching)
+                    | otherwise = measureGroups journaling measuredSites (Set.size decidedByJournal) eligiblePairs reaching
+            pure (BaselinePassed, ids, reaching, phase)
+    (observed, executions, duplicates) <- measuring
     let statuses = Map.union (Map.fromDistinctAscList [(key, Equivalent) | key <- proven]) observed
     reported <- decided (reportedFiles selected statuses)
     let finished = campaignReport setups reported
@@ -386,8 +429,8 @@ campaign grouping root targets wrapper separator options = do
 {- | Each selected ID either runs through the ordinary measurement path or refers to an earlier conclusive run.
 A duplicate gets its line at once with a time of zero, since it has no run.
 -}
-measureGroups :: FilePath -> Map MutantId (SourcePath, SourceSpan) -> Set.Set (MutantId, MutantId) -> Map MutantId (Map Text ((Int, SuiteSetup), Int)) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Map MutantId MutantId)
-measureGroups run sites pairs reach = (\(results, executions, duplicates, _) -> (results, executions, duplicates)) <$> foldM measure (Map.empty, Map.empty, Map.empty, 0) (Map.toAscList reach)
+measureGroups :: Journaling -> Map MutantId (SourcePath, SourceSpan) -> Int -> Set.Set (MutantId, MutantId) -> Map MutantId (Map Text ((Int, SuiteSetup), Int)) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Map MutantId MutantId)
+measureGroups journaling sites start pairs reach = (\(results, executions, duplicates, _) -> (results, executions, duplicates)) <$> foldM measure (Map.empty, Map.empty, Map.empty, start) (Map.toAscList reach)
   where
     peers = Map.fromListWith Set.union [(r, Set.singleton l) | (l, r) <- Set.toList pairs]
     measure (results, executions, duplicates, written) (key, suites) =
@@ -399,7 +442,7 @@ measureGroups run sites pairs reach = (\(results, executions, duplicates, _) -> 
                     announced <- announce sites written key Duplicate 0
                     pure (Map.insert key Duplicate results, executions, Map.insert key peer duplicates, announced)
                 Nothing -> do
-                    (measured, actualRuns, announced) <- mutantPhase run sites written executions (startMutantPhase (Map.singleton key suites))
+                    (measured, actualRuns, announced) <- mutantPhase journaling sites written executions (startMutantPhase (Map.singleton key suites))
                     pure (Map.union measured results, actualRuns, duplicates, announced)
 
 -- | GHC's end column is exclusive, including at the start of the next line.
@@ -549,31 +592,87 @@ baseline run suite (number, setup) = do
     traced <- ask (DirectoryEntries trace id)
     pure (BaselineRun ending traced output, end - start)
 
+-- | What the mutant phase needs to take the journal's records instead of runs and to journal its own runs.
+type Journaling :: Type
+data Journaling = Journaling
+    { journalingRoot :: FilePath
+    , journalingRun :: RunId
+    , journalingInputs :: CampaignInputs
+    , journalingExecutables :: Map Text Digest
+    -- ^ The digest of each suite's executable, where a suite whose executable the campaign couldn't read has none, so its runs get no record.
+    , journalingReused :: Map (MutantId, Text) JournalRecord
+    , journalingDecided :: Set.Set MutantId
+    -- ^ The measured mutants that the records decide, which get no line of their own.
+    }
+
 {- | The statuses that the mutant phase gives from this step on, where each run gets a trace directory made just before it.
-Each decision of a measured mutant writes its line after the lines written so far, whose count comes first, and the result ends with the new count.
-A mutant's time runs from a clock reading before its first run to one at its decision.
+A pair of a mutant and a suite with a reused record takes the record's observation and output files instead of a run.
+Each run appends its record to the journal before the phase takes its next step, and an append that didn't work ends the campaign.
+Each decision of a measured mutant that the records didn't decide writes its line after the lines written so far, whose count comes first.
+The result ends with the new count.
+A mutant's time runs from a clock reading before this process's first run of it to one at its decision, and it's zero without such a run.
 -}
-mutantPhase :: FilePath -> Map MutantId (SourcePath, SourceSpan) -> Int -> SuiteExecutions -> MutantPhase ((Int, SuiteSetup), Int) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Int)
-mutantPhase run sites = phase Nothing
+mutantPhase :: Journaling -> Map MutantId (SourcePath, SourceSpan) -> Int -> SuiteExecutions -> MutantPhase ((Int, SuiteSetup), Int) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Int)
+mutantPhase journaling sites = phase Nothing
   where
+    root :: FilePath
+    root = journalingRoot journaling
+
     phase :: Maybe Integer -> Int -> SuiteExecutions -> MutantPhase ((Int, SuiteSetup), Int) -> Campaign (Map MutantId MutantStatus, SuiteExecutions, Int)
     phase started written executions step = case step of
         PhaseComplete statuses -> pure (statuses, executions, written)
-        MutantDecided mutant status next -> do
-            elapsed <- maybe (pure 0) (\start -> subtract start <$> ask (MonotonicNanoseconds id)) started
-            announced <- announce sites written mutant status elapsed
-            phase Nothing announced executions next
-        RunNext mutant suite ((number, setup), deadline) continue -> do
-            let paths :: MutantRunPaths
-                paths = mutantRunPaths run mutant number
-                trace :: FilePath
-                trace = mutantRunTrace paths
-            start <- maybe (ask (MonotonicNanoseconds id)) pure started
-            prepareSuiteDirectories trace
-            ending <- decided . startedSuite suite (setupExecutable setup) =<< ask (RunWithDeadline deadline (mutantRun setup trace mutant) (mutantRunStandardOutput paths) (mutantRunStandardError paths) id)
-            observation <- decided . observeRunEnding mutant suite ending =<< ask (DirectoryEntries trace id)
-            let executed = Map.insertWith Map.union mutant (Map.singleton suite (SuiteExecution observation paths)) executions
-            phase (Just start) written executed (continue observation)
+        MutantDecided mutant status next
+            | Set.member mutant (journalingDecided journaling) -> phase Nothing written executions next
+            | otherwise -> do
+                elapsed <- maybe (pure 0) (\start -> subtract start <$> ask (MonotonicNanoseconds id)) started
+                announced <- announce sites written mutant status elapsed
+                phase Nothing announced executions next
+        RunNext mutant suite ((number, setup), deadline) continue -> case Map.lookup (mutant, suite) (journalingReused journaling) of
+            Just record -> phase started written (executed mutant suite (recordObservation record) (journalRunPaths root record)) (continue (recordObservation record))
+            Nothing -> do
+                let paths :: MutantRunPaths
+                    paths = mutantRunPaths (runDirectory root (journalingRun journaling)) mutant number
+                    trace :: FilePath
+                    trace = mutantRunTrace paths
+                start <- maybe (ask (MonotonicNanoseconds id)) pure started
+                prepareSuiteDirectories trace
+                ending <- decided . startedSuite suite (setupExecutable setup) =<< ask (RunWithDeadline deadline (mutantRun setup trace mutant) (mutantRunStandardOutput paths) (mutantRunStandardError paths) id)
+                observation <- decided . observeRunEnding mutant suite ending =<< ask (DirectoryEntries trace id)
+                for_ (Map.lookup suite (journalingExecutables journaling)) $ \executable ->
+                    appendRecord (JournalRecord mutant suite executable (journalingInputs journaling) (journalingRun journaling) number observation)
+                phase (Just start) written (executed mutant suite observation paths) (continue observation)
+      where
+        executed mutant suite observation paths = Map.insertWith Map.union mutant (Map.singleton suite (SuiteExecution observation paths)) executions
+
+    appendRecord :: JournalRecord -> Campaign ()
+    appendRecord record = decided . writtenFile (journalPath root) =<< ask (AppendDurably (journalPath root) (encodeJournalRecord record) id)
+
+{- | The journal's bytes and records when the campaign starts, where a journal that doesn't exist has neither.
+With @--fresh@, and after its line when the campaign can't read a journal that exists, the campaign writes an empty journal.
+A write that didn't work ends the campaign.
+-}
+openJournal :: FilePath -> JournalUse -> Campaign (ByteString, [JournalRecord])
+openJournal root use = case use of
+    DiscardJournal -> emptied
+    ReuseJournal -> do
+        existing <- ask (ExistingRegularFiles root [journalPath "."] id)
+        if Set.null existing
+            then pure (mempty, [])
+            else do
+                contents <- ask (ReadFileBytes path id)
+                case contents of
+                    Just bytes -> pure (bytes, [record | JournalEntry record <- decodeJournal bytes])
+                    Nothing -> progress [JournalUnreadable path] >> emptied
+  where
+    path :: FilePath
+    path = journalPath root
+
+    emptied :: Campaign (ByteString, [JournalRecord])
+    emptied = (mempty, []) <$ writeBytes path mempty
+
+-- | The digest of a value's 'Show' rendering, which stands for an input that the tool's own bytes fix the rendering of.
+shownDigest :: (Show a) => a -> Digest
+shownDigest = digestOf . encodeUtf8 . Text.pack . show
 
 {- | Write the line of a measured mutant's decision after this many lines, and give the count with that line.
 A mutant that no suite reached has no site in the map, so it gets no line and leaves the count unchanged.

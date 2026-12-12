@@ -42,7 +42,7 @@ import Infector.Core.EnvironmentChange (
 import Infector.Core.ExitStatus (ExitStatus, completedExitStatus, exitStatusCode)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), RunObservation, Summary, observationStatus, renderMutantStatus, summarize, summaryCount)
-import Infector.Core.Workspace (MutantRunPaths (mutantRunStandardError, mutantRunStandardOutput))
+import Infector.Core.Workspace (CampaignInput, MutantRunPaths (mutantRunStandardError, mutantRunStandardOutput), inputName)
 import Infector.Protocol.Json (Json (JsonArray, JsonNumber, JsonObject, JsonString), renderJson)
 import Infector.Protocol.Manifest (MutantRecord (mutantBoundaryOperand, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan, mutantVariant), RejectedCandidate, mutantKeyMembers, mutantOrder, mutantRecordId, reportedCandidateJson)
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath, SourceSpan, renderMutantId, renderOperatorId, renderSourcePath, spanEndLine, spanStartColumn, spanStartLine)
@@ -160,8 +160,18 @@ data CampaignProgress
       BaselineMeasured Text Integer Int
     | -- | The selected mutants that the campaign measures, those that no suite reached, and those proved equivalent.
       MutantsSelected Int Int Int
-    | -- | The measured mutant at this position of this many, its status, its file and span, its id, and the nanoseconds from before its first run to its decision.
+    | {- | The measured mutant at this position of this many, its status, its file and span, its id, and the nanoseconds of its runs.
+      The time covers this process's runs alone, from before the first of them to the mutant's decision.
+      -}
       MutantMeasured Int Int MutantStatus SourcePath SourceSpan MutantId Integer
+    | -- | The journal at this path, which the campaign couldn't read, so the campaign starts another.
+      JournalUnreadable FilePath
+    | -- | The inputs in which the campaign differs from the journal's newest record, in the order of the inputs.
+      InputsChanged [CampaignInput]
+    | -- | The suites whose executables differ from those that the journal's records with the campaign's inputs name.
+      SuitesChanged [Text]
+    | -- | The measured mutants that the journal's records decide without a run, of this many measured mutants.
+      JournalDecided Int Int
     deriving stock (Eq, Show)
 
 {- | The line that names the progress, which starts with @infector: @.
@@ -182,6 +192,14 @@ progressLine progress =
                 <> Text.intercalate ", " ((number measured <> " to measure") : [number count <> " " <> renderMutantStatus status | (count, status) <- [(unreached, NotReached), (equivalent, Equivalent)], count > 0])
         MutantMeasured position total status path site mutant elapsed ->
             "[" <> number position <> "/" <> number total <> "] " <> renderMutantStatus status <> " " <> inert (renderSourcePath path) <> ":" <> number (spanStartLine site) <> ":" <> number (spanStartColumn site) <> " " <> renderMutantId mutant <> " " <> seconds elapsed
+        JournalUnreadable path -> "can't read the journal " <> inertText EscapeLineFeeds path <> ", so this campaign starts another"
+        InputsChanged inputs -> "these inputs changed since the journal: " <> Text.intercalate ", " (map inputName inputs)
+        SuitesChanged suites ->
+            (if length suites == 1 then "the executable of " else "the executables of ")
+                <> counted (length suites) "suite"
+                <> " changed since the journal: "
+                <> Text.intercalate ", " (map inert suites)
+        JournalDecided decided measured -> "the journal decides " <> number decided <> " of the " <> counted measured "mutant" <> " to measure"
   where
     counted :: Int -> Text -> Text
     counted count noun = number count <> " " <> noun <> if count == 1 then "" else "s"

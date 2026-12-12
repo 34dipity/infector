@@ -9,7 +9,7 @@ A request that the world can't answer, such as a read of a path that no scenario
 The world resolves @.@ and @..@ segments lexically before it follows links, so source directories such as @./src@ and @../shared@ work as on a real file system.
 
 The world is stricter than the interpreter in a few places, and the interpreter answers those requests as their documentation says.
-It refuses a read of a path that no scenario prepared, and a write or a suite's output file below a directory that doesn't exist.
+It refuses a read of a path that no scenario prepared, and a write, an append, or a suite's output file below a directory that doesn't exist.
 A correct program never asks for those, so a program that does has a defect that the tests catch.
 It also refuses a symbolic link in the middle of a path, as in a directory made, listed, or checked below a link.
 When a link is the last part of a listed or checked directory's path, the world answers an empty list or set instead.
@@ -24,6 +24,8 @@ module CampaignWorld (
     Event (..),
     RunView (..),
     interpret,
+    interruptAfter,
+    requestCount,
     entriesBelow,
     parentOf,
     cabalSpelling,
@@ -45,6 +47,7 @@ import Infector.Core.CampaignProgram (
     Program (Finish, Perform),
     ProjectCompiler (ProjectCompiler),
     Step (
+        AppendDurably,
         CanonicalPath,
         CanonicalWorkingDirectory,
         DirectoryEntries,
@@ -170,6 +173,7 @@ data Event
     | MadeNewDirectory FilePath Bool
     | RemovedRuns FilePath [FilePath]
     | Wrote FilePath ByteString Bool
+    | Appended FilePath ByteString Bool
     | RanCabal [String] [(String, String)] FilePath
     | ListedEntries FilePath
     | Walked FilePath
@@ -182,14 +186,31 @@ data Event
 A program that makes more requests than a large bound fails, so a looping program can't hang a test.
 -}
 interpret :: World -> Program a -> Either String (a, World)
-interpret = go (100000 :: Int)
+interpret world program = interruptAfter 100000 world program >>= maybe (Left "the program made more requests than the bound") Right . finished
   where
-    go :: Int -> World -> Program a -> Either String (a, World)
-    go fuel world program = case program of
-        Finish value -> Right (value, world)
+    finished :: (Maybe a, World) -> Maybe (a, World)
+    finished (value, after) = (,after) <$> value
+
+{- | Runs the program in the world for at most this many requests, and gives its result when it finished within them, and the world at its stop.
+A program stopped there stands for a process that a signal killed after its last answered request, since the world never holds half of a request.
+-}
+interruptAfter :: Int -> World -> Program a -> Either String (Maybe a, World)
+interruptAfter fuel world program = case program of
+    Finish value -> Right (Just value, world)
+    Perform step
+        | fuel <= 0 -> Right (Nothing, world)
+        | otherwise -> answer world step >>= \(next, later) -> interruptAfter (fuel - 1) later next
+
+-- | How many requests the program makes in the world before it finishes, within the same bound as 'interpret'.
+requestCount :: World -> Program a -> Either String Int
+requestCount = count 0
+  where
+    count :: Int -> World -> Program a -> Either String Int
+    count made world program = case program of
+        Finish _ -> Right made
         Perform step
-            | fuel <= 0 -> Left "the program made more requests than the bound"
-            | otherwise -> answer world step >>= \(next, later) -> go (fuel - 1) later next
+            | made >= 100000 -> Left "the program made more requests than the bound"
+            | otherwise -> answer world step >>= \(next, later) -> count (made + 1) later next
 
 -- | The answer to one request, from the world's state, and the world after it.
 answer :: World -> Step next -> Either String (next, World)
@@ -235,6 +256,12 @@ answer world step = case step of
         if Set.member path (worldUnwritable world) || Map.lookup path (worldEntries world) == Just Directory
             then pure (continue False, logged (Wrote path bytes False) world)
             else pure (continue True, logged (Wrote path bytes True) (insert path (RegularFile bytes) world))
+    AppendDurably path bytes continue -> do
+        requireDirectory world ("append to " <> path <> " in") (parentOf path)
+        case (Set.member path (worldUnwritable world), Map.lookup path (worldEntries world)) of
+            (False, Nothing) -> pure (continue True, logged (Appended path bytes True) (insert path (RegularFile bytes) world))
+            (False, Just (RegularFile earlier)) -> pure (continue True, logged (Appended path bytes True) (insert path (RegularFile (earlier <> bytes)) world))
+            _ -> pure (continue False, logged (Appended path bytes False) world)
     ProvisionPlugin{} -> Left "the scenario expected an explicit plugin registration"
     -- The world's cabal reports a toolchain that the bundled plugin doesn't serve, so only an explicit plugin gets past it.
     ReadProjectCompiler _ continue -> pure (continue (Just (ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.8.4" "3.18.2.0") (Just "ghc-9.8.4-6f4d"))), world)
