@@ -298,7 +298,8 @@ answer world step = case step of
 
 {- | The world after its cabal ran with these arguments, this environment, and this working directory.
 At the start, the session file named in @-fplugin-opt@ must hold the scenario's session bytes, and the capture directory of @INFECTOR_CAPTURE_DIR@ must exist and be empty.
-Cabal changes the environment, calls the real wrapper's decision for each suite, and puts its outputs below the build directory of @--builddir@.
+In a @test@ run, cabal changes the environment and calls the real wrapper's decision for each suite, which a @build@ run never does.
+Every run puts cabal's outputs below the build directory of @--builddir@.
 It starts each suite spelled as the real cabal spells it: the package's directory, @/./@, and the rest of the executable's path.
 The plan keeps the plain @bin-file@, and a suite's run and its acts count by the lexical path, whatever the spelling.
 -}
@@ -327,7 +328,7 @@ runCabal world arguments environment directory = do
                 prepended = Map.adjust (\path -> cabalPrepended cabal <> [worldSeparator world] <> path) "PATH" environment
                 suiteEnvironment = maybe id Map.delete (cabalRemoved cabal) (Map.insert addedName addedValue prepended)
                 decisions = [decideCapture (worldSeparator world) (Map.toList suiteEnvironment) (cabalSpelling package executable : options) package | (executable, options, package) <- cabalSuites cabal]
-                captured = foldl (\state (name, entry) -> insert (captures </> name) entry state) world ([(nameOf decision, RegularFile (bytesOf decision)) | decision <- decisions] <> cabalCaptureExtras cabal)
+                captured = foldl (\state (name, entry) -> insert (captures </> name) entry state) world ([(nameOf decision, RegularFile (bytesOf decision)) | take 1 arguments == ["test"], decision <- decisions] <> cabalCaptureExtras cabal)
             foldl (\state (path, entry) -> state >>= \current -> insertWithParents (buildDirectory </> path) entry current) (Right captured) (cabalOutputs cabal)
   where
     cabal :: WorldCabal

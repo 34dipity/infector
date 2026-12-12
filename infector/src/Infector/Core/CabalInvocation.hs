@@ -44,15 +44,17 @@ cabalTestArguments = snd . cabalTestCommands Nothing
 cabalBuildTestsArguments :: CabalTestRequest -> [String]
 cabalBuildTestsArguments = fst . cabalTestCommands Nothing
 
--- | Use the same plugin and session for the build and capture invocations.
+{- | Use the same plugin, session, and test wrapper for the build and capture invocations.
+Cabal keeps the wrapper flag in each unit's configuration, so a build without it would make the capture configure every local unit again.
+-}
 cabalTestCommands :: Maybe FilePath -> CabalTestRequest -> ([String], [String])
 cabalTestCommands library request =
     ( ["build", "all:tests"] <> flags <> extra
-    , ["test", "all"] <> flags <> ["--test-wrapper=" <> requestTestWrapper request, "--test-show-details=direct"] <> extra
+    , ["test", "all"] <> flags <> ["--test-show-details=direct"] <> extra
     )
   where
     extra = requestExtraArguments request
-    flags = ["--builddir=" <> requestBuildDirectory request] <> map ghcOption (loader <> ["-fplugin-trustworthy"])
+    flags = ["--builddir=" <> requestBuildDirectory request] <> map ghcOption (loader <> ["-fplugin-trustworthy"]) <> ["--test-wrapper=" <> requestTestWrapper request]
     unit = unitIdString (requestPluginUnitId request)
     session = requestSessionFile request
     sessionOption = "-fplugin-opt=" <> pluginModule <> ":" <> session
