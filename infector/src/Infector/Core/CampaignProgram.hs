@@ -31,8 +31,7 @@ import Infector.Core.CommandLine (PluginLocation)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.Interruption (Waited)
 import Infector.Core.ProcessEnding (ProcessEnding)
-import Infector.Core.Result (RunEnding)
-import Infector.Core.SuiteRun (SuiteRun (runExecutable))
+import Infector.Core.SuiteRun (DeadlineRunEnding, SuiteRun (runExecutable))
 import Infector.Core.Toolchain (Toolchain)
 import Infector.Protocol.Digest (Digest)
 import Infector.Protocol.MutantIdentity (SourcePath)
@@ -161,16 +160,16 @@ data Step next
       It has no answer, so any failure ends the run.
       -}
       RemoveRuns FilePath [RunId] next
-    | {- | Write these bytes to the file at this path atomically, and answer whether that worked, which the program decides on.
+    | {- | Write these bytes to the file at this path atomically through the temporary file that 'temporaryPath' names, and answer whether that worked, which the program decides on.
       Every failure to write answers 'False', a path that names a directory included, and the request then leaves the path unchanged.
-      A write that worked and one that failed both leave no temporary file behind, and the temporary file sits in the target's directory.
+      The request first removes a temporary file that an earlier write left when its process died, and it never follows a symbolic link at the temporary file's path.
+      A write that worked and one that failed both leave no temporary file behind.
       A symbolic link at the path gets replaced by the written file, and the link's target keeps its bytes.
       The written file has the permissions that a plain creation of the file gives under the process's umask, and never the narrower permissions of a temporary file.
       -}
       WriteFileAtomically FilePath ByteString (Bool -> next)
-    | {- | Write these bytes to the file at this path as @WriteFileAtomically@ does, through the temporary file that 'temporaryPath' names, and answer whether that worked.
-      The request first removes a temporary file that an earlier write left, and it never follows a symbolic link at the temporary file's path.
-      It syncs the temporary file before the rename and the directory after it.
+    | {- | Write these bytes to the file at this path as @WriteFileAtomically@ does, and answer whether that worked.
+      It also syncs the temporary file before the rename and the directory after it.
       The answer thus comes after the new bytes and the new entry reached the storage that @fsync@ reaches.
       A failure before the rename leaves the path unchanged, and a sync of the directory that failed after it leaves the new bytes in place.
       -}
@@ -245,8 +244,10 @@ data Step next
     | -- | Inclusive working tree line intervals for each source compared with the resolved commit.
       ReadChangedLines FilePath GitCommit [SourcePath] (Waited (Map SourcePath [(Int, Int)]) -> next)
     | MonotonicNanoseconds (Integer -> next)
-    | -- | Start a suite in a process group and bound its runtime in microseconds, where the deadline and an interruption both end the group.
-      RunWithDeadline Int SuiteRun FilePath FilePath (Waited (Maybe RunEnding) -> next)
+    | {- | Start a suite in a process group and bound its runtime in microseconds, where the deadline and an interruption both end the group.
+      The answer names the interrupting signal that ended the suite's process, if one did, as 'deadlineRunEnding' takes it from the process's ending.
+      -}
+      RunWithDeadline Int SuiteRun FilePath FilePath (Waited (Maybe DeadlineRunEnding) -> next)
     | {- | Write these lines to infector's standard error, each with a line feed, and flush them before the next request.
       A standard error that can't take them is no failure, and the request drops the lines then.
       It has no answer, and nothing about it ends the run.
@@ -258,7 +259,7 @@ data Step next
 request :: Step a -> Program a
 request step = Perform (fmap Finish step)
 
--- | The temporary file of a @WriteFileDurably@ of the file at this path: a full stop, the file's name, and @.tmp@, in the file's directory.
+-- | The temporary file of a @WriteFileAtomically@ or a @WriteFileDurably@ of the file at this path: a full stop, the file's name, and @.tmp@, in the file's directory.
 temporaryPath :: FilePath -> FilePath
 temporaryPath path = case break (== '/') (reverse path) of
     (name, directory) -> reverse directory <> "." <> reverse name <> ".tmp"

@@ -32,23 +32,24 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import ExactEnvironment (Interruptible (interruptibleDrain, interruptibleError, interruptibleFill, interruptibleProcess), Run (runStandardError), StartingSignals (DefaultSignals, IgnoredHangup, IgnoredTermination))
+import ExactEnvironment (Interruptible (interruptibleDrain, interruptibleError, interruptibleFill, interruptibleProcess), Run (runStandardError), StartingSignals (DefaultSignals, IgnoredChildSignal, IgnoredHangup, IgnoredTermination))
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.Types (CInt (CInt))
 import GHC.Clock (getMonotonicTime)
 import Infector.Adapter.Supervisor (platformSignal)
+import Infector.Core.CommandLine (JournalUse (ReuseJournal))
 import Infector.Core.ExitStatus (ExitStatus (Interrupted))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName, signalNumber)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignInterrupted), outcomeExit, projectLockWaitLine, standardErrorBytes)
-import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), encodeStrykerReport)
+import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), encodeStrykerReport, summaryLine)
 import Infector.Core.Result (MutantStatus (NotReached, Pending), summarize)
 import Infector.Core.Workspace (JournalLine (JournalEntry), decodeJournal)
 import Infector.Protocol.Manifest (MutantRecord, mutantRecordId)
 import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (runInfector, runInfectorInterruptible)
 import InterpreterTree (expectedBytes)
-import StandInPipes (StandInPipes (pipesReleased), endedWithin, notedWithin, startedWithin, withStandInPipes, within)
-import System.Directory (doesFileExist, doesPathExist)
+import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, holdingLines, notedWithin, quoted, startedWithin, withStandInPipes, within)
+import System.Directory (doesFileExist, doesPathExist, getPermissions, renameFile, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath ((</>))
 import System.Posix.IO (OpenFileFlags (cloexec), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
@@ -57,7 +58,7 @@ import System.Posix.Types (Fd (Fd))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import WholeRunContract (
-    Project (projectDirectory, projectExpect, projectReport, projectRoot),
+    Project (projectBin, projectDirectory, projectExpect, projectReport, projectRoot),
     Scenario (scenarioEnvironment),
     campaignArguments,
     completesWithReport,
@@ -73,6 +74,7 @@ import WholeRunContract (
     standardScenario,
     suiteRecord,
     withProject,
+    writeScript,
  )
 
 interruptedRunTests :: FilePath -> TestTree
@@ -86,12 +88,17 @@ interruptedRunTests infector =
             ]
         | point <- [minBound .. maxBound]
         ]
-            <> [ testCase "ends by a second signal at once while the lines of the first one wait for a full standard error, and leaves no process" (secondSignal infector)
+            <> [ testCase "takes another signal within a second of the first as the same interruption, which still writes its lines and both reports and ends by the first signal" (repeatedDelivery infector)
+               , testCase "ends by a second signal at once when it comes a second after the first, while the lines of the first one wait for a full standard error, and leaves no process" (secondSignal infector)
                , testCase "gives cabal's group SIGTERM first, and SIGKILL once two seconds passed when the group outlives SIGTERM" (cabalAfterGrace infector)
-               , testCase "ends cabal's group that outlives SIGTERM at once for a second signal" (cabalSecondSignal infector)
+               , testCase "ends cabal's group that outlives SIGTERM at once for a second signal a second after the first" (cabalSecondSignal infector)
                , testCase "writes the native and the Stryker report of an interruption among the mutants' runs with each mutant left pending" (pendingReports infector)
+               , testCase "completes a campaign that a signal reaches after its last run, with the lines and the report of a completed campaign, and then ends by that signal" (lateSignal infector)
+               , testCase "ends a read of Git at the first signal while a process outside Git's group still holds its output" (heldGitOutput infector)
+               , testCase "ends by the signal that interrupts the plugin's build also when the removal of the build's attempt fails" (unremovableAttempt infector)
                , testCase "keeps a hang-up signal that it inherited as ignored, and completes" (ignoredSignal infector IgnoredHangup Hangup)
                , testCase "keeps a termination signal that it inherited as ignored, and completes" (ignoredSignal infector IgnoredTermination Terminate)
+               , testCase "takes the end of each child that it starts while it inherited the child signal as ignored, and completes" (ignoredChildSignal infector)
                ]
 
 -- | Where the test interrupts a campaign.
@@ -206,7 +213,7 @@ interruptedAt infector point signal target = withProject $ \project -> do
             doesPathExist (projectReport project) >>= (@?= False)
         _ -> do
             cut <- cutStatuses decided measured
-            interruptedWith signal (DuringMutantRuns (summarize [status | (_, status, _) <- cut]) 2) run
+            interruptedWith signal (DuringMutantRuns ReuseJournal (summarize [status | (_, status, _) <- cut]) 2) run
             reportWith (Just (Interrupted signal)) project ["layout-test"] cut
     rerun <- runInfector infector (projectRoot project) (projectDirectory project) arguments environment
     completesWithReport (ExitFailure 1) rerun
@@ -250,9 +257,47 @@ withProjectLock project action =
 foreign import capi unsafe "sys/file.h flock" flock :: Fd -> CInt -> IO CInt
 foreign import capi unsafe "sys/file.h value LOCK_EX" exclusiveLock :: CInt
 
+{- | Waits a second, which spaces the next signal from an effect of the first signal that the test already observed.
+That effect came after infector recorded the first signal, so a signal after the wait comes a second or more after the record.
+The observed effect orders the two signals, and the wait only spaces them.
+-}
+aSecondLater :: IO ()
+aSecondLater = threadDelay 1000000
+
 {- | The first signal arrives while the first mutant's run waits and infector's standard error is full, so infector waits to write its lines.
 The first signal is the termination signal, whose default action would end infector before the stand-in's group, so the group's end shows that infector recorded the signal.
-The second signal, the interrupt, then ends infector by that signal at once.
+The interrupt follows at once, as a parent that passes on the terminal's signal sends it, and belongs to the same interruption.
+Infector then writes both reports and its lines once the test drains its standard error, and it ends by the termination signal.
+-}
+repeatedDelivery :: FilePath -> Assertion
+repeatedDelivery infector = withProject $ \project -> do
+    (scenario, measured@(Measured _ first _)) <- prepared infector project
+    let stryker = projectRoot project </> "out" </> "stryker.json"
+        arguments = campaignArguments project <> ["--report", "stryker=" <> stryker]
+    run <- withStandInPipes (projectExpect project) first $ \pipes ->
+        runInfectorInterruptible
+            DefaultSignals
+            ( \started -> do
+                _ <- startedWithin pipes
+                interruptibleFill started
+                send Alone Terminate started
+                endedWithin pipes >>= assertBool "expected the held stand-in's group to end after the first signal"
+                send Alone Interrupt started
+                drained started
+            )
+            infector
+            (projectRoot project)
+            (projectDirectory project)
+            arguments
+            (scenarioEnvironment scenario)
+    cut <- cutStatuses [] measured
+    interruptedWith Terminate (DuringMutantRuns ReuseJournal (summarize [status | (_, status, _) <- cut]) 2) run
+    reportWith (Just (Interrupted Terminate)) project ["layout-test"] cut
+    doesFileExist stryker >>= (@?= True)
+
+{- | The first signal arrives while the first mutant's run waits and infector's standard error is full, so infector waits to write its lines.
+The first signal is the termination signal, whose default action would end infector before the stand-in's group, so the group's end shows that infector recorded the signal.
+The interrupt comes a second after the group's end and ends infector by that signal at once.
 -}
 secondSignal :: FilePath -> Assertion
 secondSignal infector = withProject $ \project -> do
@@ -274,8 +319,108 @@ secondSignal infector = withProject $ \project -> do
         send Alone Terminate started
         ended <- endedWithin pipes
         assertBool "expected the held stand-in's group to end after the first signal" ended
+        aSecondLater
         send Alone Interrupt started
         drained started
+
+{- | A signal after the last mutant's run, which no request that waits notices.
+The test fills infector's standard error while the last run waits, releases the run, and signals once the journal holds that run's record.
+Infector then waits to write that run's line, after its last request that waits.
+The campaign completes with the lines and the report of a campaign that nothing interrupted, and infector then ends by the signal.
+-}
+lateSignal :: FilePath -> Assertion
+lateSignal infector = withProject $ \project -> do
+    (scenario, Measured statuses _ second) <- prepared infector project
+    run <- withStandInPipes (projectExpect project) second $ \pipes ->
+        runInfectorInterruptible
+            DefaultSignals
+            ( \started -> do
+                startedWithin pipes >>= (@?= Just second)
+                interruptibleFill started
+                pipesReleased pipes
+                endedWithin pipes >>= assertBool "expected the last mutant's run to end once released"
+                awaitRecords project 2
+                send Alone Interrupt started
+                drained started
+            )
+            infector
+            (projectRoot project)
+            (projectDirectory project)
+            (campaignArguments project)
+            (scenarioEnvironment scenario)
+    endsWith (ExitFailure (negate (signalNumber Interrupt))) run
+    let completed = encodeUtf8 (summaryLine (summarize [status | (_, status, _) <- statuses]))
+    assertBool ("expected the lines of a completed campaign, but " <> describeEnd run) (completed `ByteString.isInfixOf` runStandardError run && not ("interrupted by" `ByteString.isInfixOf` runStandardError run))
+    reportIs project ["layout-test"] statuses
+
+{- | A campaign with @--since@, whose Git stand-in ends at once and leaves a process of a group of its own that holds Git's standard output.
+The test signals once the stand-in started that process, so infector waits for Git's output or for Git's end then.
+Infector ends at the first signal before the first mutant ran, and the process outside Git's group stays until the test releases it.
+-}
+heldGitOutput :: FilePath -> Assertion
+heldGitOutput infector = withProject $ \project -> do
+    (scenario, _) <- prepared infector project
+    run <- withStandInPipes (projectExpect project) "git" $ \pipes -> do
+        writeScript (projectBin project </> "git") (holdingLines "git" (projectExpect project </> "git-written") False pipes)
+        runInfectorInterruptible
+            DefaultSignals
+            (\started -> startedWithin pipes >>= (@?= Just "git") >> send Alone Interrupt started >> drained started)
+            infector
+            (projectRoot project)
+            (projectDirectory project)
+            (campaignArguments project <> ["--since", "HEAD"])
+            (scenarioEnvironment scenario)
+    interruptedWith Interrupt BeforeMutantRuns run
+
+{- | SIGINT while cabal builds the bundled plugin into its attempt, where the cabal stand-in left a directory that the removal of the attempt can't empty.
+The failed removal leaves the interruption alone: infector ends by the signal with the line of an interruption before the first mutant ran.
+The test then makes that directory writable again, so the per-test root goes.
+-}
+unremovableAttempt :: FilePath -> Assertion
+unremovableAttempt infector = withProject $ \project -> do
+    (scenario, _) <- prepared infector project
+    let recorded = projectExpect project </> "attempt"
+        campaignCabal = projectBin project </> "campaign-cabal"
+    renameFile (projectBin project </> "cabal") campaignCabal
+    run <- withStandInPipes (projectExpect project) "plugin" $ \pipes -> do
+        writeScript (projectBin project </> "cabal") (provisioningCabal campaignCabal recorded pipes)
+        runInfectorInterruptible
+            DefaultSignals
+            (\started -> startedWithin pipes >>= (@?= Just "plugin") >> send Alone Interrupt started >> drained started)
+            infector
+            (projectRoot project)
+            (projectDirectory project)
+            ["run", "--report", "json=" <> projectReport project]
+            (("XDG_CACHE_HOME", projectRoot project </> "cache") : scenarioEnvironment scenario)
+    attempt <- takeWhile (/= '\n') <$> readFile recorded
+    getPermissions (attempt </> "locked") >>= setPermissions (attempt </> "locked") . setOwnerWritable True
+    interruptedWith Interrupt BeforeMutantRuns run
+
+{- | A cabal stand-in for the provision of the bundled plugin, which hands every other command to the campaign's cabal stand-in without @XDG_CACHE_HOME@.
+It names GHC 9.14.2 with cabal 3.18.2.0 and a tag of the binary interface, so infector provisions the bundled plugin.
+Its build of the plugin records its working directory, the attempt, and leaves a directory there without write permission, whose file no removal can take.
+It then blocks as 'blockingLines' says.
+-}
+provisioningCabal :: FilePath -> FilePath -> StandInPipes -> [String]
+provisioningCabal campaignCabal recorded pipes =
+    [ "PATH=/usr/bin:/bin"
+    , "if [ \"$1\" = path ]; then"
+    , "  printf '%s\\n' " <> quoted "{\"cabal-version\":\"3.18.2.0\",\"compiler\":{\"id\":\"ghc-9.14.2\",\"path\":\"/nonexistent/ghc\",\"abi-tag\":\"stand-in\"}}"
+    , "  exit 0"
+    , "fi"
+    , "case \"$1\" in --config-file=*) ;; *) exec /usr/bin/env -u XDG_CACHE_HOME " <> quoted campaignCabal <> " \"$@\" ;; esac"
+    , "pwd -P > " <> quoted recorded
+    , "mkdir locked && : > locked/file && chmod 500 locked || exit 212"
+    ]
+        <> blockingLines "plugin" pipes
+
+-- | A run that starts with the child signal ignored, whose children the kernel would otherwise reap on its own, completes as a run with the default disposition does.
+ignoredChildSignal :: FilePath -> Assertion
+ignoredChildSignal infector = withProject $ \project -> do
+    (scenario, Measured statuses _ _) <- prepared infector project
+    run <- runInfectorInterruptible IgnoredChildSignal drained infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+    completesWithReport (ExitFailure 1) run
+    reportIs project ["layout-test"] statuses
 
 {- | Runs the standard scenario while cabal's group outlives @SIGTERM@, as the module "WholeRunContract" lets the held cabal stand-in do.
 The action gets the started run, the held stand-in's pipes, and the marker that notes each @SIGTERM@ of cabal's group.
@@ -313,7 +458,7 @@ cabalAfterGrace infector = do
         drained started
     interruptedWith Interrupt BeforeMutantRuns run
 
-{- | A second signal while cabal's group outlives the first signal's @SIGTERM@.
+{- | A second signal a second after the note of the first signal's @SIGTERM@, while cabal's group outlives that @SIGTERM@ in its grace of two seconds.
 Infector ends by the second signal at once and never ends cabal's group after the grace.
 The group's end thus shows that the second signal sent it @SIGKILL@.
 -}
@@ -323,6 +468,7 @@ cabalSecondSignal infector = do
         _ <- startedWithin pipes
         send Alone Terminate started
         notedWithin marker >>= (@?= Just ["term"])
+        aSecondLater
         send Alone Interrupt started
         endedWithin pipes >>= assertBool "expected cabal's group to end at the second signal"
         drained started
@@ -352,7 +498,7 @@ pendingReports infector = withProject $ \project -> do
             arguments
             (scenarioEnvironment scenario)
     cut <- cutStatuses [] measured
-    interruptedWith Interrupt (DuringMutantRuns (summarize [status | (_, status, _) <- cut]) 2) run
+    interruptedWith Interrupt (DuringMutantRuns ReuseJournal (summarize [status | (_, status, _) <- cut]) 2) run
     reportWith (Just (Interrupted Interrupt)) project ["layout-test"] cut
     source <- maybe (assertFailure "expected the layout's source text") pure (sourceText layoutSource)
     record <- suiteRecord project "layout-test"

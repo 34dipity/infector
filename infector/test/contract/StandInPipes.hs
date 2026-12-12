@@ -16,10 +16,12 @@ module StandInPipes (
     withStandInPipes,
     blockingLines,
     outlivingLines,
+    holdingLines,
     notedWithin,
     startedWithin,
     endedWithin,
     within,
+    quoted,
 ) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -92,6 +94,27 @@ outlivingLines marker line pipes =
     , "wait \"$!\"; while [ \"$?\" -gt 128 ]; do wait \"$!\"; done"
     , "exec 3>&- 4<&-"
     ]
+
+{- | The lines of a stand-in with this start line that leaves a child in a process group of its own.
+The child holds the stand-in's standard output until the test releases it.
+It moves to its own group through Perl's @setpgrp@, since the shell on Linux turns job control off without a terminal.
+It writes the start line only after the move, and no signal to the stand-in's group reaches it after that line.
+After the release, the child writes a line to the output it holds and notes in the marker whether the write worked: @written@ or @refused@.
+A stand-in that waits ends after the child, and any other ends at once.
+-}
+holdingLines :: String -> FilePath -> Bool -> StandInPipes -> [String]
+holdingLines line marker waits pipes =
+    [ "exec 4< " <> quoted (pipesRelease pipes)
+    , "/usr/bin/perl -e " <> quoted holder <> " " <> unwords (map quoted [line, pipesStart pipes, marker]) <> " <&4 &"
+    , "exec 4<&-"
+    ]
+        <> ["wait \"$!\"" | waits]
+  where
+    holder :: String
+    holder =
+        "my ($line, $start, $marker) = @ARGV; setpgrp(0, 0) or die; open(my $s, '>', $start) or die; print $s \"$line\\n\"; close $s; <STDIN>; "
+            <> "$SIG{PIPE} = 'IGNORE'; my $written = print STDOUT \"late\\n\"; $written = close(STDOUT) && $written; "
+            <> "open(my $m, '>', $marker) or die; print $m ($written ? \"written\\n\" : \"refused\\n\"); close $m;"
 
 {- | The lines of the file once it holds at least one within ten seconds.
 No event announces the file's lines, so the wait polls the file a millisecond apart.

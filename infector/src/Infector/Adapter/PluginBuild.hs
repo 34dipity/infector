@@ -2,8 +2,8 @@
 
 module Infector.Adapter.PluginBuild (readProjectCompiler, provisionPlugin, registeredPluginLibrary) where
 
-import Control.Exception (mask, onException, tryJust)
-import Control.Monad (filterM, forM_, guard)
+import Control.Exception (IOException, mask, onException, try, tryJust)
+import Control.Monad (filterM, forM_, guard, void)
 import Data.Aeson (eitherDecodeStrict, withObject, (.:), (.:?))
 import Data.Aeson.Types (Parser, Value, parseEither)
 import Data.ByteString qualified as ByteString
@@ -75,7 +75,8 @@ readProjectCompiler supervisor root = do
         Right _ -> fail "cabal path did not identify a compiler"
 
 {- | The registration of the bundled plugin for this compiler and the tag of its binary interface, built offline once into infector's cache and reused afterward.
-A build holds the cache entry's lock, which a campaign polls while another process holds it, and a build that didn't complete leaves no attempt behind.
+A build holds the cache entry's lock, which a campaign polls while another process holds it, and a build that didn't complete removes its attempt.
+A removal after an exception, such as the interruption of the build, never replaces that exception, so an attempt that it can't remove stays behind.
 -}
 provisionPlugin :: Supervisor -> FilePath -> Text -> IO (Either Text PluginLocation)
 provisionPlugin supervisor compiler abi = do
@@ -92,13 +93,16 @@ provisionPlugin supervisor compiler abi = do
             Right (Right location) -> pure (Right location)
             _ -> mask $ \restore -> do
                 attempt <- mkdtemp (key </> "build-XXXXXX")
-                result <- restore (buildPlugin supervisor compiler attempt) `onException` removeDirectoryRecursive attempt
+                result <- restore (buildPlugin supervisor compiler attempt) `onException` discard attempt
                 case result of
                     Left _ -> removeDirectoryRecursive attempt
                     Right _ -> do
                         let pending = attempt </> "ready"
-                        (createDirectoryLink attempt pending >> renameFile pending ready) `onException` removeDirectoryRecursive attempt
+                        (createDirectoryLink attempt pending >> renameFile pending ready) `onException` discard attempt
                 pure result
+  where
+    discard :: FilePath -> IO ()
+    discard attempt = void (try @IOException (removeDirectoryRecursive attempt))
 
 compilerInfo :: Value -> Parser ProjectCompiler
 compilerInfo = withObject "cabal path" $ \info -> do

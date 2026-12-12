@@ -13,6 +13,9 @@ module Infector.Core.SuiteRun (
     observeMutantRun,
     observeRunEnding,
     processRunEnding,
+    DeadlineRunEnding (..),
+    deadlineRunEnding,
+    runEndingOf,
     deadlineMicroseconds,
 ) where
 
@@ -25,7 +28,8 @@ import Data.Text qualified as Text
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.CaptureProtocol (isInfectorName)
 import Infector.Core.EnvironmentChange (VariableChange)
-import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
+import Infector.Core.Interruption (InterruptingSignal)
+import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), interruptingSignalOf)
 import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
 import Infector.Core.Workspace (suiteCoverageFile, suiteTemporaryDirectory)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
@@ -112,6 +116,27 @@ processRunEnding :: ProcessEnding -> RunEnding
 processRunEnding ending = case ending of
     ExitedWith 0 -> Passed
     _ -> Failed
+
+-- | How a suite's run with a deadline ended, as the interpreter answers it.
+type DeadlineRunEnding :: Type
+data DeadlineRunEnding
+    = -- | The run ended this way, and no interrupting signal ended its process.
+      RunEndedAs RunEnding
+    | {- | This interrupting signal ended the run's process.
+      A signal to a whole process group or session may reach the suite before infector records it, so the run proves nothing that a later campaign may take.
+      -}
+      RunEndedBySignal InterruptingSignal
+    deriving stock (Eq, Show)
+
+-- | The ending of a run with a deadline whose process ended this way.
+deadlineRunEnding :: ProcessEnding -> DeadlineRunEnding
+deadlineRunEnding ending = maybe (RunEndedAs (processRunEnding ending)) RunEndedBySignal (interruptingSignalOf ending)
+
+-- | The run's ending that its observation takes, where an interrupting signal fails the suite, as every signal does.
+runEndingOf :: DeadlineRunEnding -> RunEnding
+runEndingOf ending = case ending of
+    RunEndedAs runEnding -> runEnding
+    RunEndedBySignal _ -> Failed
 
 -- | Allow three times the slower baseline, with a five-second minimum.
 deadlineMicroseconds :: Integer -> Int

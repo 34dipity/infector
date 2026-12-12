@@ -28,7 +28,7 @@ import Infector.Core.CampaignProgram (Step (RunSuite, RunWithDeadline))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Result (RunEnding (TimedOut))
-import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
 import InterpreterTree (answer, answered, expectedBytes, namesIn, withBase)
 import ProcessLock (exclusively)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
@@ -140,7 +140,7 @@ deadlineEndsChild = withBase $ \base -> do
             ending <- answered =<< answer run
             childStarted <- doesFileExist started
             closed <- timeout 1000000 (waitForClose descriptor)
-            (ending, childStarted, closed) @?= (Just TimedOut, True, Just True)
+            (ending, childStarted, closed) @?= (Just (RunEndedAs TimedOut), True, Just True)
 
 -- | A minimal run of this stand-in with these arguments in the base directory.
 plainRun :: FilePath -> FilePath -> [String] -> SuiteRun

@@ -71,13 +71,13 @@ import Infector.Core.CampaignFailure (
 import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
-import Infector.Core.CommandLine (UsageError (EmptyValue, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
+import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (EmptyValue, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
-import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Pending, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), summarize)
+import Infector.Core.Result (MutantStatus (Duplicate, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize)
 import Infector.Core.RunCampaign (runCampaign)
 import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
 import Infector.Core.Workspace (
@@ -105,18 +105,22 @@ import LayoutProject (
     Fixture (fixtureIds, fixtureLayout, fixtureOther, fixtureRecords, fixtureRun, fixtureSession),
     actsOf,
     arguments,
+    completedReport,
     descriptionWith,
     doctestsExecutable,
     doctestsId,
     expectedReport,
     expectedReportWithRuns,
     fixture,
+    groupedWorld,
+    interruptedGroupedReport,
     interruptedReport,
     layoutSource,
     layoutWorld,
     manifestOf,
     otherSource,
     planWith,
+    projectWorld,
     root,
     runDirectoryOf,
     sessionFile,
@@ -200,8 +204,10 @@ campaignScenarioTests =
             , testCase "leaves a mutant pending whose suites only partly ran, keeps the record of the run that ended, and runs only the rest in the next campaign" partlyRunMutant
             , testCase "reports the requested mutant as the one pending mutant to measure, in the singular" requestedMutantInterrupted
             , testCase "takes a status that the journal decides for a mutant after the interrupted run" journalAfterInterruption
-            , testCase "ends a campaign with --group-duplicates as one without it at the same interruption" groupedInterrupted
+            , testCase "reports a killed mutant, its duplicate, a pending mutant, and a not-reached one of an interrupted campaign with --group-duplicates, each streamed one with its line's status" groupedInterrupted
             , testCase "ends an interrupted campaign whose report can't be written with the status 5" unwritableInterruptedReport
+            , testCase "says that the same command without --fresh continues an interrupted campaign with --fresh" freshInterrupted
+            , testCase "counts a run that an interrupting signal ended as a kill, journals none of them, and runs that mutant again in the next campaign" signalledRuns
             ]
         , testGroup
             "progress"
@@ -1671,7 +1677,7 @@ interruptedAtEachWait = do
         runsOf :: [(MutantId, MutantStatus)] -> [[(Text, MutantStatus)]]
         runsOf decided = [[(suiteId, status) | Just status <- [lookup mutant decided]] | mutant <- [killed, survived, notReached, notActivated]]
     [(outcome, Map.lookup "/work/report.json" (worldEntries after), length [() | Appended _ _ True <- worldLog after]) | (outcome, after) <- among]
-        @?= [ ( CampaignInterrupted Interrupt (DuringMutantRuns (summarize (expected decided)) 3)
+        @?= [ ( CampaignInterrupted Interrupt (DuringMutantRuns ReuseJournal (summarize (expected decided)) 3)
               , Just (RegularFile (interruptedReport values Interrupt (expected decided) (runsOf decided)))
               , ran
               )
@@ -1730,22 +1736,34 @@ journalAfterInterruption = do
     (_, whole) <- campaign (nextCampaign 17 afterFirst) arguments
     (outcome, after) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole) (nextCampaign 17 afterFirst)) arguments
     let statuses = [if mutant == lastMutant then lastStatus else if mutant == notReached then NotReached else Pending | mutant <- [killed, survived, notReached, notActivated]]
-    outcome @?= CampaignInterrupted Interrupt (DuringMutantRuns (summarize statuses) 3)
+    outcome @?= CampaignInterrupted Interrupt (DuringMutantRuns ReuseJournal (summarize statuses) 3)
     Map.lookup "/work/report.json" (worldEntries after)
         @?= Just (RegularFile (interruptedReport values Interrupt statuses [[(suiteId, status) | mutant == lastMutant] | (mutant, status) <- zip [killed, survived, notReached, notActivated] statuses]))
 
--- | A campaign with @--group-duplicates@ that a signal interrupts, which ends with the same outcome and report as one without it.
+{- | A campaign with @--group-duplicates@ of the grouped project, whose suite reaches and kills the mutants of the three smallest ids.
+The mutant of the second id is the duplicate of the first, so it has no run, and a signal interrupts the campaign before the run of the third.
+The report holds the killed mutant, the duplicate, the pending mutant, and the not-reached one.
+Each mutant that a streamed line announced has that line's status in the report.
+-}
 groupedInterrupted :: Assertion
 groupedInterrupted = do
     values <- either assertFailure pure fixture
-    (_, whole) <- campaign (layoutWorld values) arguments
-    let world = interruptedBefore Interrupt (waitsBeforeMutantRuns whole + 1) (layoutWorld values)
-    (outcome, after) <- campaign world arguments
-    (grouped, afterGrouped) <- campaign world (arguments <> ["--group-duplicates"])
-    (grouped, Map.lookup "/work/report.json" (worldEntries afterGrouped)) @?= (outcome, Map.lookup "/work/report.json" (worldEntries after))
-    case grouped of
-        CampaignInterrupted _ (DuringMutantRuns _ 3) -> pure ()
-        _ -> assertFailure ("expected an interruption among the mutant runs, but got " <> show grouped)
+    (first, second, third, unreached) <- case sort (fixtureIds values) of
+        [a, b, c, d] -> pure (a, b, c, d)
+        _ -> assertFailure "expected four mutants"
+    let acts = (Nothing, SuiteAct (map digits [first, second, third]) (Just (ExitedWith 0))) : [(Just (digits mutant), SuiteAct [digits mutant] (Just (ExitedWith 1))) | mutant <- [first, second, third]]
+        world = groupedWorld values (projectWorld values [("layout-test", suiteExecutable, acts)])
+        grouped = arguments <> ["--group-duplicates"]
+    (_, whole) <- campaign world grouped
+    mutantRuns whole @?= [(suiteId, digits first), (suiteId, digits third)]
+    (outcome, after) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole + 1) world) grouped
+    let decided = Map.fromList [(first, Killed), (second, Duplicate), (third, Pending), (unreached, NotReached)]
+        statuses = [Map.findWithDefault Pending mutant decided | mutant <- fixtureIds values]
+        streamed = [(identifier, status) | WroteProgress written <- reverse (worldLog after), line <- written, "infector:" : position : status : _ : identifier : _ <- [Text.words line], "[" `Text.isPrefixOf` position]
+    outcome @?= CampaignInterrupted Interrupt (DuringMutantRuns ReuseJournal (summarize statuses) 3)
+    reportOf after @?= Just (RegularFile (interruptedGroupedReport values Interrupt (Map.singleton second first) statuses [[(suiteId, Killed) | mutant == first] | mutant <- fixtureIds values]))
+    map fst streamed @?= map renderMutantId [first, second]
+    [renderMutantStatus <$> Map.lookup identifier (Map.mapKeys renderMutantId decided) | (identifier, _) <- streamed] @?= map (Just . snd) streamed
 
 -- | A campaign that a signal interrupts among the mutant runs and that can't write its report, which ends with that failure as a completed campaign does.
 unwritableInterruptedReport :: Assertion
@@ -1754,3 +1772,38 @@ unwritableInterruptedReport = do
     (_, whole) <- campaign (layoutWorld values) arguments
     (outcome, _) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole) (layoutWorld values){worldUnwritable = Set.singleton "/work/report.json"}) arguments
     outcome @?= stopped (UnwritableFile "/work/report.json")
+
+-- | A campaign with @--fresh@ that a signal interrupts before its first mutant run, whose last line names the command that continues it.
+freshInterrupted :: Assertion
+freshInterrupted = do
+    values <- either assertFailure pure fixture
+    (_, whole) <- campaign (layoutWorld values) arguments
+    (outcome, _) <- campaign (interruptedBefore Terminate (waitsBeforeMutantRuns whole) (layoutWorld values)) (arguments <> ["--fresh"])
+    fst (outcomeExit outcome)
+        @?= [ "infector: 1 not-reached, 3 pending"
+            , "infector: interrupted by SIGTERM with 3 of the 3 mutants to measure left, and the same command without --fresh continues from the journal"
+            ]
+
+{- | A campaign whose run of the killed mutant ends by @SIGTERM@, and whose run of the survived mutant ends by @SIGKILL@.
+Both runs fail, as a suite that died of a signal does, so the report holds both mutants as @killed@.
+The journal keeps the record of the run that @SIGKILL@ ended and of the not-activated mutant's run, and no record of the run that @SIGTERM@ ended.
+The signal that interrupts a campaign may have reached that suite before infector, so its failure proves nothing about the mutant.
+The next campaign runs the killed mutant again and takes the other records.
+-}
+signalledRuns :: Assertion
+signalledRuns = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    let acts =
+            [ (Nothing, SuiteAct [digits killed, digits survived, digits notActivated] (Just (ExitedWith 0)))
+            , (Just (digits killed), SuiteAct [digits killed] (Just (KilledBy 15)))
+            , (Just (digits survived), SuiteAct [digits survived] (Just (KilledBy 9)))
+            , (Just (digits notActivated), SuiteAct [] (Just (ExitedWith 0)))
+            ]
+        world = projectWorld values [("layout-test", suiteExecutable, acts)]
+    (outcome, after) <- campaign world arguments
+    snd (outcomeExit outcome) @?= UndetectedMutants
+    reportOf after @?= Just (RegularFile (completedReport values [Killed, Killed, NotReached, NotActivated] [[(suiteId, Killed)], [(suiteId, Killed)], [], [(suiteId, NotActivated)]]))
+    sort [recordMutant record | JournalEntry record <- journalOf after] @?= sort [survived, notActivated]
+    (_, rerun) <- campaign (nextCampaign 17 after) arguments
+    mutantRuns rerun @?= [(suiteId, digits killed)]

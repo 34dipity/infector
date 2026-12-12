@@ -34,6 +34,7 @@ module WholeRunContract (
     reportIs,
     reportWith,
     journalMutants,
+    writeScript,
 ) where
 
 import Control.Exception (IOException, bracket, try)

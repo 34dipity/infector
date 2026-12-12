@@ -111,7 +111,7 @@ import Infector.Core.Pipeline (
  )
 import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, RunningBaselines, SuitesChanged), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithDuplicates, encodeStrykerWithDuplicates, progressLine, terminalReportForRun)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Killed, NotReached, Pending, Survived), RunObservation (runEnding), observationStatus, summarize)
-import Infector.Core.SuiteRun (SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding, runEndingOf)
 import Infector.Core.Workspace (
     BaselineOutputPaths (baselineOutputStandardError, baselineOutputStandardOutput),
     CampaignInput (CompilerInput, EnvironmentInput, ManifestsInput, PluginInput, SourcesInput, ToolInput, UnitsInput),
@@ -228,7 +228,7 @@ runWithOptions grouping journal wrapper separator options = do
                 Left (Failed failure) -> (CampaignStopped failure, Map.empty)
                 Left (Cut signal) -> (CampaignInterrupted signal BeforeMutantRuns, Map.empty)
                 Right (Completed results output) -> (CampaignCompleted (summarize results) output, results)
-                Right (CutAmongRuns signal results measured) -> (CampaignInterrupted signal (DuringMutantRuns (summarize results) measured), results)
+                Right (CutAmongRuns signal results measured) -> (CampaignInterrupted signal (DuringMutantRuns journal (summarize results) measured), results)
 
 -- | Why a campaign stopped before its end.
 type Halt :: Type
@@ -694,6 +694,7 @@ data Carried = Carried
 {- | The statuses that the mutant phase gives from this step on, where each run gets a trace directory made just before it.
 A pair of a mutant and a suite with a reused record takes the record's observation and output files instead of a run.
 Each run appends its record to the journal before the phase takes its next step, and an append that didn't work ends the campaign.
+A run whose process an interrupting signal ended gets no record, so a later campaign runs it again, though its observation counts here as any other's.
 A record holds the run's time from clock readings just before and after the run, or the deadline of a run that timed out.
 Each decision of a measured mutant that the records didn't decide writes its line after the lines written so far, whose count comes first.
 The result ends with what the phase carries on.
@@ -730,9 +731,9 @@ mutantPhase journaling sites = phase Nothing Map.empty
                     Answered started' -> do
                         ending <- decided (startedSuite suite (setupExecutable setup) started')
                         after <- ask (MonotonicNanoseconds id)
-                        observation <- decided . observeRunEnding mutant suite ending =<< ask (DirectoryEntries trace id)
-                        appended <- case Map.lookup suite (journalingExecutables journaling) of
-                            Just (Just executable) -> do
+                        observation <- decided . observeRunEnding mutant suite (runEndingOf ending) =<< ask (DirectoryEntries trace id)
+                        appended <- case (ending, Map.lookup suite (journalingExecutables journaling)) of
+                            (RunEndedAs _, Just (Just executable)) -> do
                                 let record = JournalRecord mutant suite executable (journalingInputs journaling) (journalingRun journaling) number observation (recordedMicroseconds deadline (after - before) (runEnding observation))
                                 [record] <$ appendRecord record
                             _ -> pure []

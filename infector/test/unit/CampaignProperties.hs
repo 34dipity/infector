@@ -44,12 +44,12 @@ import Infector.Core.ExitStatus (ExitStatus (Interrupted))
 import Infector.Core.Interruption (signalName)
 import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), startMutantPhase)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted), outcomeExit)
-import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
+import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), interruptingSignalOf)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, NotReached, Pending), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), summaryCount)
 import Infector.Core.RunCampaign (runCampaign)
 import Infector.Core.Workspace (JournalLine (JournalEntry), JournalRecord (recordInputs, recordMutant, recordObservation, recordRun, recordSuite), captureDirectory, decodeJournal, journalPath, runDirectory, runsDirectory)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
-import LayoutProject (Fixture (fixtureIds), doctestsExecutable, doctestsId, fixture, projectWorld, root, sessionFile, suiteExecutable, suiteId)
+import LayoutProject (Fixture (fixtureIds), doctestsExecutable, doctestsId, fixture, groupedWorld, projectWorld, root, sessionFile, suiteExecutable, suiteId)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.Hedgehog (testProperty)
 
@@ -120,7 +120,7 @@ genWorld values = do
     genActs :: [String] -> Gen [(Maybe String, SuiteAct)]
     genActs mutants = do
         traced <- Gen.subsequence mutants
-        runs <- traverse (\mutant -> (,) (Just mutant) <$> Gen.element [SuiteAct [mutant] (Just (ExitedWith 1)), SuiteAct [mutant] (Just (ExitedWith 0)), SuiteAct [] (Just (ExitedWith 0)), SuiteAct [] (Just (ExitedWith 1))]) mutants
+        runs <- traverse (\mutant -> (,) (Just mutant) <$> Gen.frequency [(8, Gen.element [SuiteAct [mutant] (Just (ExitedWith 1)), SuiteAct [mutant] (Just (ExitedWith 0)), SuiteAct [] (Just (ExitedWith 0)), SuiteAct [] (Just (ExitedWith 1))]), (1, pure (SuiteAct [mutant] (Just (KilledBy 15))))]) mutants
         pure ((Nothing, SuiteAct traced (Just (ExitedWith 0))) : runs)
 
 -- | A generated world and the program's outcome and world at its end.
@@ -410,18 +410,23 @@ stoppedAndRerun = do
         Just (RegularFile bytes) -> [record | JournalEntry record <- decodeJournal bytes]
         _ -> []
 
-{- | A campaign that a signal interrupts at any request that waits, after that request's work or before the request started.
+{- | A campaign, with or without @--group-duplicates@, that a signal interrupts at any request that waits, after that request's work or before the request started.
 It ends by the signal, and after the interrupted request it makes no request that waits, starts no process, and appends, compacts, and removes nothing.
-It appends a record for each run of a mutant that ended before the signal and for no other run.
+It appends a record for each run of a mutant that ended before the signal and for no other run, a run that an interrupting signal ended included.
 Every record names a run whose entry is a directory.
 An interruption before the first mutant run gives one line and writes no report.
 An interruption among the mutant runs writes each report target, where each mutant is @pending@ or has the status that the campaign that nothing interrupted gives it.
-The pending mutants are those left of the mutants to measure, which are as many as the campaign that nothing interrupted measures.
+The pending mutants are those left of the mutants to measure, which are as many as the campaign that nothing interrupted measures, its duplicates included.
 The same command then ends as the campaign that nothing interrupted, with the same lines up to the runs' directories, the same status, and the same reports.
 -}
 interruptedAndRerun :: PropertyT IO ()
 interruptedAndRerun = do
-    (_, generated, outcome, world) <- generatedCampaign
+    (values, ungrouped, _, _) <- generatedCampaign
+    grouping <- forAll Gen.bool
+    let generated
+            | grouping = ungrouped{generatedArguments = generatedArguments ungrouped <> ["--group-duplicates"], generatedWorld = groupedWorld values (generatedWorld ungrouped)}
+            | otherwise = ungrouped
+    (outcome, world) <- evalEither (interpret (generatedWorld generated) (runCampaign ':' (generatedArguments generated)))
     let original = generatedWorld generated
         program = runCampaign ':' (generatedArguments generated)
         targets = generatedTargets generated
@@ -429,6 +434,11 @@ interruptedAndRerun = do
     uninterrupted <- case outcome of
         CampaignCompleted summary _ -> pure summary
         _ -> annotate "the campaign that nothing interrupted didn't complete" >> failure
+    cover 2 "the campaign that nothing interrupted has a duplicate" (summaryCount Duplicate uninterrupted > 0)
+    let signalEnded :: Set (Text, String)
+        signalEnded = Set.fromList [(identifier, mutant) | (identifier, _, acts) <- generatedSuites generated, (Just mutant, SuiteAct _ (Just ending)) <- acts, isJust (interruptingSignalOf ending)]
+        suiteOf :: FilePath -> Text
+        suiteOf executable = if executable == cabalSpelling root doctestsExecutable then doctestsId else suiteId
     salt <- evalMaybe (listToMaybe (worldRandom original))
     let secondSalt = ByteString.map (+ 1) salt
         thirdSalt = ByteString.map (+ 2) salt
@@ -445,14 +455,15 @@ interruptedAndRerun = do
                 (before, after) = break isInterruptedWait events
                 isInterruptedWait event = case event of InterruptedWait _ -> True; _ -> False
                 interrupted = [name | InterruptedWait name <- events]
-                mutantRunsIn = length . filter isMutantRun
-                isMutantRun event = case event of RanSuite view _ _ -> isJust (lookup "INFECTOR_ACTIVE" (viewEnvironment view)); _ -> False
+                runsBefore = [(suiteOf (viewExecutable view), active) | RanSuite view _ _ <- before, Just active <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
                 cutRun = interrupted == ["RunWithDeadline"] && acted
+                ended = if cutRun then take (length runsBefore - 1) runsBefore else runsBefore
             interrupted === take 1 interrupted
             assert (not (null interrupted))
             [event | event <- drop 1 after, changes event] === []
             snd (outcomeExit cut) === Interrupted signal
-            length [() | Appended _ _ True <- events] === mutantRunsIn before - fromEnum cutRun
+            length [() | Appended _ _ True <- events] === length (filter (`Set.notMember` signalEnded) ended)
+            classify "a run that an interrupting signal ended came before the signal" (any (`Set.member` signalEnded) ended)
             missingRuns halted === []
             classify "the signal came among the mutant runs" (interrupted == ["RunWithDeadline"])
             classify "the signal came after the request's work" acted
@@ -462,9 +473,9 @@ interruptedAndRerun = do
                     fst (outcomeExit cut) === ["infector: interrupted by " <> signalName signal <> " before the first mutant ran"]
                     [path | Wrote path _ _ <- events, path `elem` targets] === []
                     pure []
-                CampaignInterrupted _ (DuringMutantRuns summary measured) -> do
+                CampaignInterrupted _ (DuringMutantRuns _ summary measured) -> do
                     interrupted === ["RunWithDeadline"]
-                    measured === sum [summaryCount status uninterrupted | status <- [minBound .. maxBound], status `notElem` [NotReached, Equivalent, Duplicate, Pending]]
+                    measured === sum [summaryCount status uninterrupted | status <- [minBound .. maxBound], status `notElem` [NotReached, Equivalent, Pending]]
                     assert (summaryCount Pending summary > 0)
                     reportStatuses <- traverse (\target -> evalEither . statusesIn =<< evalMaybe (fileBytes halted target)) targets
                     completeStatuses <- traverse (\target -> evalEither . statusesIn =<< evalMaybe (fileBytes world target)) targets
@@ -479,10 +490,16 @@ interruptedAndRerun = do
             pure (halted, reports)
     (firstHalted, firstReports) <- interruptedCampaign original
     (secondHalted, secondReports) <- interruptedCampaign (next secondSalt firstHalted)
-    -- The second campaign takes the first one's records, so every status that the first decided stays decided.
+    {- The second campaign takes the first one's records, so every status that the first decided stays decided.
+    A run that an interrupting signal ended leaves no record, so its mutant may be pending again, and so may the duplicate of such a mutant.
+    -}
     let decidedIn :: [[(Text, Text)]] -> Set Text
         decidedIn reports = Set.fromList [identifier | statuses <- reports, (identifier, status) <- statuses, status /= "pending"]
-        firstDecided = decidedIn firstReports
+        unrecorded = Set.map (Text.pack . snd) signalEnded
+        withoutRecords = case map renderMutantId (sort (fixtureIds values)) of
+            left : right : _ | grouping && Set.member left unrecorded -> Set.insert right unrecorded
+            _ -> unrecorded
+        firstDecided = decidedIn firstReports `Set.difference` withoutRecords
     cover 2 "the journal decides a mutant that the second campaign reports" (not (null secondReports) && not (Set.null firstDecided))
     if null firstReports || null secondReports then pure () else assert (firstDecided `Set.isSubsetOf` decidedIn secondReports)
     (again, rerun) <- evalEither (interpret (next thirdSalt secondHalted) program)

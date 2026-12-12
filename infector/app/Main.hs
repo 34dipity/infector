@@ -10,7 +10,7 @@ import Data.Maybe (isJust)
 import GHC.IO.Encoding (mkTextEncoding, setFileSystemEncoding, setForeignEncoding)
 import Infector.Adapter.CampaignInterpreter (interpretProjectWithin)
 import Infector.Adapter.CaptureWrapper (captureSuite)
-import Infector.Adapter.Supervisor (endWith, installInterruptHandlers, newSupervisor)
+import Infector.Adapter.Supervisor (endWith, installInterruptHandlers, newSupervisor, resetChildSignal)
 import Infector.Core.CaptureWrapper (captureDirectoryOf)
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.Pipeline (RunOutcome (HelpRequested), interpretedExit, outcomeAfterProjectLock, outputBytes, unexpectedFailureExit)
@@ -25,12 +25,12 @@ The environment, the arguments, and paths then decode as UTF-8 under any locale,
 Messages go out as UTF-8 bytes, never through a handle's encoding.
 The environment, read once, decides the mode through 'captureDirectoryOf' before any argument counts.
 
-Outside the wrapper's mode, the handlers of the interrupting signals record the first signal in a supervisor.
+Outside the wrapper's mode, @SIGCHLD@ gets its default action, and the handlers of the interrupting signals record the first signal in a supervisor.
 @runCampaign@ takes the arguments with the platform's search-path separator, and @interpretProjectWithin@ runs its program under that supervisor.
 @outcomeAfterProjectLock@, @interpretedExit@, and @outputBytes@ give the status and the UTF-8 output.
 A synchronous exception that escapes the interpreter ends the run through @unexpectedFailureExit@, and an asynchronous one goes on.
 Requested help goes to standard output and campaign diagnostics go to standard error.
-After the output, @endWith@ ends the process with the status, which is the death by its signal for an interrupted campaign.
+After the output, @endWith@ ends the process with the status, or by the signal that the supervisor recorded, as the core decides.
 -}
 main :: IO ()
 main = do
@@ -42,6 +42,7 @@ main = do
         Just directory -> captureSuite directory environment >>= exitWith
         Nothing -> do
             arguments <- getArgs
+            resetChildSignal
             supervisor <- newSupervisor
             installInterruptHandlers supervisor
             ending <- try @SomeException (interpretProjectWithin supervisor (runCampaign searchPathSeparator arguments))
@@ -54,7 +55,7 @@ main = do
                     Right (Right (Answered HelpRequested)) -> stdout
                     _ -> stderr
             deliver stream (outputBytes outputLines)
-            endWith status
+            endWith supervisor status
 
 {- | Write and flush the final output while preserving the exit status if the reader closes the pipe.
 Infector never changes the disposition of the broken-pipe signal.

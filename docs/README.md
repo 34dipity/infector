@@ -78,7 +78,7 @@ Standard error names how many measured mutants the journal decides, which inputs
 `--mutant ID` always runs its mutant again.
 Use `--fresh` to reuse nothing and start another journal after a change to a file that a suite reads at run time or to a variable that it inherits.
 
-`SIGINT`, `SIGTERM`, and `SIGHUP` end the running suite or other child at once, and `infector` then reports what it decided.
+`SIGINT`, `SIGQUIT`, `SIGTERM`, and `SIGHUP` end the running suite or other child at once, and `infector` then reports what it decided.
 Cabal and its compilers get `SIGTERM` first and up to two seconds to remove their unfinished files.
 Cabal runs without the terminal, so a `source-repository-package` that needs a password or a passphrase can't ask for it.
 Let a credential helper or an SSH agent supply the credential instead.
@@ -91,9 +91,14 @@ infector: interrupted by SIGINT with 24 of the 45 mutants to measure left, and t
 ```
 
 Each requested report then lists those mutants as `pending`, and the run that the signal cut leaves no record.
-`infector` then ends by the signal, so a shell reports 130 for `SIGINT`, 143 for `SIGTERM`, and 129 for `SIGHUP`.
-A second signal ends `infector` and every child at once.
+With `--fresh`, the second line says that the same command without `--fresh` continues from the journal.
+`infector` then ends by the signal, so a shell reports 130 for `SIGINT`, 131 for `SIGQUIT`, 143 for `SIGTERM`, and 129 for `SIGHUP`.
+As process 1 in a container, it exits with that number instead.
+A signal that comes after the last run still lets the campaign write its lines and reports, and `infector` then ends by that signal.
+Another signal less than a second after the first belongs to the same interruption and changes nothing.
+A second signal a second or more after the first ends `infector` and every child at once.
 A `SIGHUP` or `SIGTERM` that `infector` started with ignored, as under `nohup`, stays ignored.
+`SIGTSTP` stops `infector` alone, and the running suite or cabal goes on until `infector` continues.
 While another campaign holds the project, `infector` prints `infector: waiting for another campaign in this project to end` and waits.
 `SIGKILL` gives `infector` no chance to end the suite of its last run, and nothing ends a mutant that loops forever, so stop that suite before the next campaign.
 

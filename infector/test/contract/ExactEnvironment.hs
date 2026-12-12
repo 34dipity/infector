@@ -33,7 +33,7 @@ import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hSetBinaryMode, 
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (FdOption (CloseOnExec, NonBlockingRead), closeFd, createPipe, dup, fdToHandle, fdWriteBuf, setFdOption)
 import System.Posix.Process (getProcessGroupIDOf)
-import System.Posix.Signals (Handler (Default, Ignore), installHandler, sigHUP, sigKILL, sigTERM, signalProcess)
+import System.Posix.Signals (Handler (Default, Ignore), installHandler, sigCHLD, sigHUP, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (Fd, ProcessID)
 import System.Process (
     CreateProcess (create_group, cwd, env, std_err, std_in, std_out),
@@ -154,15 +154,17 @@ data Interruptible = Interruptible
     -- ^ Closes the test's writing end of that pipe and reads the rest of the pipe to its end, without the bytes of the fill.
     }
 
--- | The dispositions of the hang-up and termination signals that a process starts with.
+-- | The dispositions of the hang-up, termination, and child signals that a process starts with.
 type StartingSignals :: Type
 data StartingSignals
-    = -- | Both start with their default action.
+    = -- | Each starts with its default action.
       DefaultSignals
-    | -- | The hang-up signal starts ignored, as under @nohup@, and the termination signal with its default action.
+    | -- | The hang-up signal starts ignored, as under @nohup@, and the others with their default action.
       IgnoredHangup
-    | -- | The termination signal starts ignored, and the hang-up signal with its default action.
+    | -- | The termination signal starts ignored, and the others with their default action.
       IgnoredTermination
+    | -- | The child signal starts ignored, so the kernel reaps the process's children on its own, and the others start with their default action.
+      IgnoredChildSignal
     deriving stock (Eq)
 
 {- | Runs an executable as 'runExactlyFrom' does, as the leader of a process group of its own, while this action may interrupt it.
@@ -216,11 +218,15 @@ withErrorPipe action = bracket open (\(errors, _, given) -> given >> hClose erro
         stillOpen <- newMVar True
         pure (errors, writeEnd, modifyMVar_ stillOpen (\isOpen -> False <$ when isOpen (closeFd writeEnd)))
 
--- | Runs the start of a process with these dispositions of the hang-up and termination signals, and restores the suite's own afterward.
+{- | Runs the start of a process with these dispositions of the hang-up, termination, and child signals, and restores the suite's own afterward.
+The suite's own child signal changes only for a start with it ignored, and the lock that every start holds keeps another child from ending in that instant.
+-}
 withStartingSignals :: StartingSignals -> IO a -> IO a
 withStartingSignals signals start = bracket (traverse swap dispositions) (traverse_ swap) (const start)
   where
-    dispositions = [(sigHUP, if signals == IgnoredHangup then Ignore else Default), (sigTERM, if signals == IgnoredTermination then Ignore else Default)]
+    dispositions =
+        [(sigHUP, if signals == IgnoredHangup then Ignore else Default), (sigTERM, if signals == IgnoredTermination then Ignore else Default)]
+            <> [(sigCHLD, Ignore) | signals == IgnoredChildSignal]
     swap (signal, handler) = (,) signal <$> installHandler signal handler Nothing
 
 {- | Fills the pipe through its writing end with the byte 1 until no further byte fits.

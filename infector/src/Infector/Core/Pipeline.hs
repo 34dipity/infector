@@ -85,7 +85,7 @@ import Infector.Core.CampaignFailure (
 import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
 import Infector.Core.CaptureProtocol (CabalEnvironmentFailure (SnapshotWithoutVariables), Salt, Snapshot, cabalEnvironment, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
-import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderUsageError, usageText)
+import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderUsageError, usageText)
 import Infector.Core.EnvironmentChange (unicodeText)
 import Infector.Core.ExitStatus (ExitStatus (GatePassed, InfrastructureError, Interrupted, UsageError), completedExitStatus)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
@@ -184,10 +184,11 @@ type InterruptionPoint :: Type
 data InterruptionPoint
     = -- | Before the first run of a mutant, so the campaign wrote no report.
       BeforeMutantRuns
-    | {- | Among the runs of the mutants, with the counts of every selected mutant's status, @pending@ included, and the number of mutants to measure.
+    | {- | Among the runs of the mutants of a campaign that used the journal this way.
+      The counts of every selected mutant's status, @pending@ included, and the number of mutants to measure follow.
       The campaign wrote each requested report with these statuses.
       -}
-      DuringMutantRuns Summary Int
+      DuringMutantRuns JournalUse Summary Int
     deriving stock (Eq, Show)
 
 {- | The output lines and exit status of the requested command.
@@ -206,15 +207,21 @@ outcomeExit outcome = case outcome of
 
 {- | The lines of an interrupted campaign, which name the signal.
 Among the mutant runs, the counts of the statuses come first, and the last line names the mutants left to measure, which are the @pending@ ones.
+It also names the command that continues from the journal, which is the same command without @--fresh@ for a campaign that discarded the journal.
 -}
 interruptedLines :: InterruptingSignal -> InterruptionPoint -> [Text]
 interruptedLines signal point = case point of
     BeforeMutantRuns -> [interrupted <> " before the first mutant ran"]
-    DuringMutantRuns summary measured ->
+    DuringMutantRuns journal summary measured ->
         [ summaryLine summary
-        , interrupted <> " with " <> number (summaryCount Pending summary) <> " of the " <> number measured <> (if measured == 1 then " mutant" else " mutants") <> " to measure left, and the same command continues from the journal"
+        , interrupted <> " with " <> number (summaryCount Pending summary) <> " of the " <> number measured <> (if measured == 1 then " mutant" else " mutants") <> " to measure left, and " <> continuing journal <> " continues from the journal"
         ]
   where
+    continuing :: JournalUse -> Text
+    continuing journal = case journal of
+        ReuseJournal -> "the same command"
+        DiscardJournal -> "the same command without --fresh"
+
     interrupted :: Text
     interrupted = "infector: interrupted by " <> signalName signal
 

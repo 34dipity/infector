@@ -89,10 +89,12 @@ library
     src
     plugin/protocol
 
+  c-sources: cbits/signal_arrival.c
   exposed-modules:
     Infector.Adapter.CampaignInterpreter
     Infector.Adapter.CaptureWrapper
     Infector.Adapter.Supervisor
+    Infector.BundledPlugin
     Infector.Core.BuildPlan
     Infector.Core.CabalInvocation
     Infector.Core.Campaign
@@ -132,7 +134,6 @@ library
     Infector.Adapter.InterfaceQuery
     Infector.Adapter.PluginBuild
     Infector.Adapter.PluginSources
-    Infector.BundledPlugin
     Infector.Core.JsonMembers
     Infector.Protocol.BooleanKernel
     Infector.Protocol.Netstring

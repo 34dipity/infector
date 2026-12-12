@@ -30,11 +30,13 @@ module CampaignWorld (
     entriesBelow,
     parentOf,
     cabalSpelling,
+    interfaceResponse,
     (</>),
 ) where
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.ByteString.Char8 qualified as Char8
 import Data.Kind (Type)
 import Data.List (intercalate, isPrefixOf, stripPrefix)
 import Data.Map.Strict (Map)
@@ -45,7 +47,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CampaignProgram (
-    InterfaceEvidence (UnknownInterface),
+    InterfaceEvidence (UnknownInterface, UsesManifest),
     Program (Finish, Perform),
     ProjectCompiler (ProjectCompiler),
     Step (
@@ -87,12 +89,13 @@ import Infector.Core.CampaignProgram (
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture, WriteFailureMarker), decideCapture, failureMarkerContent)
+import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy))
 import Infector.Core.ProcessEnding (ProcessEnding)
 import Infector.Core.Result (RunEnding (TimedOut))
-import Infector.Core.SuiteRun (SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), processRunEnding)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), deadlineRunEnding)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
-import Infector.Protocol.Digest (renderDigest)
+import Infector.Protocol.Digest (fingerprintOf, renderDigest)
 
 -- | One entry of the world's file system, by its absolute path.
 type Entry :: Type
@@ -268,7 +271,7 @@ answer world step = case step of
         requireDirectory world "list the regular files in" directory
         pure (continue [name | (path, name) <- children world directory, isRegular world path], logged (ListedRegularFiles directory) world)
     InterfaceUsesManifest _ path bytes continue -> waitFor "InterfaceUsesManifest" continue (pure (Map.lookup (resolved world path) (worldEntries world) == Just (RegularFile bytes), world))
-    ReadInterfaceEvidence _ _ _ continue -> waitFor "ReadInterfaceEvidence" continue (pure (UnknownInterface, world))
+    ReadInterfaceEvidence _ interface witness continue -> waitFor "ReadInterfaceEvidence" continue (pure (interfaceEvidence world interface witness, world))
     ReadFileBytes path continue -> case Map.lookup (resolved world path) (worldEntries world) of
         Just (RegularFile bytes) -> pure (continue (Just bytes), logged (ReadBytes path) world)
         Just _ -> pure (continue Nothing, logged (ReadBytes path) world)
@@ -360,7 +363,7 @@ answer world step = case step of
     RunWithDeadline deadline run stdout stderr continue -> waitFor "RunWithDeadline" continue $ do
         let limit = 1000 * toInteger deadline
             took = maybe 0 (\active -> Map.findWithDefault 0 active (worldDurations world)) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
-            ending started = if took >= limit then TimedOut else processRunEnding started
+            ending started = if took >= limit then RunEndedAs TimedOut else deadlineRunEnding started
         (started, later) <- runSuite world{worldDeadlines = deadline : worldDeadlines world} run stdout stderr
         pure (fmap ending started, later{worldElapsed = worldElapsed later + min took limit})
     WriteProgress written next -> pure (next, logged (WroteProgress written) world)
@@ -556,6 +559,19 @@ A path below the package becomes the package's directory, @/./@, and the rest, a
 -}
 cabalSpelling :: FilePath -> FilePath -> FilePath
 cabalSpelling package executable = maybe executable (\rest -> package <> "/./" <> rest) (stripPrefix (package <> "/") executable)
+
+-- | The compiler's response for an interface with the given dependencies and no source fingerprint.
+interfaceResponse :: [(FilePath, ByteString)] -> ByteString
+interfaceResponse witnesses = Char8.pack (show (Nothing :: Maybe String, [(path, show (fingerprintOf bytes)) | (path, bytes) <- witnesses]))
+
+-- | Only a matching path and fingerprint in one file record supply the witness.
+interfaceEvidence :: World -> FilePath -> Maybe (FilePath, ByteString) -> InterfaceEvidence
+interfaceEvidence world interface witness = case (Map.lookup (resolved world interface) (worldEntries world), witness) of
+    (Just (RegularFile response), Just (path, bytes))
+        | Just (InterfaceUsage _ files) <- readInterfaceUsage (Char8.unpack response)
+        , Set.member (resolved world path, fingerprintOf bytes) files ->
+            UsesManifest
+    _ -> UnknownInterface
 
 -- | The directory that holds a path.
 parentOf :: FilePath -> FilePath

@@ -9,26 +9,29 @@ Every case that starts a process holds the process-wide lock, so no other test's
 module InterpreterInterruptionContract (interpreterInterruptionTests) where
 
 import Control.Concurrent (forkIO)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (SomeException, try)
 import Control.Monad (void)
 import Data.ByteString qualified as ByteString
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Kind (Type)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
+import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import Infector.Adapter.CampaignInterpreter (interpretProjectWithin, performWithin)
-import Infector.Adapter.Supervisor (Ending (TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, endChildren, newSupervisor, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, endChildren, interruptIfRecorded, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (Step (InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
-import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), Waited, signalNumber, waited)
+import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited, signalNumber, waited)
 import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
 import InterpreterTree (withBase)
 import ProcessLock (exclusively)
-import StandInPipes (StandInPipes, blockingLines, endedWithin, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
+import System.Exit (ExitCode (ExitFailure))
 import System.FilePath ((</>))
 import System.Process (proc)
 import Test.Tasty (TestTree, testGroup)
@@ -42,12 +45,15 @@ interpreterInterruptionTests =
         , testCase "answers the project's lock with the recorded signal before it takes the lock, and performs no request" lockBeforeStart
         , testCase "ends the group of a suite, a suite with a deadline, two compilers, and a package tool once the record is set during the wait, and answers with the signal" duringWait
         , testCase "starts no package tool after the record ended the compiler's wait" noLaterChild
+        , testCase "ends the wait for a compiler's output at the record while a process outside the compiler's group holds the output, and closes infector's end of it" heldOutput
         , testCase "ends the group of a running child for a second signal" secondSignal
         , testCase "ends a suite whose group ignores SIGTERM at once, whatever the grace of a building child" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
         , testCase "ends a building child's group that outlives SIGTERM with SIGKILL once the grace passed" buildingAfterGrace
         , testCase "ends a building child's group that outlives SIGTERM at once for a second signal" buildingSecondSignal
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
+        , testCase "takes a signal less than a second after the first or before its reading as the same interruption, and one a second after it as the second signal" deliveryWindow
+        , testCase "answers a child that SIGTERM ended with the signal that the record gets within a twentieth of a second, and a child that SIGKILL ended at once" lateRecord
         ]
 
 -- | A waiting request, whose answer the cases inspect only for its signal.
@@ -72,12 +78,9 @@ suiteStep directory executable = AnyStep (RunSuite (suiteRun directory executabl
 suiteRun :: FilePath -> FilePath -> SuiteRun
 suiteRun directory executable = SuiteRun executable [] directory (Map.fromList [("INFECTOR_TRACE", directory </> "trace")]) (directory </> "trace")
 
--- | The signal of each case by its position, so the cases cover all three.
+-- | The signal of each case by its position, so five or more cases cover every signal.
 signalFor :: Int -> InterruptingSignal
-signalFor index = case index `mod` 3 of
-    0 -> Hangup
-    1 -> Interrupt
-    _ -> Terminate
+signalFor index = cycle [minBound .. maxBound] !! index
 
 -- | The signal of a request's answer under the supervisor, nothing for an answer of its own, or the fixed line.
 interruptionOf :: Supervisor -> AnyStep -> IO (Either String (Maybe InterruptingSignal))
@@ -226,6 +229,31 @@ blockedCase base (index, name) = do
         supervisor <- newSupervisor
         blockedRequest supervisor (waitingSteps directory executable !! index) pipes (void (recordSignal supervisor (signalFor index)))
 
+{- | A process outside the compiler's group keeps its output open during the interface query or @--info@.
+The compiler ends at once or waits for that process, and the test sets the record once the process started.
+Each wait answers with the signal, and infector closes its end of the output, so the process's write after the test releases it fails.
+-}
+heldOutput :: Assertion
+heldOutput = withBase $ \base -> do
+    let cases :: [(Int, Bool)]
+        cases = [(index, waits) | index <- [3, 4], waits <- [False, True]]
+    results <- traverse (heldCase base) cases
+    results @?= [(Just "holder", Right (Just (signalFor index)), Just ["refused"]) | (index, _) <- cases]
+
+-- | One case of 'heldOutput' in a directory of its own below the base.
+heldCase :: FilePath -> (Int, Bool) -> IO (Maybe String, Either String (Maybe InterruptingSignal), Maybe [String])
+heldCase base (index, waits) = do
+    let directory = base </> (show index <> if waits then "-waiting" else "-ended")
+        executable = directory </> "stand-in"
+        marker = directory </> "written"
+    createDirectory directory
+    withStandInPipes directory "holder" $ \pipes -> exclusively $ do
+        standIn executable (holdingLines "holder" marker waits pipes)
+        supervisor <- newSupervisor
+        (line, answer, _) <- blockedRequest supervisor (waitingSteps directory executable !! index) pipes (void (recordSignal supervisor (signalFor index)))
+        pipesReleased pipes
+        (line,answer,) <$> notedWithin marker
+
 -- | The compiler blocks on @--info@ and the record ends it, so the package tool beside it, which would leave a sentinel, never starts.
 noLaterChild :: Assertion
 noLaterChild = withBase $ \base -> withStandInPipes base "compiler" $ \pipes -> exclusively $ do
@@ -249,6 +277,69 @@ secondSignal = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> exc
     (line, _, ended) <- blockedRequest supervisor (suiteStep base executable) pipes (endChildren supervisor)
     (line, ended) @?= (Just "suite", True)
 
--- | The platform's numbers of the three signals equal the numbers that the core reports in an exit status.
+{- | Signals recorded under a clock that the test sets.
+The record takes the first one, and a later one less than a second after it or before its reading changes nothing.
+One a second or more after the first one is the second signal.
+The record keeps the first signal throughout.
+-}
+deliveryWindow :: Assertion
+deliveryWindow = do
+    now <- newIORef (MonotonicTime 5000000000)
+    supervisor <- newSupervisorWith 0 (readIORef now)
+    let deliveredAt :: Word64 -> InterruptingSignal -> IO Delivery
+        deliveredAt reading signal = writeIORef now (MonotonicTime reading) >> recordSignal supervisor signal
+    deliveries <-
+        sequence
+            [ deliveredAt 5000000000 Terminate
+            , deliveredAt 5999999999 Interrupt
+            , deliveredAt 4000000000 Hangup
+            , deliveredAt 6000000000 Quit
+            ]
+    recorded <- try @Interruption (interruptIfRecorded supervisor)
+    (deliveries, either (\(Interruption signal) -> Just signal) (const Nothing) recorded)
+        @?= ([FirstSignal, SameInterruption, SameInterruption, SecondSignal], Just Terminate)
+
+{- | Waits for a stand-in that ends itself by a signal while the record is empty, under a clock that the test sets.
+A child that @SIGTERM@ ended gets a wait for a late record, and a record set during that wait makes the answer the signal.
+Without one, the answer is the child's own ending once the clock passed a twentieth of a second.
+A child that @SIGKILL@ ended gets no such wait, so its answer comes under a clock that never moves.
+-}
+lateRecord :: Assertion
+lateRecord = withBase $ \base -> exclusively $ do
+    let terminated = base </> "terminated"
+        killed = base </> "killed"
+    standIn terminated ["kill -TERM $$"]
+    standIn killed ["kill -KILL $$"]
+    recordedLate <- do
+        (clock, read') <- frozenClock
+        supervisor <- newSupervisorWith 0 clock
+        answer <- newEmptyMVar
+        _ <- forkIO (endingOf supervisor terminated >>= putMVar answer)
+        _ <- within (takeMVar read')
+        _ <- recordSignal supervisor Terminate
+        within (takeMVar answer)
+    unrecorded <- do
+        readings <- newIORef 0
+        supervisor <- newSupervisorWith 0 (atomicModifyIORef' readings (\reading -> (reading + 20000000, MonotonicTime reading)))
+        within (endingOf supervisor terminated)
+    killedAtOnce <- do
+        (clock, read') <- frozenClock
+        supervisor <- newSupervisorWith 0 clock
+        answer <- within (endingOf supervisor killed)
+        (answer,) <$> tryTakeMVar read'
+    (recordedLate, unrecorded, killedAtOnce)
+        @?= (Just (Left Terminate), Just (Right (ExitFailure (-15))), (Just (Right (ExitFailure (-9))), Nothing))
+  where
+    frozenClock :: IO (IO MonotonicTime, MVar ())
+    frozenClock = do
+        read' <- newEmptyMVar
+        pure (MonotonicTime 0 <$ tryPutMVar read' (), read')
+
+    endingOf :: Supervisor -> FilePath -> IO (Either InterruptingSignal ExitCode)
+    endingOf supervisor executable =
+        either (\(Interruption signal) -> Left signal) Right
+            <$> try (startChild supervisor KilledAtOnce (proc executable []) >>= awaitChild supervisor . snd)
+
+-- | The platform's numbers of the signals equal the numbers that the core reports in an exit status.
 signalNumbers :: Assertion
 signalNumbers = map (fromIntegral . platformSignal) [minBound .. maxBound] @?= map signalNumber [minBound .. maxBound :: InterruptingSignal]

@@ -36,7 +36,7 @@ module Infector.Adapter.CampaignInterpreter (
     interpretProjectWithin,
 ) where
 
-import Control.Exception (IOException, bracket, bracketOnError, evaluate, mask, onException, try, tryJust)
+import Control.Exception (IOException, bracket, evaluate, mask, onException, try, tryJust)
 import Control.Monad (filterM, guard, unless, void, when, (>=>))
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
@@ -61,7 +61,7 @@ import GHC.IO.Handle (hDuplicate)
 import Infector.Adapter.GitDiff (changedLines, resolveCommit)
 import Infector.Adapter.InterfaceQuery (interfaceCommand)
 import Infector.Adapter.PluginBuild (provisionPlugin, readProjectCompiler, registeredPluginLibrary)
-import Infector.Adapter.Supervisor (Child, Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, capturedText, endChild, interruptIfRecorded, newSupervisor, retryUntil, startChild, watchChild)
+import Infector.Adapter.Supervisor (Child, Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, capturedText, endChild, exitCodeNumber, interruptIfRecorded, newSupervisor, retryUntil, startChild, watchChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
@@ -110,13 +110,13 @@ import Infector.Core.Interruption (Waited (Answered, InterruptedBy), waited)
 import Infector.Core.Pipeline (outputBytes, projectLockWaitLine)
 import Infector.Core.ProcessEnding (ProcessEnding, endingOfCode)
 import Infector.Core.Result (RunEnding (TimedOut))
-import Infector.Core.SuiteRun (SuiteRun (runArguments, runEnvironment, runExecutable, runWorkingDirectory), processRunEnding)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runWorkingDirectory), deadlineRunEnding)
 import Infector.Protocol.Digest (fingerprintOf, renderDigest)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, findExecutable, getCurrentDirectory, listDirectory, makeAbsolute, removeDirectoryRecursive, removeFile, renameFile)
 import System.Environment (getEnvironment, getExecutablePath)
-import System.Exit (ExitCode (ExitFailure, ExitSuccess))
+import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (dropExtension, equalFilePath, isRelative, makeRelative, normalise, splitDirectories, takeDirectory, takeFileName, (</>))
-import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, openBinaryTempFileWithDefaultPermissions, stderr, withBinaryFile)
+import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, stderr, withBinaryFile)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Directory (closeDirStream, openDirStream)
 import System.Posix.Files (FileStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, isRegularFile)
@@ -425,17 +425,17 @@ startSuite supervisor run standardOutput standardError =
 {- | The ending of a suite's run with a deadline in microseconds from the run's start.
 A run past its deadline ends its group with @SIGKILL@ and timed out.
 -}
-deadlineEnding :: Supervisor -> Int -> Child -> IO RunEnding
+deadlineEnding :: Supervisor -> Int -> Child -> IO DeadlineRunEnding
 deadlineEnding supervisor microseconds child = do
     start <- toInteger <$> getMonotonicTimeNSec
     let expires :: Integer
         expires = start + 1000 * toInteger microseconds
 
-        expired :: IO (Maybe RunEnding)
+        expired :: IO (Maybe DeadlineRunEnding)
         expired = do
             now <- toInteger <$> getMonotonicTimeNSec
-            if now >= expires then Just TimedOut <$ endChild supervisor child else pure Nothing
-    watchChild supervisor child expired (processRunEnding . endingOfCode . exitCodeNumber)
+            if now >= expires then Just (RunEndedAs TimedOut) <$ endChild supervisor child else pure Nothing
+    watchChild supervisor child expired (deadlineRunEnding . endingOfCode . exitCodeNumber)
 
 {- | Runs the program @cabal@ that infector's own search path names, with exactly these arguments, this environment, and this working directory, and answers its ending.
 A search path without @cabal@ answers that cabal didn't start.
@@ -472,12 +472,6 @@ startWithStreams supervisor ending child output errors =
     withBinaryFile "/dev/null" ReadMode $ \input ->
         snd <$> startChild supervisor ending child{std_in = UseHandle input, std_out = UseHandle output, std_err = UseHandle errors}
 
--- | The number of an exit code as the operating system gives it, where a signal that ended the process is the signal's number negated.
-exitCodeNumber :: ExitCode -> Int
-exitCodeNumber code = case code of
-    ExitSuccess -> 0
-    ExitFailure number -> number
-
 -- | Fails unless the path leads to a directory, since opening a directory's stream fails for a missing path and for any other entry.
 requireDirectory :: FilePath -> IO ()
 requireDirectory directory = bracket (openDirStream directory) closeDirStream (const (pure ()))
@@ -498,43 +492,44 @@ leadsNowhere failure = isDoesNotExistError failure || (Errno <$> ioe_errno failu
 fileBytes :: FilePath -> IO (Maybe ByteString)
 fileBytes path = either (\(_ :: IOException) -> Nothing) Just <$> try (ByteString.readFile path)
 
-{- | Writes the bytes to a temporary file in the target's directory and renames it over the target, and answers whether that worked.
-The temporary file has the permissions of a plain creation under the umask, and its name starts with a full stop and ends with @.tmp@.
-A failed step removes it.
+{- | Writes the bytes through the temporary file that 'temporaryPath' names and renames it over the target, as 'replaceThroughTemporary' does, and answers whether that worked.
+It first removes a temporary file that an earlier write left, so a write that a signal's default action cut off leaves at most that one file behind.
 Every failure answers 'False' and leaves the target unchanged, a target that names a directory included.
 -}
 writeAtomically :: FilePath -> ByteString -> IO Bool
 writeAtomically path bytes =
     either (\(_ :: IOException) -> False) (const True)
-        <$> try
-            ( bracketOnError
-                (openBinaryTempFileWithDefaultPermissions (takeDirectory path) ("." <> takeFileName path <> ".tmp"))
-                (\(temporary, handle) -> hClose handle >> removeFile temporary)
-                (\(temporary, handle) -> ByteString.hPut handle bytes >> hClose handle >> renameFile temporary path)
-            )
+        <$> try (removeEntry (temporaryPath path) >> replaceThroughTemporary path bytes (const (pure ())))
 
-{- | Writes the bytes to the temporary file that 'temporaryPath' names, syncs it, renames it over the target, syncs the target's directory, and answers whether every step worked.
+{- | Writes the bytes through the temporary file that 'temporaryPath' names with a sync before the rename, as 'replaceThroughTemporary' does, syncs the target's directory, and answers whether every step worked.
 It first removes a temporary file that an earlier write left.
-It then creates the temporary file anew without following a symbolic link, with the permissions of a plain creation under the umask.
 The directory opens before the temporary file, so a directory that the process can't open leaves everything unchanged.
-A failure before the rename removes the temporary file and leaves the target unchanged, a target that names a directory included.
+A failure before the rename leaves the target unchanged, a target that names a directory included.
 A failed sync of the directory after the rename leaves the new bytes in place.
 -}
 writeDurably :: FilePath -> ByteString -> IO Bool
 writeDurably path bytes = either (\(_ :: IOException) -> False) (const True) <$> try write
   where
-    temporary :: FilePath
-    temporary = temporaryPath path
-
     write :: IO ()
     write = do
-        removeEntry temporary
+        removeEntry (temporaryPath path)
         bracket (openFd (takeDirectory path) ReadOnly defaultFileFlags{cloexec = True}) closeFd $ \parent -> do
-            ( bracket (openFd temporary WriteOnly defaultFileFlags{creat = Just 0o666, exclusive = True, nofollow = True, cloexec = True}) closeFd (\descriptor -> writeAll descriptor bytes >> fileSynchronise descriptor)
-                    >> renameFile temporary path
-                )
-                `onException` removeEntry temporary
+            replaceThroughTemporary path bytes fileSynchronise
             fileSynchronise parent
+
+{- | Creates the temporary file that 'temporaryPath' names anew, writes the bytes, finishes the file with the action, closes it, and renames it over the target.
+The creation never follows a symbolic link and gives the permissions of a plain creation under the umask.
+A failure before the rename removes the temporary file.
+-}
+replaceThroughTemporary :: FilePath -> ByteString -> (Fd -> IO ()) -> IO ()
+replaceThroughTemporary path bytes finish =
+    ( bracket (openFd temporary WriteOnly defaultFileFlags{creat = Just 0o666, exclusive = True, nofollow = True, cloexec = True}) closeFd (\descriptor -> writeAll descriptor bytes >> finish descriptor)
+        >> renameFile temporary path
+    )
+        `onException` removeEntry temporary
+  where
+    temporary :: FilePath
+    temporary = temporaryPath path
 
 {- | Appends the bytes at the file's end through a descriptor opened for appending, syncs the file, and answers whether the append and the sync worked.
 A missing file gets created with the permissions of a plain creation under the umask.
