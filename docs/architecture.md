@@ -2154,6 +2154,8 @@ They interrupt the wait for the project's lock, cabal's build, a baseline, a mut
 A held stand-in and two children of its own keep a liveness pipe open, so the pipe's end shows that the stand-in's whole group ended.
 Only one of those children reads the pipe that releases them, since a second reader of a named pipe on macOS once stayed blocked after the pipe's end.
 Between two runs, the test fills infector's standard error, so infector waits to write the first run's line after its record reached the journal.
+On macOS a write that doesn't fit grows a pipe up to 64 KiB while all pipes of the system take less than 16 MiB.
+Every fill thus goes on until the pipe holds 64 KiB, which no later write can grow.
 Each run must end by its signal with the core's lines and keep the journal's records of the runs before the signal.
 Its standard error must reach its end, which shows that no process still writes to it.
 The same command then completes with the report of a campaign that nothing interrupted.
