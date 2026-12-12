@@ -40,6 +40,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Infector.Core.CampaignFailure (Toolchain (Toolchain))
 import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnknownInterface),
     Program (Finish, Perform),
@@ -232,7 +233,8 @@ answer world step = case step of
             then pure (continue False, logged (Wrote path bytes False) world)
             else pure (continue True, logged (Wrote path bytes True) (insert path (RegularFile bytes) world))
     ProvisionPlugin{} -> Left "the scenario expected an explicit plugin registration"
-    ReadProjectCompiler _ continue -> pure (continue (Just (ProjectCompiler "/toolchain/ghc" Nothing)), world)
+    -- The world's cabal reports a toolchain that the bundled plugin doesn't serve, so only an explicit plugin gets past it.
+    ReadProjectCompiler _ continue -> pure (continue (Just (ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.12.4" "3.18.2.0") (Just "ghc-9.12.4-6f4d"))), world)
     RegisteredPluginLibrary _ _ _ continue -> pure (continue (Right "/toolchain/libHSinfector-plugin.so"), world)
     RunCabal arguments environment directory continue -> do
         let event = RanCabal arguments (Map.toList environment) directory

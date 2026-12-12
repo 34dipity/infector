@@ -19,6 +19,7 @@ module Infector.Core.Pipeline (
     markerLine,
     protocolPath,
     saltOfAnswer,
+    bundledPluginAbi,
     readableFile,
     writtenFile,
     newRunDirectory,
@@ -64,18 +65,23 @@ import Infector.Core.CampaignFailure (
         MutantWithoutStatus,
         PathNotAbsolute,
         PathNotUnicode,
+        PluginProvisionFailed,
         RefusedSession,
         RunDirectoryExists,
         SuiteDidNotStart,
         UndecodablePlan,
         UnexpectedCaptureEntry,
         UnreadableFile,
+        UnservedToolchain,
         UnusableRandomBytes,
         UnwritableFile
     ),
+    Toolchain (toolchainCompiler),
     campaignExitStatus,
     renderCampaignFailure,
+    servedToolchains,
  )
+import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
 import Infector.Core.CaptureProtocol (CabalEnvironmentFailure (SnapshotWithoutVariables), Salt, Snapshot, cabalEnvironment, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderUsageError, usageText)
@@ -225,6 +231,15 @@ Another count than 16 fails with @UnusableRandomBytes@ and the count, so the pro
 -}
 saltOfAnswer :: ByteString -> Either CampaignFailure Salt
 saltOfAnswer bytes = maybe (Left (UnusableRandomBytes (ByteString.length bytes))) Right (saltFromBytes bytes)
+
+{- | The tag of the binary interface under which the campaign builds and caches the bundled plugin.
+A toolchain that the bundled plugin doesn't serve fails with @UnservedToolchain@ and that toolchain.
+A served toolchain without a tag fails with @PluginProvisionFailed@, since the tag keys the plugin's cache.
+-}
+bundledPluginAbi :: ProjectCompiler -> Either CampaignFailure Text
+bundledPluginAbi (ProjectCompiler _ toolchain abi)
+    | toolchain `notElem` servedToolchains = Left (UnservedToolchain toolchain)
+    | otherwise = maybe (Left (PluginProvisionFailed ("cabal path reported no binary interface tag for " <> toolchainCompiler toolchain))) Right abi
 
 {- | The bytes of the file at this path, as the request for them answered.
 A file that the interpreter can't read fails with @UnreadableFile@ and its path, so a file that vanished never looks like a module that the plugin skipped.

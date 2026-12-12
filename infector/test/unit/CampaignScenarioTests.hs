@@ -65,7 +65,7 @@ import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromB
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (UsageError (EmptyValue, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
-import Infector.Core.ExitStatus (ExitStatus (GatePassed, InconclusiveResults, UndetectedMutants))
+import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, UndetectedMutants))
 import Infector.Core.Pipeline (RunOutcome (CampaignCompleted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Result (MutantStatus (Killed, NotActivated, Survived))
@@ -157,6 +157,7 @@ campaignScenarioTests =
             [ testCase "ends each usage error with the status 64 without a request" usageErrors
             , testCase "ends each failure of the project's shape with the status 5 without a cabal request" projectShape
             , testCase "ends a failed build with 4, cabal that didn't start with 5, and a failure marker with 5 beside cabal's status 0" cabalFailures
+            , testCase "ends a campaign without an explicit plugin under a toolchain that the bundled plugin doesn't serve with 4, naming both, before cabal starts" unservedToolchain
             , testCase "ends a missing capture, a capture of another campaign, and a stray name in the capture directory with the status 5" captureFailures
             , testCase "ends two captures that spell one file differently as duplicates, and a capture of no suite's file as one without a suite" spelledCaptureFailures
             , testCase "ends a missing, a stale, and an internal-error manifest with the status 5" manifestFailures
@@ -620,6 +621,16 @@ cabalFailures = do
             ]
     results <- traverse (\(change, _) -> campaign (change (layoutWorld values)) arguments) cases
     map fst results @?= [stopped failure | (_, failure) <- cases]
+
+-- | The model world's cabal reports GHC 9.12.4 with cabal-install 3.18.2.0, which only an explicit plugin can serve.
+unservedToolchain :: Assertion
+unservedToolchain = do
+    values <- either assertFailure pure fixture
+    (outcome, world) <- campaign (layoutWorld values) ["run", "--report", "json=/work/report.json"]
+    (outcomeExit outcome, ranCabal world)
+        @?= ( (["infector: can't load the compiler plugin: the bundled plugin requires ghc-9.14.1 with cabal-install 3.16.1.0 or ghc-9.14.2 with cabal-install 3.18.2.0, but the campaign found ghc-9.12.4 with cabal-install 3.18.2.0"], BuildFailed)
+            , False
+            )
 
 captureFailures :: Assertion
 captureFailures = do

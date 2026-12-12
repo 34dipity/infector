@@ -54,9 +54,11 @@ import Infector.Core.CampaignFailure (
         UnreadableFile,
         UnreadablePackage,
         UnresolvableCapture,
+        UnservedToolchain,
         UnusableRandomBytes,
         UnwritableFile
     ),
+    Toolchain (Toolchain),
     campaignExitStatus,
     renderCampaignFailure,
  )
@@ -211,10 +213,12 @@ pathFailures layout mutant =
     , PathNotAbsolute
     ]
 
--- | Each failure with a suite id or a marker's line in one place.
+-- | Each failure with a suite id, a marker's line, a compiler id, or a version of cabal-install in one place.
 textFailures :: MutantId -> [Text -> CampaignFailure]
 textFailures mutant =
     [ \markerLine -> CaptureFailed [markerLine, "missing-salt"]
+    , \compiler -> UnservedToolchain (Toolchain compiler "3.18.2.0")
+    , UnservedToolchain . Toolchain "ghc-9.12.4"
     , CaptureWithRelativeExecutable "/work/run/captures/a.json"
     , SuiteWithoutExecutable
     , SuiteWithoutCapture
@@ -246,6 +250,7 @@ expectedStatus failure = case failure of
     AmbiguousPackageDescriptions _ -> InfrastructureError
     UnreadablePackage _ _ -> InfrastructureError
     PluginProvisionFailed _ -> BuildFailed
+    UnservedToolchain _ -> BuildFailed
     PackageWithoutTestSuite _ -> InfrastructureError
     CaptureFailed _ -> InfrastructureError
     CabalDidNotStart -> InfrastructureError
@@ -301,6 +306,10 @@ examples = do
         , (PackageWithoutTestSuite "/work/layout/layout.cabal", "infector: /work/layout/layout.cabal declares no test suite")
         , (CaptureFailed ["missing-salt", "value-not-unicode PATH"], "infector: a capture failed: missing-salt, value-not-unicode PATH")
         , (PluginProvisionFailed "offline build failed", "infector: can't load the compiler plugin: offline build failed")
+        ,
+            ( UnservedToolchain (Toolchain "ghc-9.12.4" "3.18.2.0")
+            , "infector: can't load the compiler plugin: the bundled plugin requires ghc-9.14.1 with cabal-install 3.16.1.0 or ghc-9.14.2 with cabal-install 3.18.2.0, but the campaign found ghc-9.12.4 with cabal-install 3.18.2.0"
+            )
         , (CabalDidNotStart, "infector: cabal didn't start")
         , (BuildFailedWithStatus 1, "infector: the build failed with status 1")
         , (CabalKilledBy 9, "infector: cabal died of signal 9")

@@ -1199,6 +1199,17 @@ The entries live under the user cache directory, `$XDG_CACHE_HOME/infector`, whi
 An advisory lock from the operating system serializes the construction of an entry.
 The plugin depends only on GHC boot packages, so the build needs no store entry and no package index.
 
+Before it builds the bundled plugin, the CLI reads the compiler's path and id, its binary interface tag, and the version of cabal-install from `cabal path`.
+The bundled plugin serves GHC 9.14.1 with cabal-install 3.16.1.0.
+It also serves GHC 9.14.2 with cabal-install 3.18.2.0.
+One definition, `servedToolchains` of `Infector.Core.CampaignFailure`, lists those pairs for the check and for its failure.
+Under any other pair, the campaign stops with status 4 before cabal builds anything.
+Its line names each pair that the plugin serves and the compiler id and the cabal-install version that cabal reported.
+Both reported values go through `inertText`, as other text from outside infector does.
+The check comes before the tag, so a cabal-install that reports no tag, such as 3.14, gets the same line.
+A served pair without a tag also stops with status 4, since the tag keys the cache entry.
+With `--plugin-package-db` and `--plugin-unit-id`, the campaign skips the check.
+
 Experiment 3 showed that those dependencies alone don't keep cabal off the network.
 With the normal cabal directory, `--active-repositories=:none` and `--offline` built the plugin with the network blocked.
 With an empty `CABAL_DIR`, the build failed, because cabal first tried to download the root metadata of every configured secure repository.
@@ -1396,11 +1407,12 @@ No constructor holds a value of the environment.
 Seven constructors hold text from the file system.
 That text is the markers' lines, the messages of Cabal-syntax, the plugin's detail, or the JSON parser's message about the plan.
 It can also be a name in a trace directory or in the capture directory.
+One more holds the compiler id and the cabal-install version that `cabal path` printed.
 Further failures name a plan that doesn't decode, a session that the protocol refuses, an environment without variables, and a run directory that already exists.
 Others name a signal that ended cabal, a path that isn't Unicode or isn't absolute, and an answer of another count than 16 random bytes.
 Others name a file that the interpreter can't read or can't write, and a suite that didn't start from its executable.
 Each failure renders from `infector: ` on and names what failed and which file, suite, or mutant it concerns.
-Every embedded path, source path, suite id, name, marker's line, and detail goes through the one function `inertText` of `Infector.Core.InertText`.
+Every embedded path, source path, suite id, name, marker's line, compiler id, version, and detail goes through the one function `inertText` of `Infector.Core.InertText`.
 It replaces each character of Unicode's general categories Cc, Cf, Zl, Zp, Cs, Co, or Cn by an escape that names its code point, such as `<U+0009>` for a tab.
 A field that holds one line by nature, a path, a name, a suite id, or a marker's line, escapes its line feeds like the other characters.
 No embedded text can thus forge a line.

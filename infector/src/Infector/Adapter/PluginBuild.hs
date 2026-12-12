@@ -4,7 +4,7 @@ module Infector.Adapter.PluginBuild (readProjectCompiler, provisionPlugin, regis
 
 import Control.Exception (mask, onException, tryJust)
 import Control.Monad (filterM, forM_, guard)
-import Data.Aeson (eitherDecodeStrict, withObject, (.:))
+import Data.Aeson (eitherDecodeStrict, withObject, (.:), (.:?))
 import Data.Aeson.Types (Parser, Value, parseEither)
 import Data.ByteString qualified as ByteString
 import Data.Text (Text)
@@ -18,6 +18,7 @@ import Distribution.Types.Version (Version)
 import GHC.IO.Handle.Lock (LockMode (ExclusiveLock), hLock)
 import Infector.BundledPlugin (bundledPluginBuild, pluginSources)
 import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan)
+import Infector.Core.CampaignFailure (Toolchain (Toolchain))
 import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
 import Infector.Core.Workspace (buildDirectory)
@@ -96,12 +97,8 @@ provisionPlugin compiler abi = do
 compilerInfo :: Value -> Parser ProjectCompiler
 compilerInfo = withObject "cabal path" $ \info -> do
     compiler <- info .: "compiler"
-    version <- compiler .: "id" :: Parser Text
-    cabalVersion <- info .: "cabal-version" :: Parser Text
-    path <- compiler .: "path"
-    let supported = (version, cabalVersion) `elem` [("ghc-9.14.1", "3.16.1.0"), ("ghc-9.14.2", "3.18.2.0")]
-    abi <- if supported then Just <$> compiler .: "abi-tag" else pure Nothing
-    pure (ProjectCompiler path abi)
+    toolchain <- Toolchain <$> compiler .: "id" <*> info .: "cabal-version"
+    ProjectCompiler <$> compiler .: "path" <*> pure toolchain <*> compiler .:? "abi-tag"
 
 buildPlugin :: FilePath -> FilePath -> IO (Either Text PluginLocation)
 buildPlugin compiler directory = do
