@@ -17,7 +17,7 @@ eval "$(mise env -s bash)"
 ```
 
 To try a change with the CLI, install it from the checkout.
-With GHC 9.14.1, 9.12.4, or 9.12.1, add the project file of that release to the command, such as `--project-file=cabal.project.ghc-9.12.4`.
+With GHC 9.14.1, 9.12.4, 9.12.1, 9.10.3, or 9.10.1, add the project file of that release to the command, such as `--project-file=cabal.project.ghc-9.12.4`.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -52,6 +52,9 @@ Run `mise run test:compatibility-ghc-9.12` to build the CLI with GHC 9.12.4 and 
 The task then runs campaigns through that build and through a build with GHC 9.12.1, cabal-install 3.16.1.0, and `cabal.project.ghc-9.12.1.freeze`.
 Run `mise run test:distribution-ghc-9.12` to install the CLI from its source archive with GHC 9.12.4 and run a campaign with it.
 Run `mise run test:plugin-ghc-9.10` to run the plugin's suites with GHC 9.10.3, cabal-install 3.18.2.0, and `cabal.project.ghc-9.10.3.freeze`.
+Run `mise run test:compatibility-ghc-9.10` to build the CLI with GHC 9.10.3 and run its unit and contract suites.
+The task then runs campaigns through that build and through a build with GHC 9.10.1, cabal-install 3.16.1.0, and `cabal.project.ghc-9.10.1.freeze`.
+Run `mise run test:distribution-ghc-9.10` to install the CLI from its source archive with GHC 9.10.3 and run a campaign with it.
 
 ## Prepare a GitHub release
 

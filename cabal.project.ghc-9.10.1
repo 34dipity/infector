@@ -1,0 +1,6 @@
+-- The first release of GHC 9.10 builds the packages of the project of GHC 9.10.3 with its own boot packages.
+import: cabal.project.ghc-9.10.3
+
+-- The suites of the plugin require hpc 0.7.0.2, and the ghc library of GHC 9.10.1 links hpc 0.7.0.1.
+package infector-plugin
+  tests: False

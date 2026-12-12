@@ -108,6 +108,8 @@ run = [
   { task = "test:compatibility-ghc-9.12" },
   { task = "test:distribution-ghc-9.12" },
   { task = "test:plugin-ghc-9.10" },
+  { task = "test:compatibility-ghc-9.10" },
+  { task = "test:distribution-ghc-9.10" },
 ]
 
 [tasks."test:report-schema"]
@@ -183,6 +185,31 @@ set -eu
 cabal build -v0 infector-policy:exe:check-distribution
 suite=$(cabal list-bin -v0 infector-policy:exe:check-distribution)
 mise x ghc@ref:9.12.4 cabal@3.18.2.0 -- "$suite" -p '/the CLI archive alone/'
+'''
+
+[tasks."test:compatibility-ghc-9.10"]
+description = "Build the CLI with GHC 9.10.3 and 9.10.1, run its unit and contract suites, and run campaigns through each build"
+run = [
+  "mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- cabal build --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 infector",
+  """mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- cabal test \\
+  --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 \\
+  infector:test:infector-test infector:test:infector-contract-test""",
+  # The bundled plugin case builds the plugin offline, and the proof cases pin statuses that rest on certificates.
+  """mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- cabal test \\
+  --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 infector:test:infector-e2e \\
+  --test-option=-p --test-option='/builds the bundled plugin without configuration/ || /Boolean campaign/'""",
+  """mise x ghc@ref:9.10.1 cabal@3.16.1.0 -- cabal test \\
+  --project-file=cabal.project.ghc-9.10.1 --builddir=dist-newstyle/ghc-9.10.1 infector:test:infector-e2e \\
+  --test-option=-p --test-option='/builds the bundled plugin without configuration/ || /Boolean campaign/'""",
+]
+
+[tasks."test:distribution-ghc-9.10"]
+description = "Install the CLI from its source archive with GHC 9.10.3 and run a campaign with it"
+run = '''
+set -eu
+cabal build -v0 infector-policy:exe:check-distribution
+suite=$(cabal list-bin -v0 infector-policy:exe:check-distribution)
+mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- "$suite" -p '/the CLI archive alone/'
 '''
 
 [tasks.advisories]

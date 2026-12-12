@@ -2,7 +2,7 @@ name = "infector"
 summary = "Find changes to Haskell code that your Cabal tests miss"
 documentation_index = true
 install = '''
-# On Linux or macOS, use a release of GHC 9.12 or 9.14 with cabal-install 3.16.1.0 or a later release of 3.16 or 3.18.
+# On Linux or macOS, use a release of GHC 9.10, 9.12, or 9.14 with cabal-install 3.16.1.0 or a later release of 3.16 or 3.18.
 cabal update
 mkdir -p "$HOME/.local/bin"
 cabal install infector --installdir="$HOME/.local/bin" --install-method=copy

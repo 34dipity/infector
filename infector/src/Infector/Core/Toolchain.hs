@@ -57,7 +57,7 @@ data ServedToolchains = ServedToolchains
 The cache of the plugin needs the binary interface tag, which @cabal path@ of cabal-install 3.16.0.0 doesn't report.
 -}
 servedToolchains :: ServedToolchains
-servedToolchains = ServedToolchains (Release (Series 9 12) [] :| [Release (Series 9 14) []]) (Release (Series 3 16) [1, 0] :| [Release (Series 3 18) []])
+servedToolchains = ServedToolchains (Release (Series 9 10) [] :| [Release (Series 9 12) [], Release (Series 9 14) []]) (Release (Series 3 16) [1, 0] :| [Release (Series 3 18) []])
 
 {- | The GHC release that a compiler id names.
 The id, such as @ghc-9.12.4@, is @ghc-@ followed by a version of exactly three components.

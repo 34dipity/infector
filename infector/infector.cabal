@@ -20,7 +20,7 @@ license-files:
   LICENSE-MIT
 
 build-type: Simple
-tested-with: ghc ==9.12.1 || ==9.12.4 || ==9.14.1 || ==9.14.2
+tested-with: ghc ==9.10.1 || ==9.10.3 || ==9.12.1 || ==9.12.4 || ==9.14.1 || ==9.14.2
 extra-doc-files:
   CHANGELOG.md
   docs/README.md
@@ -70,7 +70,7 @@ source-repository this
 
 common language
   default-language: GHC2021
-  build-depends: base ^>=4.21 || ^>=4.22
+  build-depends: base ^>=4.20 || ^>=4.21 || ^>=4.22
 
 flag maintainer-tools
   description: Build the upstream acceptance and compile budget executables
@@ -139,16 +139,16 @@ library
 
   build-depends:
     aeson ^>=2.3.3,
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     Cabal-syntax ^>=3.16,
     containers ^>=0.7 || ^>=0.8,
-    directory ^>=1.3.9,
-    filepath ^>=1.5.4,
-    process ^>=1.6.25,
+    directory ^>=1.3.8.3,
+    filepath ^>=1.5.2,
+    process ^>=1.6.19,
     scientific ^>=0.3.10,
-    template-haskell ^>=2.23 || ^>=2.24,
+    template-haskell ^>=2.22 || ^>=2.23 || ^>=2.24,
     text ^>=2.1,
-    unix ^>=2.8.6,
+    unix ^>=2.8.5.1,
 
 executable infector
   import: language
@@ -160,8 +160,8 @@ executable infector
     -rtsopts=ignoreAll
 
   build-depends:
-    bytestring ^>=0.12.2,
-    filepath ^>=1.5.4,
+    bytestring ^>=0.12.1,
+    filepath ^>=1.5.2,
     infector,
 
 test-suite infector-test
@@ -226,7 +226,7 @@ test-suite infector-test
 
   build-depends:
     aeson ^>=2.3.3,
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
     hedgehog ^>=1.7,
     infector,
@@ -255,17 +255,17 @@ test-suite infector-contract-test
   ghc-options: -threaded
   build-depends:
     aeson ^>=2.3.3,
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
-    directory ^>=1.3.9,
-    filepath ^>=1.5.4,
+    directory ^>=1.3.8.3,
+    filepath ^>=1.5.2,
     infector,
-    process ^>=1.6.25,
+    process ^>=1.6.19,
     tasty ^>=1.5.5,
     tasty-hunit ^>=0.10.2,
     temporary ^>=1.3,
     text ^>=2.1,
-    unix ^>=2.8.6,
+    unix ^>=2.8.5.1,
 
   build-tool-depends: infector:infector
 
@@ -295,11 +295,11 @@ test-suite infector-e2e
   -- x-release-please-end
   build-depends:
     aeson ^>=2.3.3,
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
-    directory ^>=1.3.9,
-    filepath ^>=1.5.4,
-    process ^>=1.6.25,
+    directory ^>=1.3.8.3,
+    filepath ^>=1.5.2,
+    process ^>=1.6.19,
     tasty ^>=1.5.5,
     tasty-hunit ^>=0.10.2,
     temporary ^>=1.3,
@@ -313,12 +313,12 @@ executable compile-budget
   hs-source-dirs: test/compile-budget
   main-is: Main.hs
   build-depends:
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
-    directory ^>=1.3.9,
-    filepath ^>=1.5.4,
+    directory ^>=1.3.8.3,
+    filepath ^>=1.5.2,
     infector,
-    process ^>=1.6.25,
+    process ^>=1.6.19,
     temporary ^>=1.3,
     text ^>=2.1,
 
@@ -336,12 +336,12 @@ executable upstream-acceptance
 
   build-depends:
     aeson ^>=2.3.3,
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
-    directory ^>=1.3.9,
-    filepath ^>=1.5.4,
+    directory ^>=1.3.8.3,
+    filepath ^>=1.5.2,
     infector,
-    process ^>=1.6.25,
+    process ^>=1.6.19,
     temporary ^>=1.3,
     text ^>=2.1,
 

@@ -15,7 +15,7 @@ The CLI reads cabal-install's plan and package databases, which an unverified se
 
 The CLI serves a toolchain when its GHC series and its cabal-install series are both verified.
 Any combination and any patch release of those series qualify, except cabal-install 3.16.0.0, whose `cabal path` reports no binary interface tag.
-The verified series are GHC 9.12 and 9.14 and cabal-install 3.16 and 3.18.
+The verified series are GHC 9.10, 9.12, and 9.14 and cabal-install 3.16 and 3.18.
 The refusal names the found versions and the served releases.
 
 ## Alternatives

@@ -70,7 +70,7 @@ pipelineTests =
             [ testCase "takes the binary interface tag of each served toolchain, and refuses another toolchain before a missing tag" $ do
                 let served = Toolchain "ghc-9.14.2" "3.18.2.0"
                     olderCabal = Toolchain "ghc-9.12.4" "3.14.2.0"
-                    olderGhc = Toolchain "ghc-9.10.3" "3.18.2.0"
+                    olderGhc = Toolchain "ghc-9.8.4" "3.18.2.0"
                     prerelease = Toolchain "ghc-9.14.0.20250819" "3.18.2.0"
                     firstCabal = Toolchain "ghc-9.14.2" "3.16.0.0"
                 map
@@ -80,8 +80,9 @@ pipelineTests =
                     , ProjectCompiler "/toolchain/ghc" firstCabal Nothing
                     , ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.12.4" "3.18.1.0") (Just "ghc-9.12.4-cccc")
                     , ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.12.1" "3.16.1.0") (Just "ghc-9.12.1-dddd")
+                    , ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.10.1" "3.16.1.0") (Just "ghc-9.10.1-gggg")
                     , ProjectCompiler "/toolchain/ghc" olderCabal Nothing
-                    , ProjectCompiler "/toolchain/ghc" olderGhc (Just "ghc-9.10.3-eeee")
+                    , ProjectCompiler "/toolchain/ghc" olderGhc (Just "ghc-9.8.4-eeee")
                     , ProjectCompiler "/toolchain/ghc" prerelease (Just "ghc-9.14.0.20250819-ffff")
                     , ProjectCompiler "/toolchain/ghc" served Nothing
                     ]
@@ -90,6 +91,7 @@ pipelineTests =
                         , Left (UnservedToolchain firstCabal)
                         , Right "ghc-9.12.4-cccc"
                         , Right "ghc-9.12.1-dddd"
+                        , Right "ghc-9.10.1-gggg"
                         , Left (UnservedToolchain olderCabal)
                         , Left (UnservedToolchain olderGhc)
                         , Left (UnservedToolchain prerelease)
