@@ -33,7 +33,7 @@ manifestTests :: Harness -> TestTree
 manifestTests harness =
     testGroup
         "manifest"
-        ([mutableModuleTest harness optimisation | optimisation <- [minBound .. maxBound]] <> [atomicWriteTest harness, unitIndependenceTest harness, excludedEvidenceTest harness, writtenIdentityTest harness, bignumImportEvidenceTest harness] <> concat [[booleanEvidenceTest harness optimisation, nestedEvidenceTest harness optimisation, nonstandardEvidenceTest harness optimisation] | optimisation <- [minBound .. maxBound]])
+        ([mutableModuleTest harness optimisation | optimisation <- [minBound .. maxBound]] <> [atomicWriteTest harness, unitIndependenceTest harness, excludedEvidenceTest harness, writtenIdentityTest harness, bignumImportEvidenceTest harness, integerComparisonEvidenceTest harness] <> concat [[booleanEvidenceTest harness optimisation, nestedEvidenceTest harness optimisation, nonstandardEvidenceTest harness optimisation] | optimisation <- [minBound .. maxBound]])
 
 nonstandardEvidenceTest :: Harness -> Optimisation -> TestTree
 nonstandardEvidenceTest harness optimisation =
@@ -132,6 +132,20 @@ bignumImportEvidenceTest harness = testCase "keeps Boolean proofs over an import
     interface <- interfaceOf result "Logic"
     bytes <- Char8.readFile (interface <> manifestSuffix)
     assertBool "retains the proof of the connective mutation" (Char8.isInfixOf "\"replacement\": \"|00\"" bytes)
+
+{- | A comparison of two @Integer@ values gets the proof of its boundary mutation.
+GHC 9.12 defines the @Eq@ and @Ord@ instances of @Integer@ in @ghc-bignum@, and GHC 9.14 defines them in @ghc-internal@.
+-}
+integerComparisonEvidenceTest :: Harness -> TestTree
+integerComparisonEvidenceTest harness = testCase "certifies the boundary of an Integer comparison" . withWorkspace $ \workspace -> do
+    let path = workspaceRoot workspace </> "Limits.hs"
+    Char8.writeFile path "module Limits where\nboundary :: Integer -> Bool\nboundary x = x + x < 1\n"
+    session <- writeSessionFile workspace (workspaceRoot workspace) [path]
+    result <- compile harness (withPlugin workspace O1 [sessionPath session] [path])
+    assertCompiled result
+    interface <- interfaceOf result "Limits"
+    bytes <- Char8.readFile (interface <> manifestSuffix)
+    assertBool "proves that an odd bound admits no Integer between the two comparisons" (Char8.isInfixOf "\"replacement\": \"#l+xx[1]\"" bytes)
 
 excludedEvidenceTest :: Harness -> TestTree
 excludedEvidenceTest harness =
