@@ -5,6 +5,7 @@ module WorkspaceTests (workspaceTests) where
 
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
+import Data.Foldable (for_)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -16,33 +17,37 @@ import Hedgehog (Gen, PropertyT, cover, evalEither, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.CaptureProtocol (RunId (RunId))
-import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation, runEnding), Witness (Unwitnessed, Witnessed))
 import Infector.Core.Workspace (
     BaselineOutputPaths (BaselineOutputPaths),
     CampaignInput (SourcesInput, ToolInput),
     CampaignInputs,
     JournalLine (JournalEntry, MalformedLine, UnknownFormat),
-    JournalRecord (JournalRecord, recordExecutable, recordInputs, recordMutant, recordObservation, recordRun, recordSuite),
-    JournalReuse (JournalReuse),
+    JournalRecord (JournalRecord, recordExecutable, recordInputs, recordMicroseconds, recordMutant, recordObservation, recordRun, recordSuite),
+    JournalReuse (JournalReuse, journalReused),
     MutantRunPaths (MutantRunPaths),
     baselineOutputPaths,
     baselineTraceDirectory,
     buildDirectory,
     campaignInputs,
     captureDirectory,
+    completeLines,
     decodeJournal,
     earlierRuns,
     encodeJournalRecord,
     gitignoreContent,
     gitignorePath,
+    holdsUnder,
     isManifestFile,
     journalPath,
     journalReuse,
     journalRunPaths,
+    keptRecords,
     manifestDirectory,
     mutantRunPaths,
     numberedSuites,
     planPath,
+    recordedMicroseconds,
     runDirectory,
     runsDirectory,
     sessionFilePath,
@@ -91,15 +96,18 @@ workspaceTests =
                 record <- sampleRecord
                 (journalPath root, journalRunPaths root record)
                     @?= ("/work/layout/dist-infector/infector/journal.jsonl", MutantRunPaths "/work/layout/dist-infector/infector/runs/fedcba9876543210/mutants/0123456789abcdef/2/trace" "/work/layout/dist-infector/infector/runs/fedcba9876543210/mutants/0123456789abcdef/2/stdout" "/work/layout/dist-infector/infector/runs/fedcba9876543210/mutants/0123456789abcdef/2/stderr")
-            , testCase "encodes a record as one line of JSON with its format number, its pair, its executable, its inputs, its run, and its observation" $ do
+            , testCase "encodes a record as one line of JSON with its format number, its pair, its executable, its inputs, its run, its observation, and its time" $ do
                 record <- sampleRecord
                 encodeJournalRecord record @?= sampleLine
             , testProperty "decodes each record that it encodes, each on a line of its own, whatever the suite's id holds" (property roundTrip)
-            , testProperty "takes an incomplete last line as absent and keeps every complete record before it" (property tornTail)
+            , testProperty "takes an incomplete last line as absent, keeps every complete record before it, and cuts off exactly that line" (property tornTail)
             , testCase "decodes a line of another format number and each line that holds no record of this format as its own outcome" malformedLines
             , testCase "reuses the newest record of a pair whose inputs, executable, and run hold, and keeps it alone in the journal" newestRecord
             , testCase "names the inputs in which the newest record differs, and with equal inputs each suite whose newest record has another executable" changes
             , testCase "keeps the requested mutant's records and reuses none of them" requestedMutant
+            , testCase "reuses a record of a run that ended while its time is within the deadline, and of one that timed out while its deadline is at least as long" deadlineBoundary
+            , testCase "records a run's time rounded up to whole microseconds, and the deadline of a run that timed out" recordedTimes
+            , testCase "keeps a record of a suite whose executable the campaign couldn't read, and takes none" unreadableExecutable
             , testProperty "reuses the same records of distinct pairs in any order of the journal" (property anyOrder)
             ]
         ]
@@ -151,17 +159,17 @@ literalDigests = do
     digests <- traverse (\input -> (input,) <$> digestOfDigits (Text.justifyRight 16 '0' (Text.pack (show (fromEnum input + 1))))) [minBound .. maxBound]
     pure (\input -> fromMaybe (digestOf "") (lookup input digests))
 
--- | The record of the killed run of mutant @0123456789abcdef@ in the suite with the number 2 of run @fedcba9876543210@.
+-- | The record of the killed run of mutant @0123456789abcdef@ in the suite with the number 2 of run @fedcba9876543210@, which took 1234567 microseconds.
 sampleRecord :: IO JournalRecord
 sampleRecord = do
     mutant <- mutantOfDigits "0123456789abcdef"
     executable <- digestOfDigits "1111111111111111"
     inputs <- campaignInputs <$> literalDigests
     run <- RunId <$> digestOfDigits "fedcba9876543210"
-    pure (JournalRecord mutant "layout:test:layout-test" executable inputs run 2 (RunObservation Failed Witnessed))
+    pure (JournalRecord mutant "layout:test:layout-test" executable inputs run 2 (RunObservation Failed Witnessed) 1234567)
 
 sampleLine :: ByteString.ByteString
-sampleLine = "{\"format\":1,\"mutant\":\"0123456789abcdef\",\"suite\":\"layout:test:layout-test\",\"executable\":\"1111111111111111\",\"inputs\":{\"tool\":\"0000000000000001\",\"plugin\":\"0000000000000002\",\"compiler\":\"0000000000000003\",\"units\":\"0000000000000004\",\"manifests\":\"0000000000000005\",\"sources\":\"0000000000000006\",\"environment\":\"0000000000000007\"},\"run\":\"fedcba9876543210\",\"number\":2,\"ending\":\"failed\",\"witness\":\"witnessed\"}\n"
+sampleLine = "{\"format\":1,\"mutant\":\"0123456789abcdef\",\"suite\":\"layout:test:layout-test\",\"executable\":\"1111111111111111\",\"inputs\":{\"tool\":\"0000000000000001\",\"plugin\":\"0000000000000002\",\"compiler\":\"0000000000000003\",\"units\":\"0000000000000004\",\"manifests\":\"0000000000000005\",\"sources\":\"0000000000000006\",\"environment\":\"0000000000000007\"},\"run\":\"fedcba9876543210\",\"number\":2,\"ending\":\"failed\",\"witness\":\"witnessed\",\"elapsed-microseconds\":1234567}\n"
 
 genDigest :: Gen Digest
 genDigest = digestOf <$> Gen.bytes (Range.linear 0 8)
@@ -183,6 +191,7 @@ genRecord = do
         <*> (RunId <$> genDigest)
         <*> Gen.int (Range.linear 1 40)
         <*> (RunObservation <$> Gen.enumBounded <*> Gen.enumBounded)
+        <*> Gen.int (Range.linear 0 maxBound)
 
 roundTrip :: PropertyT IO ()
 roundTrip = do
@@ -197,7 +206,9 @@ tornTail = do
     torn <- forAll genRecord
     let line = encodeJournalRecord torn
     cut <- forAll (Gen.int (Range.linear 0 (ByteString.length line - 1)))
-    decodeJournal (foldMap encodeJournalRecord records <> ByteString.take cut line) === map JournalEntry records
+    let complete = foldMap encodeJournalRecord records
+    decodeJournal (complete <> ByteString.take cut line) === map JournalEntry records
+    completeLines (complete <> ByteString.take cut line) === complete
 
 -- | The sample line with one change of its text.
 changed :: Text -> Text -> ByteString.ByteString
@@ -222,6 +233,15 @@ malformedLines = do
             , (changed ",\"environment\":\"0000000000000007\"" "", MalformedLine)
             , (changed ",\"witness\":\"witnessed\"" ",\"witness\":\"witnessed\",\"extra\":1", MalformedLine)
             , (changed ",\"witness\":\"witnessed\"" "", MalformedLine)
+            , (changed ",\"elapsed-microseconds\":1234567" "", MalformedLine)
+            , (changed "\"elapsed-microseconds\":1234567" "\"elapsed-microseconds\":-1", MalformedLine)
+            , (changed "\"elapsed-microseconds\":1234567" "\"elapsed-microseconds\":1.5", MalformedLine)
+            , (changed "\"elapsed-microseconds\"" "\"deadline-microseconds\"", MalformedLine)
+            , (changed "\"elapsed-microseconds\":1234567" "\"elapsed-microseconds\":1234567,\"deadline-microseconds\":1234567", MalformedLine)
+            , (changed "\"ending\":\"failed\"" "\"ending\":\"timed-out\"", MalformedLine)
+            , (changed "\"ending\":\"failed\"" "\"ending\":\"passed\"", JournalEntry record{recordObservation = RunObservation Passed Witnessed})
+            , (changed "\"ending\":\"failed\"" "\"ending\":\"exceeded-output-limit\"", JournalEntry record{recordObservation = RunObservation ExceededOutputLimit Witnessed})
+            , (changed "\"ending\":\"failed\",\"witness\":\"witnessed\",\"elapsed-microseconds\"" "\"ending\":\"timed-out\",\"witness\":\"witnessed\",\"deadline-microseconds\"", JournalEntry record{recordObservation = RunObservation TimedOut Witnessed})
             ]
     [decodeJournal bytes | (bytes, _) <- outcomes] @?= [[outcome] | (_, outcome) <- outcomes]
     decodeJournal (sampleLine <> "not json\n" <> changed "\"format\":1" "\"format\":7" <> sampleLine) @?= [JournalEntry record, MalformedLine, UnknownFormat 7, JournalEntry record]
@@ -248,18 +268,35 @@ sixRecords = do
         , record{recordInputs = otherInputs}
         )
 
--- | The campaign's view: the sample's inputs, the suite's executable, and the two present runs.
+-- | The present runs of the six records' campaign.
+presentRuns :: IO (Set.Set RunId)
+presentRuns = Set.fromList . map RunId <$> traverse digestOfDigits ["0000000000000aaa", "fedcba9876543210"]
+
+-- | The campaign's view: the sample's inputs, the suite's executable, a deadline of 2 seconds, which holds the sample, and the two present runs.
 reuseOf :: Maybe MutantId -> [JournalRecord] -> IO JournalReuse
 reuseOf requested records = do
     record <- sampleRecord
-    present <- traverse digestOfDigits ["0000000000000aaa", "fedcba9876543210"]
-    pure (journalReuse (recordInputs record) (Map.singleton (recordSuite record) (recordExecutable record)) (Set.fromList (map RunId present)) requested records)
+    present <- presentRuns
+    pure (journalReuse (recordInputs record) (Map.singleton (recordSuite record) (Just (recordExecutable record))) (Map.singleton (recordSuite record) 2000000) present requested records)
+
+-- | The records that the journal keeps for the campaign of 'reuseOf'.
+keptOf :: [JournalRecord] -> IO [JournalRecord]
+keptOf records = do
+    record <- sampleRecord
+    present <- presentRuns
+    pure (keptRecords (recordInputs record) (Map.singleton (recordSuite record) (Just (recordExecutable record))) present records)
+
+-- | The reused records of these by their pairs.
+byPairs :: [JournalRecord] -> Map.Map (MutantId, Text) JournalRecord
+byPairs records = Map.fromList [((recordMutant record, recordSuite record), record) | record <- records]
 
 newestRecord :: Assertion
 newestRecord = do
     (older, newer, absentRun, otherExecutable, goneSuite, _) <- sixRecords
-    reuse <- reuseOf Nothing [older, absentRun, newer, otherExecutable, goneSuite]
-    reuse @?= JournalReuse [newer] (Map.singleton (recordMutant newer, recordSuite newer) newer) [] [recordSuite newer]
+    let records = [older, absentRun, newer, otherExecutable, goneSuite]
+    reuse <- reuseOf Nothing records
+    kept <- keptOf records
+    (kept, reuse) @?= ([newer], JournalReuse (byPairs [newer]) [] [recordSuite newer])
 
 changes :: Assertion
 changes = do
@@ -268,33 +305,79 @@ changes = do
     afterOtherExecutable <- reuseOf Nothing [otherInputs, older, otherExecutable]
     afterGoneSuite <- reuseOf Nothing [newer, goneSuite]
     empty <- reuseOf Nothing []
-    afterOtherInputs @?= JournalReuse [newer] (Map.singleton (recordMutant newer, recordSuite newer) newer) [ToolInput, SourcesInput] []
-    afterOtherExecutable @?= JournalReuse [older] (Map.singleton (recordMutant older, recordSuite older) older) [] [recordSuite older]
-    afterGoneSuite @?= JournalReuse [newer] (Map.singleton (recordMutant newer, recordSuite newer) newer) [] []
-    empty @?= JournalReuse [] Map.empty [] []
+    afterOtherInputs @?= JournalReuse (byPairs [newer]) [ToolInput, SourcesInput] []
+    afterOtherExecutable @?= JournalReuse (byPairs [older]) [] [recordSuite older]
+    afterGoneSuite @?= JournalReuse (byPairs [newer]) [] []
+    empty @?= JournalReuse Map.empty [] []
 
 requestedMutant :: Assertion
 requestedMutant = do
     (older, newer, _, _, _, _) <- sixRecords
     reuse <- reuseOf (Just (recordMutant older)) [older, newer]
-    reuse @?= JournalReuse [newer] Map.empty [] []
+    kept <- keptOf [older, newer]
+    (kept, reuse) @?= ([newer], JournalReuse Map.empty [] [])
+
+{- | The sample record as one of each ending with this many microseconds, each kept, under the deadline of 'reuseOf'.
+A run that ended holds while its time is within the deadline, and a run that timed out while its deadline is at least the campaign's, both at equality.
+-}
+deadlineBoundary :: Assertion
+deadlineBoundary = do
+    record <- sampleRecord
+    let deadline :: Int
+        deadline = 2000000
+        endings = [Passed, Failed, ExceededOutputLimit, TimedOut]
+        records = [record{recordObservation = RunObservation ending Witnessed, recordMicroseconds = deadline + offset} | ending <- endings, offset <- [-1, 0, 1]]
+    [(runEnding (recordObservation one), recordMicroseconds one - deadline, holdsUnder deadline one) | one <- records]
+        @?= [(ending, offset, if ending == TimedOut then offset >= 0 else offset <= 0) | ending <- endings, offset <- [-1, 0, 1]]
+    for_ records $ \one -> do
+        reuse <- reuseOf Nothing [one]
+        kept <- keptOf [one]
+        (recordObservation one, recordMicroseconds one, kept, journalReused reuse) @?= (recordObservation one, recordMicroseconds one, [one], if holdsUnder deadline one then byPairs [one] else Map.empty)
+
+{- | The microseconds of a record of a run under a deadline of 5 seconds.
+A run that ended keeps its nanoseconds rounded up to whole microseconds, so a time of the deadline and one nanosecond exceeds the deadline.
+A run that timed out keeps the deadline.
+-}
+recordedTimes :: Assertion
+recordedTimes =
+    [recordedMicroseconds 5000000 elapsed ending | ending <- [Passed, Failed, ExceededOutputLimit, TimedOut], elapsed <- [0, 1, 999, 1000, 1001, 5000000000, 5000000001, 9000000000]]
+        @?= concat (replicate 3 [0, 1, 1, 1, 2, 5000000, 5000001, 9000000]) <> replicate 8 5000000
+
+{- | The sample record when the campaign couldn't read its suite's executable, and when the campaign lacks its suite.
+The journal keeps it in the first case, since nothing shows that the executable changed, and the campaign takes it in neither, and names no changed suite.
+-}
+unreadableExecutable :: Assertion
+unreadableExecutable = do
+    record <- sampleRecord
+    present <- presentRuns
+    let suite = recordSuite record
+        deadlines :: Map.Map Text Int
+        deadlines = Map.singleton suite 2000000
+    [ (keptRecords (recordInputs record) executables present [record], journalReuse (recordInputs record) executables deadlines present Nothing [record])
+      | executables <- [Map.singleton suite Nothing, Map.empty]
+      ]
+        @?= [([record], JournalReuse Map.empty [] []), ([], JournalReuse Map.empty [] [])]
 
 {- | Records of distinct pairs, each with the campaign's inputs, its suite's executable, and a present run, as a parallel scheduler could append them.
-Every order of them gives the same kept and reused records.
+Every suite has one deadline.
+Every order of them gives the same kept and reused records, and the reused ones are those that the deadline holds.
 -}
 anyOrder :: PropertyT IO ()
 anyOrder = do
     inputs <- forAll genInputs
     records <- forAll (Gen.list (Range.linear 0 6) genRecord)
+    deadline <- forAll (Gen.int (Range.linear 0 maxBound))
     let byPair = Map.fromList [((recordMutant record, recordSuite record), record{recordInputs = inputs}) | record <- records]
         matching = Map.elems byPair
-        executables = Map.fromList [(recordSuite record, recordExecutable record) | record <- matching]
+        executables = Map.fromList [(recordSuite record, Just (recordExecutable record)) | record <- matching]
+        deadlines = deadline <$ executables
         present = Set.fromList (map recordRun matching)
-        consistent = [record | record <- matching, Map.lookup (recordSuite record) executables == Just (recordExecutable record)]
+        consistent = [record | record <- matching, Map.lookup (recordSuite record) executables == Just (Just (recordExecutable record))]
+        keptAndReused :: [JournalRecord] -> ([String], Map.Map (MutantId, Text) JournalRecord)
+        keptAndReused journal = (sort (map show (keptRecords inputs executables present journal)), journalReused (journalReuse inputs executables deadlines present Nothing journal))
     shuffled <- forAll (Gen.shuffle consistent)
     cover 10 "two records or more" (length consistent >= 2)
-    keptAndReused (journalReuse inputs executables present Nothing shuffled) === keptAndReused (journalReuse inputs executables present Nothing consistent)
-    keptAndReused (journalReuse inputs executables present Nothing consistent) === (sort (map show consistent), Map.fromList [((recordMutant record, recordSuite record), record) | record <- consistent])
-  where
-    keptAndReused :: JournalReuse -> ([String], Map.Map (MutantId, Text) JournalRecord)
-    keptAndReused (JournalReuse kept reused _ _) = (sort (map show kept), reused)
+    cover 10 "a record that the deadline holds" (any (holdsUnder deadline) consistent)
+    cover 10 "a record that the deadline doesn't hold" (not (all (holdsUnder deadline) consistent))
+    keptAndReused shuffled === keptAndReused consistent
+    keptAndReused consistent === (sort (map show consistent), byPairs (filter (holdsUnder deadline) consistent))

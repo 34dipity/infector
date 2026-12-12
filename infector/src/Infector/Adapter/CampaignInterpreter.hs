@@ -61,6 +61,7 @@ import Infector.Core.CampaignProgram (
         AppendDurably,
         CanonicalPath,
         CanonicalWorkingDirectory,
+        DirectoriesIn,
         DirectoryEntries,
         EnvironmentEntries,
         ExecutablePath,
@@ -81,15 +82,18 @@ import Infector.Core.CampaignProgram (
         RegularFilesIn,
         RegularFilesInSubtrees,
         RemoveRuns,
+        RemoveTemporary,
         ResolveGitCommit,
         ResolveReportDestination,
         RunCabal,
         RunSuite,
         RunWithDeadline,
         WriteFileAtomically,
+        WriteFileDurably,
         WriteProgress
     ),
     abortLine,
+    temporaryPath,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
@@ -106,7 +110,7 @@ import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, openBina
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Directory (closeDirStream, openDirStream)
 import System.Posix.Files (FileStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, isRegularFile)
-import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (append, cloexec, creat), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, openFd, setFdOption)
+import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (append, cloexec, creat, exclusive, nofollow), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, openFd, setFdOption)
 import System.Posix.IO.ByteString qualified as ByteStringIO
 import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Posix.Temp (mkdtemp)
@@ -141,12 +145,15 @@ performWith inspect step = case step of
     MakeNewDirectory directory continue -> answered (continue <$> newDirectory directory)
     RemoveRuns directory runs next -> answered (next <$ removeRuns directory runs)
     WriteFileAtomically path bytes continue -> answered (continue <$> writeAtomically path bytes)
+    WriteFileDurably path bytes continue -> answered (continue <$> writeDurably path bytes)
+    RemoveTemporary path next -> answered (next <$ (requireDirectory (takeDirectory path) >> removeEntry (temporaryPath path)))
     AppendDurably path bytes continue -> answered (continue <$> appendDurably path bytes)
     ProvisionPlugin compiler abi continue -> answered (continue <$> provisionPlugin compiler abi)
     ReadProjectCompiler root continue -> answered (continue <$> readProjectCompiler root)
     RegisteredPluginLibrary root compiler location continue -> answered (continue <$> registeredPluginLibrary root compiler location)
     RunCabal arguments environment directory continue -> answered (continue <$> runCabal arguments environment directory)
     DirectoryEntries directory continue -> answered (continue <$> listDirectory directory)
+    DirectoriesIn directory continue -> answered (continue <$> directoriesIn directory)
     RegularFilesBelow directory continue -> answered (continue <$> regularFilesBelow directory)
     RegularFilesInSubtrees root directories continue -> answered (continue <$> regularFilesInSubtrees root directories)
     RefreshCabalRegistration root compiler unit directory next -> answered (next <$ refreshCabalRegistration root compiler unit directory)
@@ -458,20 +465,61 @@ writeAtomically path bytes =
                 (\(temporary, handle) -> ByteString.hPut handle bytes >> hClose handle >> renameFile temporary path)
             )
 
-{- | Appends the bytes at the file's end through a descriptor opened for appending, creating a missing file, syncs the file, and answers whether the append and the sync worked.
-A created file has the permissions of a plain creation under the umask, and the descriptor closes on exec and at the end.
-Every failure answers 'False'.
+{- | Writes the bytes to the temporary file that 'temporaryPath' names, syncs it, renames it over the target, syncs the target's directory, and answers whether every step worked.
+It first removes a temporary file that an earlier write left.
+It then creates the temporary file anew without following a symbolic link, with the permissions of a plain creation under the umask.
+The directory opens before the temporary file, so a directory that the process can't open leaves everything unchanged.
+A failure before the rename removes the temporary file and leaves the target unchanged, a target that names a directory included.
+A failed sync of the directory after the rename leaves the new bytes in place.
+-}
+writeDurably :: FilePath -> ByteString -> IO Bool
+writeDurably path bytes = either (\(_ :: IOException) -> False) (const True) <$> try write
+  where
+    temporary :: FilePath
+    temporary = temporaryPath path
+
+    write :: IO ()
+    write = do
+        removeEntry temporary
+        bracket (openFd (takeDirectory path) ReadOnly defaultFileFlags{cloexec = True}) closeFd $ \parent -> do
+            ( bracket (openFd temporary WriteOnly defaultFileFlags{creat = Just 0o666, exclusive = True, nofollow = True, cloexec = True}) closeFd (\descriptor -> writeAll descriptor bytes >> fileSynchronise descriptor)
+                    >> renameFile temporary path
+                )
+                `onException` removeEntry temporary
+            fileSynchronise parent
+
+{- | Appends the bytes at the file's end through a descriptor opened for appending, syncs the file, and answers whether the append and the sync worked.
+A missing file gets created with the permissions of a plain creation under the umask.
+The directory then gets synced after the file, so the new entry reaches the storage too.
+The directory opens before the creation, so a directory that the process can't open leaves no file behind.
+The open never follows a symbolic link at the path, so a link there answers 'False' and changes nothing, and the descriptors close on exec and at the end.
+Every failure answers 'False', where a failure in the middle of the write can leave a prefix of the bytes at the file's end.
 -}
 appendDurably :: FilePath -> ByteString -> IO Bool
-appendDurably path bytes =
-    either (\(_ :: IOException) -> False) (const True)
-        <$> try (bracket (openFd path WriteOnly defaultFileFlags{append = True, creat = Just 0o666, cloexec = True}) closeFd (\descriptor -> writeAll descriptor bytes >> fileSynchronise descriptor))
+appendDurably path bytes = either (\(_ :: IOException) -> False) (const True) <$> try appendSynced
   where
-    -- A write may take fewer bytes than it got, so the rest follows in another write.
-    writeAll :: Fd -> ByteString -> IO ()
-    writeAll descriptor remaining = unless (ByteString.null remaining) $ do
-        written <- ByteStringIO.fdWrite descriptor remaining
-        writeAll descriptor (ByteString.drop (fromIntegral written) remaining)
+    appendSynced :: IO ()
+    appendSynced = do
+        existing <- tryJust (guard . isDoesNotExistError) (getSymbolicLinkStatus path)
+        case existing of
+            Right _ -> appendTo defaultFileFlags
+            Left () -> bracket (openFd (takeDirectory path) ReadOnly defaultFileFlags{cloexec = True}) closeFd $ \parent ->
+                appendTo defaultFileFlags{creat = Just 0o666} >> fileSynchronise parent
+
+    appendTo :: OpenFileFlags -> IO ()
+    appendTo flags = bracket (openFd path WriteOnly flags{append = True, nofollow = True, cloexec = True}) closeFd (\descriptor -> writeAll descriptor bytes >> fileSynchronise descriptor)
+
+-- | Writes every byte through the descriptor, since a write may take fewer bytes than it got, so the rest follows in another write.
+writeAll :: Fd -> ByteString -> IO ()
+writeAll descriptor remaining = unless (ByteString.null remaining) $ do
+    written <- ByteStringIO.fdWrite descriptor remaining
+    writeAll descriptor (ByteString.drop (fromIntegral written) remaining)
+
+{- | The names of the entries directly in this directory whose own status is a directory's, so a symbolic link never counts.
+An entry that goes away during the listing counts as none, and a directory that the process can't list reaches the caller as a failure.
+-}
+directoriesIn :: FilePath -> IO [FilePath]
+directoriesIn directory = listDirectory directory >>= filterM (\name -> either (const False) isDirectory <$> tryJust (guard . isDoesNotExistError) (getSymbolicLinkStatus (directory </> name)))
 
 -- | Makes this one directory and answers 'True', or answers 'False' and changes nothing when any entry already exists at the path.
 newDirectory :: FilePath -> IO Bool

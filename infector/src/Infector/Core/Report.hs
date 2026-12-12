@@ -164,12 +164,14 @@ data CampaignProgress
       The time covers this process's runs alone, from before the first of them to the mutant's decision.
       -}
       MutantMeasured Int Int MutantStatus SourcePath SourceSpan MutantId Integer
-    | -- | The journal at this path, which the campaign couldn't read, so the campaign starts another.
+    | -- | The journal at this path, which the campaign couldn't read, so the campaign takes none of its records.
       JournalUnreadable FilePath
     | -- | The inputs in which the campaign differs from the journal's newest record, in the order of the inputs.
       InputsChanged [CampaignInput]
-    | -- | The suites whose executables differ from those that the journal's records with the campaign's inputs name.
-      SuitesChanged [Text]
+    | {- | The suites whose executables differ from those that the journal's records with the campaign's inputs name, and then the suites whose executables the campaign couldn't read.
+      The journal takes and gives no record of a run of a suite of the second kind.
+      -}
+      SuitesChanged [Text] [Text]
     | -- | The measured mutants that the journal's records decide without a run, of this many measured mutants.
       JournalDecided Int Int
     deriving stock (Eq, Show)
@@ -192,13 +194,17 @@ progressLine progress =
                 <> Text.intercalate ", " ((number measured <> " to measure") : [number count <> " " <> renderMutantStatus status | (count, status) <- [(unreached, NotReached), (equivalent, Equivalent)], count > 0])
         MutantMeasured position total status path site mutant elapsed ->
             "[" <> number position <> "/" <> number total <> "] " <> renderMutantStatus status <> " " <> inert (renderSourcePath path) <> ":" <> number (spanStartLine site) <> ":" <> number (spanStartColumn site) <> " " <> renderMutantId mutant <> " " <> seconds elapsed
-        JournalUnreadable path -> "can't read the journal " <> inertText EscapeLineFeeds path <> ", so this campaign starts another"
+        JournalUnreadable path -> "can't read the journal " <> inertText EscapeLineFeeds path <> ", so this campaign takes none of its records"
         InputsChanged inputs -> "these inputs changed since the journal: " <> Text.intercalate ", " (map inputName inputs)
-        SuitesChanged suites ->
-            (if length suites == 1 then "the executable of " else "the executables of ")
-                <> counted (length suites) "suite"
-                <> " changed since the journal: "
-                <> Text.intercalate ", " (map inert suites)
+        SuitesChanged changed unreadable ->
+            let named :: [(Text, Text)]
+                named = Map.toAscList (Map.fromList ([(suite, "") | suite <- changed] <> [(suite, " (can't be read)") | suite <- unreadable]))
+             in (if length named == 1 then "the executable of " else "the executables of ")
+                    <> counted (length named) "suite"
+                    <> " changed since the journal"
+                    <> (if null unreadable then "" else " or can't be read")
+                    <> ": "
+                    <> Text.intercalate ", " [inert suite <> remark | (suite, remark) <- named]
         JournalDecided decided measured -> "the journal decides " <> number decided <> " of the " <> counted measured "mutant" <> " to measure"
   where
     counted :: Int -> Text -> Text

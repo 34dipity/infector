@@ -11,6 +11,7 @@ import Infector.Core.CampaignProgram (
         AppendDurably,
         CanonicalPath,
         CanonicalWorkingDirectory,
+        DirectoriesIn,
         DirectoryEntries,
         EnvironmentEntries,
         ExecutablePath,
@@ -27,12 +28,15 @@ import Infector.Core.CampaignProgram (
         RegularFilesIn,
         RegularFilesInSubtrees,
         RemoveRuns,
+        RemoveTemporary,
         RunCabal,
         RunSuite,
         WriteFileAtomically,
+        WriteFileDurably,
         WriteProgress
     ),
     abortLine,
+    temporaryPath,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
@@ -47,6 +51,9 @@ campaignProgramTests =
         [ testCase "names a fixed line for every request, with its path through inert text" $ do
             run <- either (assertFailure . show) (pure . RunId) (parseDigest "0123456789abcdef")
             [abortLine step | (step, _) <- requests run] @?= [line | (_, line) <- requests run]
+        , testCase "places the temporary file of a durable write beside the file, its name between a full stop and .tmp" $
+            map temporaryPath ["/work/layout/dist-infector/infector/journal.jsonl", "journal.jsonl", "/journal.jsonl"]
+                @?= ["/work/layout/dist-infector/infector/.journal.jsonl.tmp", ".journal.jsonl.tmp", "/.journal.jsonl.tmp"]
         ]
   where
     -- One request of each kind, with the line that a failure outside its answer gives.
@@ -68,9 +75,12 @@ campaignProgramTests =
         , (MakeNewDirectory "/work/run" (const ()), "infector: can't make the directory /work/run")
         , (RemoveRuns "/work/runs" [run] (), "infector: can't remove the earlier runs in /work/runs")
         , (WriteFileAtomically "/work/report.json" "{}" (const ()), "infector: can't write the file /work/report.json")
+        , (WriteFileDurably "/work/journal.jsonl" "{}\n" (const ()), "infector: can't write the file /work/journal.jsonl")
+        , (RemoveTemporary "/work/journal.jsonl" (), "infector: can't remove the temporary file of /work/journal.jsonl")
         , (AppendDurably "/work/journal.jsonl" "{}\n" (const ()), "infector: can't append to the file /work/journal.jsonl")
         , (RunCabal ["test"] Map.empty "/work/layout" (const ()), "infector: can't run cabal")
         , (DirectoryEntries "/work/run/captures" (const ()), "infector: can't list /work/run/captures")
+        , (DirectoriesIn "/work/runs" (const ()), "infector: can't list the directories in /work/runs")
         , (RegularFilesBelow "/work/layout/dist-infector/build" (const ()), "infector: can't walk /work/layout/dist-infector/build")
         , (RegularFilesInSubtrees "/work/build" mempty (const ()), "infector: can't walk /work/build")
         , (RefreshCabalRegistration "/work/dist" "ghc" (UnitId "example") "/work/dist/build/example" (), "infector: can't refresh the Cabal registration for /work/dist/build/example")

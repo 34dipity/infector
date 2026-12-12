@@ -12,6 +12,7 @@ import Infector.Core.CampaignProgram (
     Step (
         AppendDurably,
         CanonicalPath,
+        DirectoriesIn,
         DirectoryEntries,
         ExistingRegularFiles,
         MakeDirectories,
@@ -23,8 +24,11 @@ import Infector.Core.CampaignProgram (
         RegularFilesIn,
         RegularFilesInSubtrees,
         RemoveRuns,
-        WriteFileAtomically
+        RemoveTemporary,
+        WriteFileAtomically,
+        WriteFileDurably
     ),
+    temporaryPath,
  )
 import InterpreterTree (abortsWithItsLine, answer, exactBytes, expectedBytes, expectedMode, namesIn, runNamed, superuser, withBase, withMode)
 import System.Directory (
@@ -70,6 +74,12 @@ interpreterFileTests =
             , testCase "gives a written file the permission bits of a plainly created file beside it" writePermissions
             , testCase "appends the exact bytes after a file's bytes, creates a missing file with the bits of a plain creation, and leaves no other entry" appendExactBytes
             , testCaseInfo "answers false for an append below a missing parent, onto a directory, and onto a file without write permission, and changes none of them" appendFailures
+            , testCase "answers false for an append onto a symbolic link, whether it leads nowhere or to a file, and changes neither target" appendThroughLinks
+            , testCaseInfo "answers false for an append that would create the file in a directory that can't be read for its sync, and creates nothing" appendWithoutDirectorySync
+            , testCase "writes durably the exact bytes with the bits of a plain creation, removes a stale temporary file without following it, and leaves no other entry" writeDurablyBytes
+            , testCaseInfo "answers false for a durable write below a missing parent, onto a directory, and into a directory that can't be read for its sync, and changes none of them" writeDurablyFailures
+            , testCase "removes the temporary file of a durable write of any kind, a link without its target, and a missing one is no failure" removeTemporary
+            , testCase "names only the entries of a directory that are directories themselves, never a link to one" directoriesIn
             ]
         , testCaseInfo "gives exactly the fixed line of each request that can't be answered" abortLines
         ]
@@ -382,6 +392,122 @@ appendFailures = withBase $ \base -> do
             (closed, bytes) @?= (False, "closed\n")
             pure "the case of a missing write permission ran"
 
+{- | A symbolic link at the path that leads nowhere, and another that leads to a regular file.
+The append follows neither, so each answers false, the dangling link's target stays absent, and the file keeps its bytes.
+-}
+appendThroughLinks :: Assertion
+appendThroughLinks = withBase $ \base -> do
+    createDirectory (base </> "elsewhere")
+    ByteString.writeFile (base </> "elsewhere" </> "file") "file\n"
+    createFileLink (base </> "elsewhere" </> "missing") (base </> "dangling")
+    createFileLink (base </> "elsewhere" </> "file") (base </> "linked")
+    results <- traverse (\path -> answer (AppendDurably path "bytes\n" id)) [base </> "dangling", base </> "linked"]
+    created <- doesFileExist (base </> "elsewhere" </> "missing")
+    bytes <- expectedBytes (base </> "elsewhere" </> "file")
+    (results, created, bytes) @?= ([False, False], False, "file\n")
+
+{- | An append that would create the file in a directory that the process may search and write but not read.
+The append can't sync the directory's new entry, so it answers false and creates nothing, which only a user other than the superuser can see.
+-}
+appendWithoutDirectorySync :: IO String
+appendWithoutDirectorySync = withBase $ \base -> do
+    let directory = base </> "unreadable"
+    createDirectory directory
+    root <- superuser
+    if root
+        then pure "the superuser opens any directory, so the case of a directory that can't be read didn't run"
+        else do
+            appended <- withMode directory 0o300 (answer (AppendDurably (directory </> "journal.jsonl") "bytes\n" id))
+            names <- namesIn directory
+            (appended, names) @?= (False, [])
+            pure "the case of a directory that can't be read ran"
+
+{- | A durable write to a missing file, another over it after an earlier write left its temporary file, and a third after it left a symbolic link there.
+The link leads to a file elsewhere.
+Each write gives the exact bytes and the bits of a plain creation, removes a stale temporary file without following its link, and leaves no other entry.
+-}
+writeDurablyBytes :: Assertion
+writeDurablyBytes = withBase $ \base -> do
+    let directory = base </> "journal"
+        path = directory </> "journal.jsonl"
+        temporary = temporaryPath path
+        target = base </> "elsewhere"
+    createDirectory directory
+    ByteString.writeFile (base </> "plain") "plain\n"
+    ByteString.writeFile target "target\n"
+    new <- answer (WriteFileDurably path exactBytes id)
+    first <- expectedBytes path
+    ByteString.writeFile temporary "{\"format\":1"
+    replaced <- answer (WriteFileDurably path "short\n" id)
+    second <- expectedBytes path
+    createFileLink target temporary
+    linked <- answer (WriteFileDurably path "third\n" id)
+    third <- expectedBytes path
+    names <- namesIn directory
+    plainBits <- expectedMode (base </> "plain")
+    writtenBits <- expectedMode path
+    kept <- expectedBytes target
+    (new, first, replaced, second, linked, third, names, writtenBits, kept) @?= (True, exactBytes, True, "short\n", True, "third\n", ["journal.jsonl"], plainBits, "target\n")
+
+{- | A durable write below a missing parent, onto a directory with a file in it, and into a directory that the process may search and write but not read.
+Each answers false, leaves its target unchanged, and leaves no temporary file, and the last case only a user other than the superuser can see.
+-}
+writeDurablyFailures :: IO String
+writeDurablyFailures = withBase $ \base -> do
+    createDirectoryIfMissing True (base </> "target")
+    ByteString.writeFile (base </> "target" </> "inside") "inside\n"
+    before <- namesIn base
+    results <- traverse (\path -> answer (WriteFileDurably path "bytes\n" id)) [base </> "missing" </> "journal.jsonl", base </> "target"]
+    after <- namesIn base
+    inside <- namesIn (base </> "target")
+    (results, after, inside) @?= ([False, False], before, ["inside"])
+    root <- superuser
+    if root
+        then pure "the superuser opens any directory, so the case of a directory that can't be read didn't run"
+        else do
+            let directory = base </> "unreadable"
+            createDirectory directory
+            ByteString.writeFile (directory </> "journal.jsonl") "old\n"
+            written <- withMode directory 0o300 (answer (WriteFileDurably (directory </> "journal.jsonl") "new\n" id))
+            names <- namesIn directory
+            bytes <- expectedBytes (directory </> "journal.jsonl")
+            (written, names, bytes) @?= (False, ["journal.jsonl"], "old\n")
+            pure "the case of a directory that can't be read ran"
+
+{- | The temporary file of a durable write as a regular file, a directory with a file below it, a symbolic link to a file elsewhere, and a missing entry.
+The request removes each, the link without its target, leaves the file beside them, and a missing temporary file is no failure.
+-}
+removeTemporary :: Assertion
+removeTemporary = withBase $ \base -> do
+    let path = base </> "journal.jsonl"
+        temporary = temporaryPath path
+        target = base </> "elsewhere"
+    ByteString.writeFile path "journal\n"
+    ByteString.writeFile target "target\n"
+    let stale =
+            [ ByteString.writeFile temporary "partial"
+            , createDirectoryIfMissing True (temporary </> "deep") >> ByteString.writeFile (temporary </> "deep" </> "file") "file\n"
+            , createFileLink target temporary
+            , pure ()
+            ]
+    remaining <- traverse (\prepare -> prepare >> answer (RemoveTemporary path ()) >> namesIn base) stale
+    kept <- traverse expectedBytes [path, target]
+    (remaining, kept) @?= (replicate 4 ["elsewhere", "journal.jsonl"], ["journal\n", "target\n"])
+
+{- | A directory with a directory, a regular file, a symbolic link to a directory, and a dangling link.
+The request names the directory alone, since it takes each entry's own status.
+-}
+directoriesIn :: Assertion
+directoriesIn = withBase $ \base -> do
+    let runs = base </> "runs"
+    createDirectoryIfMissing True (runs </> "0000000000000001" </> "captures")
+    ByteString.writeFile (runs </> "0000000000000002") "run\n"
+    createDirectory (base </> "kept")
+    createDirectoryLink (base </> "kept") (runs </> "0000000000000003")
+    createFileLink (base </> "missing") (runs </> "0000000000000004")
+    names <- answer (DirectoriesIn runs id)
+    sort names @?= ["0000000000000001"]
+
 {- | One case for each request with a fixed line that reads or changes the file system, in which the interpreter can't answer it.
 Five cases need a missing permission, which only a user other than the superuser can see.
 A walk meets a directory below it that the process may not list.
@@ -405,6 +531,10 @@ abortLines = withBase $ \base -> do
     abortsWithItsLine (RemoveRuns missing [run] ())
     abortsWithItsLine (DirectoryEntries missing id)
     abortsWithItsLine (DirectoryEntries (base </> "regular") id)
+    abortsWithItsLine (DirectoriesIn missing id)
+    abortsWithItsLine (DirectoriesIn (base </> "regular") id)
+    abortsWithItsLine (RemoveTemporary (missing </> "journal.jsonl") ())
+    abortsWithItsLine (RemoveTemporary (base </> "regular" </> "journal.jsonl") ())
     root <- superuser
     if root
         then pure "the superuser reads, searches, and changes any directory, so the five cases of a missing permission didn't run"

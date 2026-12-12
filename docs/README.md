@@ -66,13 +66,17 @@ Use `--mutant ID` to measure any member on its own.
 ## Resume an interrupted campaign
 
 Each completed run of a mutant goes to `dist-infector/infector/journal.jsonl` before the next run starts.
+A journaled run survives a killed `infector`, and after a power loss the newest runs can be missing.
 A later `infector run` runs both baselines again and takes each journaled run whose inputs still match instead of running it again.
 The inputs are the `infector` executable, the plugin, the compiler, the build's units and manifests, the mutable sources, each suite's captured invocation, and the suite's executable.
+If `cabal path` reports a different `abi-tag` for the compiler or stops reporting one, `infector` measures the mutants again even when you supply the plugin.
+A journaled run also needs a time within the suite's new deadline, or for a run that timed out, a deadline at least as long.
 The selection isn't an input, so `--mutant` and `--since` keep the journal.
 `--mutate-package` decides which packages the build instruments, so in a project of more than one package, another package selection reuses nothing.
-Standard error names how many measured mutants the journal decides, and which inputs or suite executables changed since the journal.
+Standard error names how many measured mutants the journal decides, which inputs or suite executables changed since the journal, and each suite executable that `infector` can't read.
 `--mutant ID` always runs its mutant again.
-Use `--fresh` to reuse nothing and start another journal, for example after a change to a file or a variable that a suite reads outside those inputs.
+Use `--fresh` to reuse nothing and start another journal after a change to a file that a suite reads at run time or to a variable that it inherits.
+A killed `infector` leaves the suite of its last run running, and nothing ends a mutant that loops forever, so stop that suite before the next campaign.
 
 ## Export reports
 

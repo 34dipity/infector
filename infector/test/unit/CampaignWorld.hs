@@ -33,6 +33,7 @@ module CampaignWorld (
 ) where
 
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as ByteString
 import Data.Kind (Type)
 import Data.List (intercalate, isPrefixOf, stripPrefix)
 import Data.Map.Strict (Map)
@@ -50,6 +51,7 @@ import Infector.Core.CampaignProgram (
         AppendDurably,
         CanonicalPath,
         CanonicalWorkingDirectory,
+        DirectoriesIn,
         DirectoryEntries,
         EnvironmentEntries,
         ExecutablePath,
@@ -70,19 +72,22 @@ import Infector.Core.CampaignProgram (
         RegularFilesIn,
         RegularFilesInSubtrees,
         RemoveRuns,
+        RemoveTemporary,
         ResolveGitCommit,
         ResolveReportDestination,
         RunCabal,
         RunSuite,
         RunWithDeadline,
         WriteFileAtomically,
+        WriteFileDurably,
         WriteProgress
     ),
+    temporaryPath,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture, WriteFailureMarker), decideCapture, failureMarkerContent)
 import Infector.Core.ProcessEnding (ProcessEnding)
-
+import Infector.Core.Result (RunEnding (TimedOut))
 import Infector.Core.SuiteRun (SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), processRunEnding)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
 import Infector.Protocol.Digest (renderDigest)
@@ -98,11 +103,13 @@ data Entry
       SymbolicLink FilePath
     deriving stock (Eq, Show)
 
--- | What the world's cabal does with the environment it gets.
+-- | The compiler, environment, and build outputs that the world's cabal supplies.
 type WorldCabal :: Type
 data WorldCabal = WorldCabal
     { cabalEnding :: Maybe ProcessEnding
     -- ^ How cabal ends, which a cabal that didn't start makes without any effect.
+    , cabalAbiTag :: Maybe Text
+    -- ^ The optional @abi-tag@ that @cabal path@ reports for the compiler.
     , cabalAdded :: (String, String)
     -- ^ The variable that cabal adds for every suite.
     , cabalPrepended :: String
@@ -134,6 +141,14 @@ data World = World
     -- ^ The answers to the requests for random bytes, one after the other.
     , worldClock :: [Integer]
     -- ^ Monotonic clock readings in nanoseconds for scenarios with measured baseline durations.
+    , worldElapsed :: Integer
+    {- ^ The nanoseconds that the active runs took so far.
+    Without a scenario's reading, the clock reads the log's length plus this time.
+    -}
+    , worldDurations :: Map String Integer
+    {- ^ The nanoseconds that an active run with this value of @INFECTOR_ACTIVE@ takes, where a run without an entry takes none.
+    A run that takes its deadline or longer times out at its deadline.
+    -}
     , worldDeadlines :: [Int]
     -- ^ The active runs' deadlines in microseconds, in reverse order.
     , worldExecutable :: FilePath
@@ -143,6 +158,10 @@ data World = World
     -- ^ What each suite's executable does, by the value of @INFECTOR_ACTIVE@ in its run's environment.
     , worldUnwritable :: Set FilePath
     -- ^ The paths that a write can't create.
+    , worldCapacity :: Map FilePath Int
+    {- ^ The bytes that the file at this path can hold, as on a full disk.
+    An append past them puts the bytes that still fit and answers false.
+    -}
     , worldLog :: [Event]
     -- ^ The requests in reverse order.
     }
@@ -173,9 +192,14 @@ data Event
     | MadeNewDirectory FilePath Bool
     | RemovedRuns FilePath [FilePath]
     | Wrote FilePath ByteString Bool
+    | -- | A write through a synced temporary file and a synced directory.
+      WroteDurably FilePath ByteString Bool
+    | -- | The removal of the temporary file of a durable write of the file at this path.
+      RemovedTemporary FilePath
     | Appended FilePath ByteString Bool
     | RanCabal [String] [(String, String)] FilePath
     | ListedEntries FilePath
+    | ListedDirectories FilePath
     | Walked FilePath
     | RanSuite RunView FilePath FilePath
     | -- | The lines that the program wrote to standard error at once.
@@ -213,7 +237,7 @@ requestCount = count 0
             | otherwise -> answer world step >>= \(next, later) -> count (made + 1) later next
 
 -- | The answer to one request, from the world's state, and the world after it.
-answer :: World -> Step next -> Either String (next, World)
+answer :: forall next. World -> Step next -> Either String (next, World)
 answer world step = case step of
     CanonicalWorkingDirectory continue -> pure (continue (worldRoot world), logged AskedWorkingDirectory world)
     RegularFilesIn directory continue -> do
@@ -256,15 +280,32 @@ answer world step = case step of
         if Set.member path (worldUnwritable world) || Map.lookup path (worldEntries world) == Just Directory
             then pure (continue False, logged (Wrote path bytes False) world)
             else pure (continue True, logged (Wrote path bytes True) (insert path (RegularFile bytes) world))
+    WriteFileDurably path bytes continue -> do
+        requireDirectory world ("write " <> path <> " into") (parentOf path)
+        -- The temporary file goes in either case, since a failure removes it and a rename moves it.
+        let cleared = removeBelow (temporaryPath path) world
+        if Set.member path (worldUnwritable world) || Map.lookup path (worldEntries world) == Just Directory
+            then pure (continue False, logged (WroteDurably path bytes False) cleared)
+            else pure (continue True, logged (WroteDurably path bytes True) (insert path (RegularFile bytes) cleared))
+    RemoveTemporary path next -> do
+        requireDirectory world ("remove the temporary file of " <> path <> " from") (parentOf path)
+        pure (next, logged (RemovedTemporary path) (removeBelow (temporaryPath path) world))
     AppendDurably path bytes continue -> do
         requireDirectory world ("append to " <> path <> " in") (parentOf path)
+        let appendAfter :: ByteString -> (next, World)
+            appendAfter earlier = case Map.lookup path (worldCapacity world) of
+                -- A full disk takes the bytes that still fit, and the request answers false.
+                Just capacity
+                    | ByteString.length earlier + ByteString.length bytes > capacity ->
+                        (continue False, logged (Appended path bytes False) (insert path (RegularFile (earlier <> ByteString.take (capacity - ByteString.length earlier) bytes)) world))
+                _ -> (continue True, logged (Appended path bytes True) (insert path (RegularFile (earlier <> bytes)) world))
         case (Set.member path (worldUnwritable world), Map.lookup path (worldEntries world)) of
-            (False, Nothing) -> pure (continue True, logged (Appended path bytes True) (insert path (RegularFile bytes) world))
-            (False, Just (RegularFile earlier)) -> pure (continue True, logged (Appended path bytes True) (insert path (RegularFile (earlier <> bytes)) world))
+            (False, Nothing) -> pure (appendAfter "")
+            (False, Just (RegularFile earlier)) -> pure (appendAfter earlier)
             _ -> pure (continue False, logged (Appended path bytes False) world)
     ProvisionPlugin{} -> Left "the scenario expected an explicit plugin registration"
     -- The world's cabal reports a toolchain that the bundled plugin doesn't serve, so only an explicit plugin gets past it.
-    ReadProjectCompiler _ continue -> pure (continue (Just (ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.8.4" "3.18.2.0") (Just "ghc-9.8.4-6f4d"))), world)
+    ReadProjectCompiler _ continue -> pure (continue (Just (ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.8.4" "3.18.2.0") (cabalAbiTag (worldCabal world)))), world)
     RegisteredPluginLibrary _ _ _ continue -> pure (continue (Right "/toolchain/libHSinfector-plugin.so"), world)
     RunCabal arguments environment directory continue -> do
         let event = RanCabal arguments (Map.toList environment) directory
@@ -274,6 +315,9 @@ answer world step = case step of
         -- A missing path or a regular file ends the run, so the world refuses the request.
         requireDirectory world "list the entries of" directory
         pure (continue (map snd (children world directory)), logged (ListedEntries directory) world)
+    DirectoriesIn directory continue -> do
+        requireDirectory world "list the directories in" directory
+        pure (continue [name | (path, name) <- children world directory, Map.lookup path (worldEntries world) == Just Directory], logged (ListedDirectories directory) world)
     RegularFilesBelow directory continue ->
         -- The named directory resolves like any path, and the walk follows no link below it.
         let target = resolved world directory
@@ -287,10 +331,14 @@ answer world step = case step of
     ResolveGitCommit{} -> Left "the scenario supplied no Git revision"
     ReadChangedLines{} -> Left "the scenario supplied no Git changes"
     MonotonicNanoseconds continue -> case worldClock world of
-        [] -> pure (continue (toInteger (length (worldLog world))), world)
+        [] -> pure (continue (toInteger (length (worldLog world)) + worldElapsed world), world)
         now : later -> pure (continue now, world{worldClock = later})
-    RunWithDeadline deadline run stdout stderr continue ->
-        answer world{worldDeadlines = deadline : worldDeadlines world} (RunSuite run stdout stderr (continue . fmap processRunEnding))
+    RunWithDeadline deadline run stdout stderr continue -> do
+        let limit = 1000 * toInteger deadline
+            took = maybe 0 (\active -> Map.findWithDefault 0 active (worldDurations world)) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
+            ending started = if took >= limit then TimedOut else processRunEnding started
+        (next, later) <- answer world{worldDeadlines = deadline : worldDeadlines world} (RunSuite run stdout stderr (continue . fmap ending))
+        pure (next, later{worldElapsed = worldElapsed later + min took limit})
     WriteProgress written next -> pure (next, logged (WroteProgress written) world)
     RunSuite run standardOutput standardError continue -> do
         let environment = runEnvironment run

@@ -227,20 +227,22 @@ progressTests =
             path <- valid (parseSourcePath "src/A\nB\x1b.hs")
             site <- valid (sourceSpan 2 3 2 4)
             identifier <- valid (parseMutantId "0123456789abcdef")
-            map progressLine [BaselineMeasured "layout:test:a\nb\x202e" 0 5000000, MutantMeasured 2 3 Timeout path site identifier 0, SuitesChanged ["layout:test:a\nb", "layout:test:c"], JournalUnreadable "/work/a\nb/journal.jsonl"]
+            map progressLine [BaselineMeasured "layout:test:a\nb\x202e" 0 5000000, MutantMeasured 2 3 Timeout path site identifier 0, SuitesChanged ["layout:test:a\nb", "layout:test:c"] ["layout:test:d\ne"], JournalUnreadable "/work/a\nb/journal.jsonl"]
                 @?= [ "infector: baseline layout:test:a<U+000A>b<U+202E> 0.0 s, deadline 5.0 s"
                     , "infector: [2/3] timeout src/A<U+000A>B<U+001B>.hs:2:3 0123456789abcdef 0.0 s"
-                    , "infector: the executables of 2 suites changed since the journal: layout:test:a<U+000A>b, layout:test:c"
-                    , "infector: can't read the journal /work/a<U+000A>b/journal.jsonl, so this campaign starts another"
+                    , "infector: the executables of 3 suites changed since the journal or can't be read: layout:test:a<U+000A>b, layout:test:c, layout:test:d<U+000A>e (can't be read)"
+                    , "infector: can't read the journal /work/a<U+000A>b/journal.jsonl, so this campaign takes none of its records"
                     ]
-        , testCase "renders the journal's lines: what it decides, the inputs that changed, the suites that changed, and a journal that can't be read" $
+        , testCase "renders the journal's lines: what it decides, the inputs that changed, the suites that changed or can't be read, and a journal that can't be read" $
             map
                 progressLine
                 [ JournalDecided 20 45
                 , JournalDecided 1 1
                 , InputsChanged [ToolInput]
                 , InputsChanged [minBound .. maxBound]
-                , SuitesChanged ["parsec:test:parsec-tests"]
+                , SuitesChanged ["parsec:test:parsec-tests"] []
+                , SuitesChanged [] ["parsec:test:parsec-tests"]
+                , SuitesChanged ["parsec:test:b"] ["parsec:test:a"]
                 , JournalUnreadable "/work/layout/dist-infector/infector/journal.jsonl"
                 ]
                 @?= [ "infector: the journal decides 20 of the 45 mutants to measure"
@@ -248,7 +250,9 @@ progressTests =
                     , "infector: these inputs changed since the journal: tool"
                     , "infector: these inputs changed since the journal: tool, plugin, compiler, units, manifests, sources, environment"
                     , "infector: the executable of 1 suite changed since the journal: parsec:test:parsec-tests"
-                    , "infector: can't read the journal /work/layout/dist-infector/infector/journal.jsonl, so this campaign starts another"
+                    , "infector: the executable of 1 suite changed since the journal or can't be read: parsec:test:parsec-tests (can't be read)"
+                    , "infector: the executables of 2 suites changed since the journal or can't be read: parsec:test:a (can't be read), parsec:test:b"
+                    , "infector: can't read the journal /work/layout/dist-infector/infector/journal.jsonl, so this campaign takes none of its records"
                     ]
         ]
 

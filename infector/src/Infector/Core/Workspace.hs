@@ -37,11 +37,15 @@ module Infector.Core.Workspace (
     campaignInputs,
     differingInputs,
     JournalRecord (..),
+    recordedMicroseconds,
+    holdsUnder,
     journalRunPaths,
     journalFormat,
     encodeJournalRecord,
     JournalLine (..),
     decodeJournal,
+    completeLines,
+    keptRecords,
     JournalReuse (..),
     journalReuse,
 ) where
@@ -264,8 +268,40 @@ data JournalRecord = JournalRecord
     , recordNumber :: Int
     -- ^ The suite's number in that run.
     , recordObservation :: RunObservation
+    , recordMicroseconds :: Int
+    {- ^ The time that decides under which deadlines a later campaign takes the record, which 'recordedMicroseconds' gives.
+    It's the deadline of a run that timed out, and the time of any other run.
+    -}
     }
     deriving stock (Eq, Show)
+
+{- | The microseconds of a record of a run with this deadline in microseconds, these elapsed nanoseconds, and this ending.
+A run that timed out keeps its deadline, and any other run keeps its time rounded up to whole microseconds.
+A time within a deadline thus stays within it.
+-}
+recordedMicroseconds :: Int -> Integer -> RunEnding -> Int
+recordedMicroseconds deadline elapsed ending = case ending of
+    TimedOut -> deadline
+    Passed -> spent
+    Failed -> spent
+    ExceededOutputLimit -> spent
+  where
+    spent :: Int
+    spent = fromInteger (min (toInteger (maxBound :: Int)) (max 0 ((elapsed + 999) `div` 1000)))
+
+{- | Whether a run under this deadline in microseconds ends as the record says.
+A run that ended, by itself or at the output limit, does so again when its time is within the deadline.
+A run that timed out does so again when its deadline is at least as long, and both hold at equality.
+-}
+holdsUnder :: Int -> JournalRecord -> Bool
+holdsUnder deadline record = case runEnding (recordObservation record) of
+    TimedOut -> recordMicroseconds record >= deadline
+    Passed -> within
+    Failed -> within
+    ExceededOutputLimit -> within
+  where
+    within :: Bool
+    within = recordMicroseconds record <= deadline
 
 -- | The paths of the run that a record names, below the project root.
 journalRunPaths :: FilePath -> JournalRecord -> MutantRunPaths
@@ -293,8 +329,22 @@ encodeJournalRecord record =
             <> pair "inputs" (pairs (foldMap (\(input, digest) -> Key.fromText (inputName input) .= renderDigest digest) (Map.toAscList inputs)))
             <> "run" .= renderDigest run
             <> "number" .= recordNumber record
-            <> "ending" .= endingName (runEnding (recordObservation record))
+            <> "ending" .= endingName ending
             <> "witness" .= witnessName (runWitness (recordObservation record))
+            <> Key.fromText (timeName ending) .= recordMicroseconds record
+    ending :: RunEnding
+    ending = runEnding (recordObservation record)
+
+-- | The member that holds a record's microseconds, whose name says what they mean for a run with this ending.
+timeName :: RunEnding -> Text
+timeName ending = case ending of
+    TimedOut -> "deadline-microseconds"
+    Passed -> elapsed
+    Failed -> elapsed
+    ExceededOutputLimit -> elapsed
+  where
+    elapsed :: Text
+    elapsed = "elapsed-microseconds"
 
 endingName :: RunEnding -> Text
 endingName ending = case ending of
@@ -336,7 +386,8 @@ decodeJournal = map decodeLine . reverse . drop 1 . reverse . Char8.split '\n'
 
     readRecord :: Object -> Either (Fault ()) JournalRecord
     readRecord members = do
-        exactly ["format", "mutant", "suite", "executable", "inputs", "run", "number", "ending", "witness"] members
+        ending <- member "ending" (named endingName <=< string) members
+        exactly ["format", "mutant", "suite", "executable", "inputs", "run", "number", "ending", "witness", timeName ending] members
         JournalRecord
             <$> member "mutant" (parsed parseMutantId <=< string) members
             <*> member "suite" string members
@@ -344,7 +395,8 @@ decodeJournal = map decodeLine . reverse . drop 1 . reverse . Char8.split '\n'
             <*> member "inputs" (objectOf readInputs) members
             <*> member "run" (fmap RunId . digest) members
             <*> member "number" (integer >=> positive) members
-            <*> (RunObservation <$> member "ending" (named endingName <=< string) members <*> member "witness" (named witnessName <=< string) members)
+            <*> (RunObservation ending <$> member "witness" (named witnessName <=< string) members)
+            <*> member (timeName ending) (integer >=> nonNegative) members
 
     readInputs :: Object -> Either (Fault ()) CampaignInputs
     readInputs members = do
@@ -360,47 +412,67 @@ decodeJournal = map decodeLine . reverse . drop 1 . reverse . Char8.split '\n'
     positive :: Int -> Either (Fault ()) Int
     positive number = if number > 0 then Right number else Left (formatFault ())
 
+    nonNegative :: Int -> Either (Fault ()) Int
+    nonNegative number = if number >= 0 then Right number else Left (formatFault ())
+
     parsed :: (Text -> Either rejection a) -> Text -> Either (Fault ()) a
     parsed parse = either (const (Left (formatFault ()))) Right . parse
 
     named :: (Bounded a, Enum a) => (a -> Text) -> Text -> Either (Fault ()) a
     named name text = maybe (Left (formatFault ())) Right (find ((== text) . name) [minBound .. maxBound])
 
+{- | The journal's bytes up to and with the line feed of its last complete line.
+An append after an incomplete last line would join the two, so a campaign cuts that line off before its first append.
+Every complete line stays unchanged.
+-}
+completeLines :: ByteString -> ByteString
+completeLines = fst . Char8.spanEnd (/= '\n')
+
+{- | The records that a journal keeps for a campaign, in the journal's order.
+A record holds when its inputs are the campaign's, its run is present, and its suite's executable is the recorded one.
+Of each pair of a mutant and a suite, the newest record that holds stays.
+The campaign gives its inputs, the digest of each suite's executable, where a suite whose executable it couldn't read has none, and the runs present.
+A record of a suite whose executable the campaign couldn't read stays, since nothing shows that the executable changed.
+A record of a suite that the campaign lacks goes, and so does every record of a pair before its newest kept one.
+-}
+keptRecords :: CampaignInputs -> Map Text (Maybe Digest) -> Set RunId -> [JournalRecord] -> [JournalRecord]
+keptRecords inputs executables present records =
+    map snd (sortOn fst (Map.elems (Map.fromList [((recordMutant record, recordSuite record), (position, record)) | (position, record) <- zip [0 :: Int ..] records, holds record])))
+  where
+    holds :: JournalRecord -> Bool
+    holds record = recordInputs record == inputs && Set.member (recordRun record) present && maybe False (all (== recordExecutable record)) (Map.lookup (recordSuite record) executables)
+
 -- | What a journal gives a campaign.
 type JournalReuse :: Type
 data JournalReuse = JournalReuse
-    { journalKept :: [JournalRecord]
-    -- ^ The newest record of each pair whose inputs, executable, and run still hold, in the journal's order, which the journal keeps.
-    , journalReused :: Map (MutantId, Text) JournalRecord
-    -- ^ Those records by their pair of a mutant and a suite, without the requested mutant's, which the campaign takes instead of runs.
+    { journalReused :: Map (MutantId, Text) JournalRecord
+    {- ^ The kept record of each pair, by the pair, which the campaign takes instead of a run.
+    It lacks the requested mutant's records, those of a suite whose executable the campaign couldn't read, and those that its suite's deadline doesn't hold.
+    -}
     , journalChangedInputs :: [CampaignInput]
     -- ^ The inputs in which the journal's newest record differs from the campaign's.
     , journalChangedSuites :: [Text]
-    -- ^ When the newest record has the campaign's inputs, each suite whose newest record with those inputs names another executable.
+    -- ^ When the newest record has the campaign's inputs, each suite whose newest record with those inputs names another executable than the one that the campaign read.
     }
     deriving stock (Eq, Show)
 
-{- | What these records give a campaign with these inputs, these executables of its suites, these runs present, and this requested mutant.
-A record holds when it has the campaign's inputs and its suite's executable, and its run is present, so its output files are still there.
-The newest record of a pair is the one that comes last, and the selection of mutants plays no part except that the requested mutant always runs.
+{- | What these records give a campaign with these inputs, these executables and deadlines of its suites, these runs present, and this requested mutant.
+The campaign takes the record that 'keptRecords' keeps for a pair when it read the suite's executable and the suite's deadline in microseconds holds the record.
+The selection of mutants plays no part except that the requested mutant always runs.
 -}
-journalReuse :: CampaignInputs -> Map Text Digest -> Set RunId -> Maybe MutantId -> [JournalRecord] -> JournalReuse
-journalReuse inputs executables present requested records =
+journalReuse :: CampaignInputs -> Map Text (Maybe Digest) -> Map Text Int -> Set RunId -> Maybe MutantId -> [JournalRecord] -> JournalReuse
+journalReuse inputs executables deadlines present requested records =
     JournalReuse
-        { journalKept = kept
-        , journalReused = Map.fromList [(pairOf record, record) | record <- kept, Just (recordMutant record) /= requested]
+        { journalReused = Map.fromList [((recordMutant record, recordSuite record), record) | record <- keptRecords inputs executables present records, reusable record]
         , journalChangedInputs = changedInputs
         , journalChangedSuites = if null changedInputs then changedSuites else []
         }
   where
-    pairOf :: JournalRecord -> (MutantId, Text)
-    pairOf record = (recordMutant record, recordSuite record)
-
-    holds :: JournalRecord -> Bool
-    holds record = recordInputs record == inputs && Map.lookup (recordSuite record) executables == Just (recordExecutable record) && Set.member (recordRun record) present
-
-    kept :: [JournalRecord]
-    kept = map snd (sortOn fst (Map.elems (Map.fromList [(pairOf record, (position, record)) | (position, record) <- zip [0 :: Int ..] records, holds record])))
+    reusable :: JournalRecord -> Bool
+    reusable record =
+        Just (recordMutant record) /= requested
+            && Map.lookup (recordSuite record) executables == Just (Just (recordExecutable record))
+            && maybe False (`holdsUnder` record) (Map.lookup (recordSuite record) deadlines)
 
     changedInputs :: [CampaignInput]
     changedInputs = case reverse records of
@@ -408,4 +480,4 @@ journalReuse inputs executables present requested records =
         [] -> []
 
     changedSuites :: [Text]
-    changedSuites = [suite | (suite, recorded) <- Map.toAscList (Map.fromList [(recordSuite record, recordExecutable record) | record <- records, recordInputs record == inputs]), Just current <- [Map.lookup suite executables], current /= recorded]
+    changedSuites = [suite | (suite, recorded) <- Map.toAscList (Map.fromList [(recordSuite record, recordExecutable record) | record <- records, recordInputs record == inputs]), Just (Just current) <- [Map.lookup suite executables], current /= recorded]

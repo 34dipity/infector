@@ -972,7 +972,8 @@ An implicit project must declare a test suite.
 An explicit project can place its library and test suites in separate packages.
 `dist-infector` gets a `.gitignore` that holds `*` and a line feed.
 The session file goes below `dist-infector/infector/sessions`, and each run gets a fresh directory below `dist-infector/infector/runs`, named by its run id.
-The program removes the directories of earlier runs, which are the other entries of `runs` named by 16 lowercase hexadecimal digits, except those that a journaled record still names.
+The program removes the directories of earlier runs, which are the other entries of `runs` named by 16 lowercase hexadecimal digits.
+At its start, it removes those that no journaled record names, and once its measurement completes, those that no kept record names.
 A run's directory holds the capture directory, a trace directory for each suite's baseline, and the trace and output files of each mutant run.
 The capture files stay there until a later run removes the whole directory.
 An early design note had the raw capture files deleted after reading, and the capture file now holds only cabal's changes, so that note no longer applies.
@@ -1392,8 +1393,13 @@ Standard input comes from `/dev/null`, and standard output and standard error go
 Each run gets its own `TMPDIR` and `HPCTIXFILE`.
 The run-specific paths override the values inherited from Cabal.
 The adapter removes every inherited variable whose name starts with `INFECTOR_` and then sets the run's own values.
-A run's record reaches the journal and the disk before the next run starts, so a `SIGKILL` of infector loses at most the run in flight.
-That run's process group outlives infector until its suite ends, and the run's directory stays until a later campaign removes it.
+A run's record reaches the journal, and `fsync` returns for it, before the next run starts.
+A `SIGKILL` of infector thus loses at most the run in flight, and after a power loss the newest records can be missing.
+That run's process group outlives infector as an orphan, and nothing enforces its deadline anymore, so a mutant that loops forever never ends.
+The project lock closes on exec, so the orphan holds none, and the next campaign can overlap it in the same build directory.
+Stop the orphan's process group before the next campaign.
+A later change supervises suites so that no run outlives infector.
+The run's directory stays until a later campaign removes it.
 
 The proposed supervision state machine adds the states running, terminating, killing, sweeping, and reaped.
 A deadline, the output limit, or cancellation moves a run from running to terminating and sends `SIGTERM` to the group.
@@ -1435,8 +1441,15 @@ Final results don't depend on the order in which runs complete, which tests chec
 
 The journal `dist-infector/infector/journal.jsonl` sits beside the runs directory, and no campaign removes it.
 Each completed run of a mutant appends one record, one line of JSON, through the request `AppendDurably`.
-The interpreter opens the file for appending, writes the line, calls `fsync`, and answers only then, so the record is on the disk before the next run starts.
-A record holds `format`, `mutant`, `suite`, `executable`, `inputs`, `run`, `number`, `ending`, and `witness`, in that order.
+The interpreter opens the file for appending without following a symbolic link, writes the line, calls `fsync`, and answers only then.
+An append that creates the file calls `fsync` on the directory as well.
+A record thus survives the death of infector before the next run starts, and after a power loss the newest records can be missing.
+A short write or a full disk can leave part of a line at the journal's end, which the next campaign cuts off.
+Every other write of the journal goes through `WriteFileDurably`.
+That request writes `.journal.jsonl.tmp` beside the journal, calls `fsync` on it, renames it over the journal, and calls `fsync` on the directory.
+A record holds `format`, `mutant`, `suite`, `executable`, `inputs`, `run`, `number`, `ending`, `witness`, and one time, in that order.
+The time of a run that timed out is `deadline-microseconds`, the deadline that the run reached.
+The time of any other run is `elapsed-microseconds`, from clock readings just before and after the run, rounded up to whole microseconds.
 The format number is 1, and `journalFormat` of `Infector.Core.Workspace` keeps it beside the code that reads it.
 The member `executable` is the digest of the suite's executable, and `inputs` holds the digest of each input that the campaigns share.
 The members `run` and `number` name the run's directory and the suite's number in it, which locate the run's output files.
@@ -1450,35 +1463,51 @@ The input `units` covers the unit ids of the build for the tests.
 The input `manifests` covers the bytes of each current manifest, and `sources` the session and the hashes of the mutable files.
 The input `environment` covers each suite's arguments, its working directory, and the changes of its environment that the capture kept.
 The tool's own code fixes the deadline policy and the count of baselines, so `tool` covers them, and no output cap exists yet.
+A deadline also follows from the baselines' times, which differ between campaigns, so a record holds its run's time instead.
+A record of a run that ended holds while its time is within the suite's deadline.
+A record of a run that timed out holds while its deadline is at least the suite's.
 A suite's executable is an input of its records alone, so a change of one suite keeps the records of the others.
 The selection is no input, since `--mutant`, `--since`, and `--mutate-package` change which mutants a campaign measures and never what a run gives.
 `--mutate-package` also decides the session, though, and a session without another package's sources builds other executables and manifests.
 In a project of more than one package, a campaign with another package selection thus takes no record, and its compaction drops the records of the other selection.
-The capture keeps no inherited value, so no input covers one, and a suite whose outcome follows an inherited variable, such as a test seed, needs `--fresh` after the variable changes.
+Reuse trusts that a run's outcome follows from these inputs.
+No input covers a file that a suite reads at run time, such as test data, and the capture keeps no inherited value, such as a test seed.
+A suite whose outcome depends on such a file or such a variable needs `--fresh` after it changes.
 
-A campaign reads the journal after it lists the runs directory and before it removes anything.
+A campaign removes the journal's temporary file and reads the journal after it lists the runs directory.
 `decodeJournal` counts the bytes after the last line feed as absent, and a line that doesn't decode or holds another format gives no record and no failure.
-The campaign removes the earlier runs that no record names.
-After both baseline passes, it digests the inputs and each suite's executable.
+When the journal ends in such an incomplete line, the campaign writes the journal again with every byte before that line.
+Its first append thus starts a line of its own.
+The campaign then removes the earlier runs that no record names, and it drops no record until its measurement completes.
+After both baseline passes, it digests the inputs and each suite's executable, each before the next read, so it holds the bytes of one executable at a time.
 An `infector` executable that it can't read ends the campaign with the status 5.
 A suite's executable that it can't read gets no digest, so that suite's runs get no record.
-`journalReuse` keeps the newest record of each pair of a mutant and a suite whose inputs and executable equal the campaign's and whose run still exists.
-The campaign writes the journal again with exactly the kept records when its bytes differ.
-It then removes the earlier runs that no kept record names, all before its first append.
+`keptRecords` of `Infector.Core.Workspace` keeps the newest record of each pair of a mutant and a suite whose inputs equal the campaign's.
+The suite's executable must equal the recorded one or be one that the campaign can't read.
+The run's entry must itself be a directory, which its own status shows without following a link.
+`journalReuse` takes each kept record whose suite's executable the campaign read and whose time the suite's deadline holds.
 A reused record's output files thus stay where the report names them.
-A kept run keeps its whole directory, with its baselines and the directory of a run that ended without a record.
-`decidedFrom` of `Infector.Core.MutantPhase` gives the measured mutants that the kept records decide, without a mutant that `--group-duplicates` may skip as a duplicate.
+`decidedFrom` of `Infector.Core.MutantPhase` gives the measured mutants that the reused records decide, without a mutant that `--group-duplicates` may skip as a duplicate.
 `--mutant ID` takes no record of its mutant, so it always measures that mutant and journals those runs, and a later campaign takes the newer records.
+Once the mutant phase completes, the campaign writes the journal with exactly the kept records of the journal and of its own appends, when the bytes differ.
+Only then does it remove the earlier runs that no kept record names.
+No stop thus leaves a record that names a removed run, and a stopped campaign leaves every earlier record in place.
+A kept run keeps its whole directory, with its baselines and the directory of a run that ended without a record.
 `--fresh` writes an empty journal before the earlier runs go, so the campaign reuses nothing.
 
-When the campaign can't read a journal that exists, it writes the line `infector: can't read the journal PATH, so this campaign starts another` and an empty journal.
+When the campaign can't read a journal that exists, it writes the line `infector: can't read the journal PATH, so this campaign takes none of its records`.
+It leaves that journal and every earlier run in place and appends its records to the journal.
+When those appends work, as for a file without read permission but with write permission, the campaign replaces the journal with its own records once its measurement completes.
+When they don't, as for a file without any permission, the campaign ends at its first record, and `--fresh` replaces the journal.
 When the campaign can't write the journal, it ends with the status 5 and the line `infector: can't write PATH`, as for every other file that it can't write.
-With `--fresh`, that happens before cabal starts, and otherwise at the first record.
+With `--fresh`, that happens before cabal builds anything, though after cabal's dry run when the campaign makes one.
+Otherwise, it happens at the cut of an incomplete line or at the first record.
 
 The model world stands in for `SIGKILL` with `interruptAfter`, which stops the program after any number of requests.
-A property runs the campaign again from the world at that stop.
-The second campaign ends with the lines, the status, the reports, and the records of a campaign that nothing stopped.
-It runs exactly the runs that the stopped one hadn't journaled.
+A property gives the world a journal of an earlier campaign with the same inputs or with others.
+It stops a campaign and then another after any number of requests each.
+At each stop, every record names a run whose entry is a directory, and the first stopped campaign drops an earlier record only after its last run.
+A third campaign ends with the lines, the status, the reports, and the records of a campaign that nothing stopped, and it runs exactly the runs that the journal lacks.
 A whole run kills infector and its suite's process group with `SIGKILL` while the suite runs the second mutant, and the next run measures only that mutant.
 
 ## Result model
@@ -1573,7 +1602,10 @@ A duplicate that `--group-duplicates` decides without a run gets its line with `
 When the journal decides measured mutants, `infector: the journal decides 3 of the 45 mutants to measure` follows the count line.
 Those mutants get no line of their own, and the positions of the others count on from their number.
 When the journal's newest record has other shared inputs, a line names them, such as `infector: these inputs changed since the journal: tool, environment`.
+A manifest records its source's hash and the plugin that wrote it, so an edit of a mutable source or another plugin also changes `manifests`.
 Otherwise, a line names the suites whose executables differ from their records, such as `infector: the executable of 1 suite changed since the journal: layout:test:layout-test`.
+That line also names each suite whose executable the campaign can't read, even after the line of changed inputs or without a journal.
+It then says `changed since the journal or can't be read`, and each such suite gets `(can't be read)` after its id.
 A time renders in seconds with one decimal, rounded half up.
 `progressLine` of `Infector.Core.Report` renders each line.
 The record [report each measured mutant while the campaign runs](adr/report-each-measured-mutant-while-the-campaign-runs.md) explains the choice of whole lines over a redrawn progress bar.
