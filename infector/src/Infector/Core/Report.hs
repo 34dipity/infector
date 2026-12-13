@@ -182,6 +182,10 @@ data CampaignProgress
       SuitesChanged [Text] [Text]
     | -- | The measured mutants that the journal's records decide without a run, of this many measured mutants.
       JournalDecided Int Int
+    | -- | The number of suites in the interference check and the limit on simultaneous runs.
+      CheckingInterference Int Int
+    | -- | The suite with this ID failed or timed out during the interference check.
+      RunsAlone Text
     deriving stock (Eq, Show)
 
 {- | The line that names the progress, which starts with @infector: @.
@@ -214,6 +218,8 @@ progressLine progress =
                     <> ": "
                     <> Text.intercalate ", " [inert suite <> remark | (suite, remark) <- named]
         JournalDecided decided measured -> "the journal decides " <> number decided <> " of the " <> counted measured "mutant" <> " to measure"
+        CheckingInterference suites limit -> "checking " <> counted suites "suite" <> " for interference with up to " <> counted limit "run" <> " at once"
+        RunsAlone suite -> "running " <> inert suite <> " alone after a failed interference check"
   where
     counted :: Int -> Text -> Text
     counted count noun = number count <> " " <> noun <> if count == 1 then "" else "s"

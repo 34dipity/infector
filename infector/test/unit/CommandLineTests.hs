@@ -12,13 +12,16 @@ import Hedgehog.Range qualified as Range
 import InertTextTests (steeringText, steers)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CommandLine (
-    Command (GroupedRunCommand, RunCommand, ShowHelp),
+    Command (CampaignCommand, GroupedRunCommand, RunCommand, ShowHelp),
+    Grouping (GroupDuplicates, MeasureIndividually),
     JournalUse (DiscardJournal, ReuseJournal),
     PluginLocation (PluginLocation),
     ReportRequest (JsonReport, StrykerReport),
     RunOptions (RunOptions, optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince),
+    RunSettings (RunSettings),
     UsageError (
         EmptyValue,
+        InvalidJobs,
         InvalidMutantId,
         MissingOption,
         MissingValue,
@@ -70,6 +73,28 @@ commandLineTests =
                 parseCommandLine (complete <> ["--group-duplicates", "--group-duplicates"]) @?= Left (RepeatedOption "--group-duplicates")
                 parseCommandLine (complete <> ["--mutate-package", "--group-duplicates"]) @?= Right (RunCommand ReuseJournal (runOptions []){optionMutatePackage = Just "--group-duplicates"})
                 parseCommandLine ["run", "--group-duplicates", "--help"] @?= Right ShowHelp
+            , testCase "jobs defaults to one and accepts a positive decimal count in either form" $ do
+                let ordinary = parseCommandLine complete
+                parseCommandLine (complete <> ["--jobs", "1"]) @?= ordinary
+                parseCommandLine (complete <> ["--jobs=001"]) @?= ordinary
+                for_ [2, maxBound] $ \count -> do
+                    let expected = CampaignCommand (RunSettings MeasureIndividually ReuseJournal count) (runOptions [])
+                    parseCommandLine (complete <> ["--jobs", show count]) @?= Right expected
+                    parseCommandLine (complete <> ["--jobs=" <> show count]) @?= Right expected
+                parseCommandLine (complete <> ["--fresh", "--jobs=3", "--group-duplicates"]) @?= Right (CampaignCommand (RunSettings GroupDuplicates DiscardJournal 3) (runOptions []))
+            , testCase "jobs consumes its value and reports missing, empty, and repeated counts" $ do
+                parseCommandLine ["run", "--jobs"] @?= Left (MissingValue "--jobs")
+                parseCommandLine ["run", "--jobs="] @?= Left (EmptyValue "--jobs")
+                parseCommandLine ["run", "--jobs=2", "--jobs", "1"] @?= Left (RepeatedOption "--jobs")
+                parseCommandLine ["run", "--jobs", "0", "--help"] @?= Right ShowHelp
+                parseCommandLine (complete <> ["--since", "--jobs"]) @?= Right (RunCommand ReuseJournal (runOptions []){optionSince = Just "--jobs"})
+            , testCase "jobs rejects zero, signs, fractions, non-ASCII digits, and overflow before any build" $ do
+                let overflow = show (toInteger (maxBound :: Int) + 1)
+                for_ ["0", "000", "-1", "+1", "1.0", "1e3", "0x10", " 2", "2 ", "２", "2\n", "--help", overflow, replicate 4096 '9'] $ \value ->
+                    parseCommandLine ["run", "--jobs", value] @?= Left (InvalidJobs value)
+            , testCase "jobs names the default and the limit on suite runs in the help" $ do
+                assertBool "missing jobs option" ("[--jobs N]" `Text.isInfixOf` usageText)
+                assertBool "missing jobs limit" ("--jobs N                 run at most N suites at once (default 1)" `Text.isInfixOf` usageText)
             , testCase "discards the journal only when the flag is a separate option, with or without grouping" $ do
                 parseCommandLine (complete <> ["--fresh"]) @?= Right (RunCommand DiscardJournal (runOptions []))
                 parseCommandLine ("run" : "--fresh" : "--group-duplicates" : drop 1 complete) @?= Right (GroupedRunCommand DiscardJournal (runOptions []))
@@ -156,7 +181,7 @@ commandLineTests =
                         ]
             , testProperty "renders every argument inert on one line, as the inert text function does with line feeds escaped" $ withTests 200 $ property $ do
                 argument <- forAll steeringText
-                for_ [UnknownCommand, UnknownOption, MissingValue, EmptyValue, MissingOption, RepeatedOption, UnknownReportFormat, ReportWithoutPath, UnexpectedArgument] $ \failure -> do
+                for_ [UnknownCommand, UnknownOption, MissingValue, EmptyValue, MissingOption, RepeatedOption, UnknownReportFormat, ReportWithoutPath, UnexpectedArgument, InvalidJobs] $ \failure -> do
                     annotateShow (failure argument)
                     assert (Text.all (not . steers) (renderUsageError (failure argument)))
                     renderUsageError (failure argument) === renderUsageError (failure (Text.unpack (inertText EscapeLineFeeds argument)))
@@ -179,6 +204,7 @@ commandLineTests =
         , (UnknownReportFormat "html=/work/report.html", "infector: report format other than json or stryker: html=/work/report.html")
         , (ReportWithoutPath "json", "infector: report without a path: json")
         , (UnexpectedArgument "extra", "infector: argument that isn't an option: extra")
+        , (InvalidJobs "0", "infector: expected a positive decimal integer for --jobs: 0")
         ]
 
 -- | The command @run@ with both required options and nothing else.

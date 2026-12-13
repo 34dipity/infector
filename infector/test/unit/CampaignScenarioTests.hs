@@ -71,7 +71,7 @@ import Infector.Core.CampaignFailure (
 import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request, temporaryPath)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
-import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (EmptyValue, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
+import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (EmptyValue, InvalidJobs, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
@@ -152,6 +152,9 @@ campaignScenarioTests =
         , testGroup
             "completed campaigns"
             [ testCase "ends a campaign of a killed, a survived, a not-reached, and a not-activated mutant with the status 1 and the report" mixedCampaign
+            , testCase "jobs keeps the serial results and reuses the journal across different limits" parallelCampaigns
+            , testCase "jobs checks the suite of a dependent released by an inconclusive record before overlapping its run" parallelDependent
+            , testCase "jobs records only the isolated confirmation of a timeout and repeats the provisional run after an interruption" parallelTimeout
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
@@ -442,6 +445,80 @@ mixedCampaign = do
     length [() | RanSuite{} <- worldLog world] @?= 5
     -- The first run in a project without a workspace has no earlier run, so it asks for no removal at all.
     [() | RemovedRuns{} <- worldLog world] @?= []
+
+-- | A large limit needs no more workers than runnable mutants.
+parallelCampaigns :: Assertion
+parallelCampaigns = do
+    values <- either assertFailure pure fixture
+    let world = layoutWorld values
+        runs after = length [() | RanSuite{} <- worldLog after]
+        checks = filter (Text.isInfixOf "for interference") . progressLog
+    (original, serial) <- campaign world arguments
+    (one, single) <- campaign world (arguments <> ["--jobs=1"])
+    (one, worldLog single) @?= (original, worldLog serial)
+    for_ [(2, 2), (maxBound :: Int, 3)] $ \(limit, probes) -> do
+        (outcome, parallel) <- campaign world (arguments <> ["--jobs", show limit])
+        (outcome, reportOf parallel, sort (mutantRuns parallel)) @?= (original, reportOf serial, sort (mutantRuns serial))
+        (runs parallel, length (journalRecords parallel)) @?= (runs serial + probes, 3)
+        checks parallel @?= ["infector: checking 1 suite for interference with up to " <> Text.pack (show probes) <> " runs at once"]
+        (again, reused) <- campaign (nextCampaign 17 parallel) (arguments <> ["--jobs=4"])
+        (again, runs reused, journalOf reused) @?= (original, 2, journalOf parallel)
+        checks reused @?= []
+    (two, paired) <- campaign (twoSuiteScenario values) arguments
+    (together, overlapping) <- campaign (twoSuiteScenario values) (arguments <> ["--jobs=2"])
+    (together, reportOf overlapping, sort (mutantRuns overlapping)) @?= (two, reportOf paired, sort (mutantRuns paired))
+
+{- | The first mutant has a record without a witness, so it can't stand for the second.
+Only the second still needs a run of its suite, which can overlap the other suite's two runs.
+-}
+parallelDependent :: Assertion
+parallelDependent = do
+    values <- either assertFailure pure fixture
+    (first, second, third, fourth) <- case sort (fixtureIds values) of
+        [a, b, c, d] -> pure (a, b, c, d)
+        _ -> assertFailure "expected four mutants"
+    let passing markers = SuiteAct (map digits markers) (Just (ExitedWith 0))
+        world =
+            groupedWorld values $
+                twoSuiteWorld
+                    values
+                    [(Nothing, passing [first, second]), (Just (digits first), passing []), (Just (digits second), passing [second])]
+                    [(Nothing, passing [third, fourth]), (Just (digits third), passing [third]), (Just (digits fourth), passing [fourth])]
+        grouped = arguments <> ["--group-duplicates"]
+    (_, recorded) <- campaign world (grouped <> ["--mutant", digits first])
+    (_, resumed) <- campaign (nextCampaign 17 recorded) (grouped <> ["--jobs=3"])
+    sort (mutantRuns resumed) @?= [(doctestsId, digits second), (suiteId, digits third), (suiteId, digits fourth)]
+    let baselines = [suiteOf (viewExecutable view) | RanSuite view _ _ <- worldLog resumed, Nothing <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
+    sort baselines @?= replicate 3 doctestsId <> replicate 4 suiteId
+
+{- | The first mutant exceeds its deadline under load and again in isolation.
+Only the confirmation may supply a record.
+When the campaign stops after the first result, a serial retry under lighter load can decide the mutant differently.
+-}
+parallelTimeout :: Assertion
+parallelTimeout = do
+    values <- either assertFailure pure fixture
+    let world = layoutWorld values
+        parallel = arguments <> ["--jobs=3"]
+    (_, usual) <- campaign world arguments
+    first <- case mutantRuns usual of
+        (_, active) : _ -> pure active
+        [] -> assertFailure "expected a run to delay"
+    let slow = world{worldDurations = Map.singleton first 7000000000}
+        numbers after = [recordNumber record | record <- journalRecords after, digits (recordMutant record) == first]
+    (_, serial) <- campaign slow arguments
+    (_, confirmed) <- campaign slow parallel
+    reportOf confirmed @?= reportOf serial
+    sort (mutantRuns confirmed) @?= sort ((suiteId, first) : mutantRuns serial)
+    numbers confirmed @?= [2]
+    (_, reused) <- campaign (nextCampaign 17 confirmed) arguments
+    (mutantRuns reused, reportOf reused) @?= ([], reportOf serial)
+    let cut = interruptedBefore Interrupt (waitsBeforeMutantRuns confirmed + 1) slow
+    (interruption, halted) <- campaign cut parallel
+    snd (outcomeExit interruption) @?= Interrupted Interrupt
+    (mutantRuns halted, numbers halted) @?= ([(suiteId, first)], [])
+    (_, resumed) <- campaign (nextCampaign 17 halted){worldDurations = Map.empty} arguments
+    (mutantRuns resumed, reportOf resumed) @?= (mutantRuns usual, reportOf usual)
 
 baselineDeadlines :: Assertion
 baselineDeadlines = do
@@ -1231,6 +1308,8 @@ usageErrors = do
         [ ([], NoCommand)
         , (["check"], UnknownCommand "check")
         , (complete <> ["--verbose"], UnknownOption "--verbose")
+        , (complete <> ["--jobs", "0"], InvalidJobs "0")
+        , (complete <> ["--jobs", "1", "--jobs=2"], RepeatedOption "--jobs")
         , (["run", "--plugin-package-db", "/work/db", "--plugin-unit-id"], MissingValue "--plugin-unit-id")
         , (["run", "--plugin-package-db", "", "--plugin-unit-id", "x"], EmptyValue "--plugin-package-db")
         , (["run", "--plugin-unit-id", "x"], MissingOption "--plugin-package-db")
@@ -1767,8 +1846,17 @@ groupedInterrupted = do
     let acts = (Nothing, SuiteAct (map digits [first, second, third]) (Just (ExitedWith 0))) : [(Just (digits mutant), SuiteAct [digits mutant] (Just (ExitedWith 1))) | mutant <- [first, second, third]]
         world = groupedWorld values (projectWorld values [("layout-test", suiteExecutable, acts)])
         grouped = arguments <> ["--group-duplicates"]
+        concurrent = grouped <> ["--jobs=3"]
+        baselines result = length [() | RanSuite view _ _ <- worldLog result, Nothing <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
     (_, whole) <- campaign world grouped
     mutantRuns whole @?= [(suiteId, digits first), (suiteId, digits third)]
+    (_, parallel) <- campaign world concurrent
+    (reportOf parallel, sort (mutantRuns parallel)) @?= (reportOf whole, mutantRuns whole)
+    -- Only two of the three mutants can run at once.
+    baselines parallel @?= 4
+    let dependent = withActs suiteExecutable ((Nothing, SuiteAct (map digits [first, second]) (Just (ExitedWith 0))) : drop 1 acts) world
+    (_, waiting) <- campaign dependent concurrent
+    (baselines waiting, mutantRuns waiting) @?= (2, [(suiteId, digits first)])
     (outcome, after) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole + 1) world) grouped
     let decided = Map.fromList [(first, Killed), (second, Duplicate), (third, Pending), (unreached, NotReached)]
         statuses = [Map.findWithDefault Pending mutant decided | mutant <- fixtureIds values]
@@ -1777,6 +1865,9 @@ groupedInterrupted = do
     reportOf after @?= Just (RegularFile (interruptedGroupedReport values Interrupt (Map.singleton second first) statuses [[(suiteId, Killed) | mutant == first] | mutant <- fixtureIds values]))
     map fst streamed @?= map renderMutantId [first, second]
     [renderMutantStatus <$> Map.lookup identifier (Map.mapKeys renderMutantId decided) | (identifier, _) <- streamed] @?= map (Just . snd) streamed
+    -- After a conclusive journal entry for the representative, only the third mutant needs a run.
+    (_, resumed) <- campaign (nextCampaign 17 after) concurrent
+    (baselines resumed, mutantRuns resumed, reportOf resumed) @?= (2, [(suiteId, digits third)], reportOf whole)
 
 -- | A campaign that a signal interrupts among the mutant runs and that can't write its report, which ends with that failure as a completed campaign does.
 unwritableInterruptedReport :: Assertion

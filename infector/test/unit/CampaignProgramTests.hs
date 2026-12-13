@@ -3,12 +3,15 @@
 -- | The requests of the campaign program and the fixed line of each request.
 module CampaignProgramTests (campaignProgramTests) where
 
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
+    ScheduledRun (ScheduledRun),
     Step (
         AppendDurably,
+        AwaitRun,
         CanonicalPath,
         CanonicalWorkingDirectory,
         DirectoriesIn,
@@ -85,6 +88,7 @@ campaignProgramTests =
         , (RegularFilesInSubtrees "/work/build" mempty (const ()), "infector: can't walk /work/build")
         , (RefreshCabalRegistration "/work/dist" "ghc" (UnitId "example") "/work/dist/build/example" (), "infector: can't refresh the Cabal registration for /work/dist/build/example")
         , (RunSuite (SuiteRun "/work/layout/layout-test" [] "/work/layout" Map.empty "/work/run/baseline/1") "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr" (const ()), "infector: can't run the suite /work/layout/layout-test")
+        , (AwaitRun (ScheduledRun 5000000 (SuiteRun "/work/suite" [] "/work" Map.empty "/work/trace") "/work/out" "/work/err" (\_ _ _ -> ()) :| []), "infector: can't run suites concurrently")
         , (RunSuite (SuiteRun "/work/a\nb" [] "/work/layout" Map.empty "/work/run/baseline/1") "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr" (const ()), "infector: can't run the suite /work/a<U+000A>b")
         , (WriteProgress ["infector: checking the build's mutants"] (), "infector: can't write to standard error")
         ]

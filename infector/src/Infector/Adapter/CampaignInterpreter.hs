@@ -38,14 +38,18 @@ module Infector.Adapter.CampaignInterpreter (
     interpretProjectWithin,
 ) where
 
-import Control.Exception (IOException, bracket, catch, evaluate, mask, onException, throwIO, try, tryJust)
-import Control.Monad (filterM, guard, unless, void, when, (>=>))
+import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
+import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
+import Control.Exception (IOException, SomeException, bracket, catch, evaluate, mask, mask_, onException, throwIO, try, tryJust, uninterruptibleMask_)
+import Control.Monad (filterM, guard, replicateM_, unless, void, when, (>=>))
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Either (fromRight)
-import Data.Foldable (traverse_)
+import Data.Foldable (toList, traverse_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.Kind (Type)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
@@ -68,8 +72,10 @@ import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
     Program (Finish, Perform),
+    ScheduledRun (ScheduledRun),
     Step (
         AppendDurably,
+        AwaitRun,
         CanonicalPath,
         CanonicalWorkingDirectory,
         DirectoriesIn,
@@ -112,7 +118,7 @@ import Infector.Core.Interruption (Waited (Answered, InterruptedBy), waited)
 import Infector.Core.Pipeline (outputBytes, projectLockWaitLine)
 import Infector.Core.ProcessEnding (ProcessEnding, endingOfCode)
 import Infector.Core.Result (RunEnding (TimedOut))
-import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runWorkingDirectory), deadlineRunEnding)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), deadlineRunEnding)
 import Infector.Protocol.Digest (fingerprintOf, renderDigest)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, findExecutable, getCurrentDirectory, listDirectory, makeAbsolute, removeDirectoryRecursive, removeFile, renameFile)
 import System.Environment (getEnvironment, getExecutablePath)
@@ -138,12 +144,13 @@ perform step = newSupervisor >>= (`performWithin` step)
 {- | The answer to one request as 'perform' gives it, where every request that waits for a process waits under this supervisor.
 Such a request answers with the recorded signal when the record held one before the request or got one during the wait.
 Its child's group has ended by then.
+An @AwaitRun@ request gives its one completion, and its other runs' groups end before the answer.
 -}
 performWithin :: forall next. Supervisor -> Step next -> IO (Either Text next)
-performWithin supervisor = performWith supervisor (inspectInterface supervisor)
+performWithin supervisor step = withWorkers (\workers -> performWith supervisor (inspectInterface supervisor) workers step)
 
-performWith :: forall next. Supervisor -> (FilePath -> FilePath -> IO InterfaceUsage) -> Step next -> IO (Either Text next)
-performWith supervisor inspect step = case step of
+performWith :: forall next. Supervisor -> (FilePath -> FilePath -> IO InterfaceUsage) -> Workers -> Step next -> IO (Either Text next)
+performWith supervisor inspect workers step = case step of
     CanonicalWorkingDirectory continue -> answered (continue <$> (canonicalizePath =<< getCurrentDirectory))
     RegularFilesIn directory continue -> answered (continue <$> (filterM (isRegularPath . (directory </>)) =<< listDirectory directory))
     ReadFileBytes path continue -> answered (continue <$> fileBytes path)
@@ -178,8 +185,9 @@ performWith supervisor inspect step = case step of
     ResolveGitCommit root reference continue -> answered (continue <$> wait (resolveCommit supervisor root reference))
     ReadChangedLines root commit paths continue -> answered (continue <$> wait (changedLines supervisor root commit paths))
     MonotonicNanoseconds continue -> answered (continue . toInteger <$> getMonotonicTimeNSec)
-    RunSuite run output errors continue -> answered (continue <$> wait (childEnding (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (startSuite supervisor run output errors)))
-    RunWithDeadline deadline run output errors continue -> answered (continue <$> wait (childEnding (deadlineEnding supervisor deadline) (startSuite supervisor run output errors)))
+    RunSuite run output errors continue -> answered (continue <$> wait (childEnding supervisor (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (startSuite supervisor run output errors)))
+    RunWithDeadline deadline run output errors continue -> answered (continue <$> wait (childEnding supervisor (deadlineEnding supervisor deadline) (startSuite supervisor run output errors)))
+    AwaitRun runs -> answered (awaitRun supervisor workers runs)
     WriteProgress progress next -> Right next <$ writeProgress progress
   where
     aborted :: Either Text next
@@ -206,9 +214,12 @@ No request runs after that one.
 interpret :: Program a -> IO (Either Text a)
 interpret program = newSupervisor >>= (`interpretWithin` program)
 
--- | The program's value as 'interpret' gives it, where every request that waits for a process waits under this supervisor.
+{- | The program's value as 'interpret' gives it, where every request that waits for a process waits under this supervisor.
+An @AwaitRun@ can leave workers running across requests.
+The interpreter stops them before returning or propagating an exception.
+-}
 interpretWithin :: Supervisor -> Program a -> IO (Either Text a)
-interpretWithin supervisor program = do
+interpretWithin supervisor program = withWorkers $ \workers -> do
     cache <- newIORef Map.empty
     let inspect :: FilePath -> FilePath -> IO InterfaceUsage
         inspect = cachedInterface (inspectInterface supervisor) cache
@@ -217,7 +228,7 @@ interpretWithin supervisor program = do
         run current = case current of
             Finish value -> pure (Right value)
             Perform step@(RegisteredPluginLibrary root compiler location continue) -> do
-                library <- performWith supervisor inspect (RegisteredPluginLibrary root compiler location id)
+                library <- performWith supervisor inspect workers (RegisteredPluginLibrary root compiler location id)
                 case library of
                     Right (Answered (Right path)) | ';' `elem` path -> do
                         -- GHC treats semicolons as field separators and accepts no escape in the library path.
@@ -227,7 +238,7 @@ interpretWithin supervisor program = do
                             run (continue (Answered (Right (directory </> takeFileName path))))
                         pure (either (\(_ :: IOException) -> Left (abortLine step)) id result)
                     _ -> either (pure . Left) (run . continue) library
-            Perform step -> performWith supervisor inspect step >>= either (pure . Left) run
+            Perform step -> performWith supervisor inspect workers step >>= either (pure . Left) run
     run program
   where
     {- The rest of the program runs below the link, so a failed removal of its directory ends the program with the request's line.
@@ -448,6 +459,76 @@ deadlineEnding supervisor microseconds child = do
             if now >= expires then Just (RunEndedAs TimedOut) <$ endChild supervisor child else pure Nothing
     watchChild supervisor child expired (deadlineRunEnding . endingOfCode . exitCodeNumber)
 
+{- | The threads of a scope's outstanding suite runs by trace directory, and the completions that they deliver.
+Only the interpreter's thread reads or changes the map, and each worker writes exactly one completion, so no worker needs a lock that the interpreter holds.
+A run stays in the map until the interpreter takes its completion, which may wait in the channel meanwhile.
+-}
+type Workers :: Type
+data Workers = Workers (IORef (Map FilePath ThreadId)) (Chan (FilePath, Either SomeException ScheduledAnswer))
+
+-- | The monotonic readings in nanoseconds before the start and after the wait, and the answer that 'RunWithDeadline' would give.
+type ScheduledAnswer :: Type
+type ScheduledAnswer = (Integer, Integer, Waited (Maybe DeadlineRunEnding))
+
+{- | Give the action its own workers and stop any that remain when it ends.
+Each worker ends its child's group before it delivers its one answer.
+Keep the project lock until every worker has answered, even if a second exception arrives during cleanup.
+Workers deliver to an unbounded channel without waiting for the interpreter.
+-}
+withWorkers :: (Workers -> IO a) -> IO a
+withWorkers = bracket (Workers <$> newIORef Map.empty <*> newChan) stop
+  where
+    stop :: Workers -> IO ()
+    stop (Workers running completions) = uninterruptibleMask_ $ do
+        outstanding <- readIORef running
+        traverse_ killThread outstanding
+        replicateM_ (Map.size outstanding) (readChan completions)
+
+{- | Starts each new run in a worker of its own and gives the continuation of the first run that completed.
+The request must name each run once by its trace directory, and every outstanding run among them, or the request fails before it starts anything.
+A worker's exception reaches the caller as the run's failure, so an @IOException@ gives the request's line.
+-}
+awaitRun :: forall next. Supervisor -> Workers -> NonEmpty (ScheduledRun next) -> IO next
+awaitRun supervisor workers@(Workers running completions) runs = do
+    outstanding <- readIORef running
+    unless (Map.size scheduled == length runs && Map.keysSet outstanding `Set.isSubsetOf` Map.keysSet scheduled) (ioError (userError "the concurrent runs don't match the outstanding runs"))
+    traverse_ (startWorker supervisor workers) [run | run <- toList runs, Map.notMember (traceOf run) outstanding]
+    (trace, completion) <- mask_ $ do
+        delivered@(key, _) <- readChan completions
+        modifyIORef' running (Map.delete key)
+        pure delivered
+    (start, finish, reply) <- either throwIO pure completion
+    case Map.lookup trace scheduled of
+        Just (ScheduledRun _ _ _ _ continue) -> pure (continue start finish reply)
+        Nothing -> ioError (userError "a completed run isn't among the concurrent runs")
+  where
+    scheduled :: Map FilePath (ScheduledRun next)
+    scheduled = Map.fromList [(traceOf run, run) | run <- toList runs]
+
+    traceOf :: ScheduledRun next -> FilePath
+    traceOf (ScheduledRun _ run _ _ _) = runTraceDirectory run
+
+{- | Starts a worker that runs the suite as 'RunWithDeadline' does, between two monotonic readings, and delivers the result or the exception.
+A failed start gets one retry after another check for interruption.
+The worker runs unmasked and masks delivery so the interpreter can always collect the answer.
+-}
+startWorker :: Supervisor -> Workers -> ScheduledRun next -> IO ()
+startWorker supervisor (Workers running completions) (ScheduledRun deadline run output errors _) = mask_ $ do
+    worker <- forkIOWithUnmask $ \unmask -> do
+        answer <- try (unmask measured)
+        uninterruptibleMask_ (writeChan completions (runTraceDirectory run, answer))
+    modifyIORef' running (Map.insert (runTraceDirectory run) worker)
+  where
+    measured :: IO ScheduledAnswer
+    measured = do
+        start <- toInteger <$> getMonotonicTimeNSec
+        reply <- waiting supervisor (attempt >>= maybe (interruptIfRecorded supervisor >> attempt) (pure . Just))
+        finish <- toInteger <$> getMonotonicTimeNSec
+        pure (start, finish, reply)
+
+    attempt :: IO (Maybe DeadlineRunEnding)
+    attempt = childEnding supervisor (deadlineEnding supervisor deadline) (startSuite supervisor run output errors)
+
 {- | Runs the program @cabal@ that infector's own search path names, with exactly these arguments, this environment, and this working directory, and answers its ending.
 A search path without @cabal@ answers that cabal didn't start.
 An unset @PATH@ makes the search fail with an IO error, which also answers that cabal didn't start.
@@ -460,7 +541,7 @@ A guard ends the remaining group members before reaping Cabal, even on a normal 
 Its writes to a terminal never stop for the terminal's job control.
 -}
 runCabal :: Supervisor -> [String] -> Map String String -> FilePath -> IO (Maybe ProcessEnding)
-runCabal supervisor arguments environment directory = childEnding (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (findExecutable "cabal" >>= traverse (makeAbsolute >=> start))
+runCabal supervisor arguments environment directory = childEnding supervisor (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (findExecutable "cabal" >>= traverse (makeAbsolute >=> start))
   where
     start :: FilePath -> IO Child
     start cabal =
@@ -472,9 +553,10 @@ runCabal supervisor arguments environment directory = childEnding (fmap (endingO
 Every failure before the process exists, a start that fails included, answers that the process didn't start.
 A missing executable and a missing working directory both make the start fail.
 A failure while the interpreter waits for the process reaches the caller, after the child's group ended.
+The cleanup also covers an exception between the start and the first poll.
 -}
-childEnding :: (Child -> IO ending) -> IO (Maybe Child) -> IO (Maybe ending)
-childEnding wait start = mask $ \restore -> try start >>= either (\(_ :: IOException) -> pure Nothing) (traverse (restore . wait))
+childEnding :: Supervisor -> (Child -> IO ending) -> IO (Maybe Child) -> IO (Maybe ending)
+childEnding supervisor wait start = mask $ \restore -> try start >>= either (\(_ :: IOException) -> pure Nothing) (traverse (\child -> restore (wait child) `onException` endChild supervisor child))
 
 {- | Starts a supervised child process with these two handles as its standard output and standard error.
 Its standard input is @\/dev\/null@ and immediately reaches end of file.

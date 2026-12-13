@@ -50,7 +50,7 @@ module Infector.Adapter.Supervisor (
 import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay, threadWaitRead)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVarMasked, modifyMVarMasked_, modifyMVar_, newEmptyMVar, newMVar, putMVar, tryTakeMVar, withMVar, withMVarMasked)
-import Control.Exception (Exception, IOException, SomeException, evaluate, finally, handle, mask, onException, throwIO, try, tryJust)
+import Control.Exception (Exception, IOException, SomeException, evaluate, finally, handle, mask, mask_, onException, throwIO, try, tryJust, uninterruptibleMask_)
 import Control.Monad (guard, unless, void, when)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
@@ -228,33 +228,51 @@ instance Exception GuardFailure
 A command that asks for a session of its own gets one, which is also a group of its own.
 The child inherits only its three standard streams.
 A guarded supervisor starts the command through its guard as 'startGuarded' says.
-The start throws 'Interruption' instead when the record holds a signal, and the check and the start hold the lock that 'endChildren' takes.
+The start throws 'Interruption' instead when the record holds a signal.
+The check, the start, and the child's entry among the supervisor's children hold the lock that 'endChildren' takes.
+A guarded start waits for the guard's reply only after it releases the lock, so other starts, waits, and 'endChildren' go on meanwhile.
+A reply that the command didn't start, or no reply, drops the child's entry, closes the socket and the output, and reaps the guard.
 A failure to start reaches the caller as the start's own exception.
 -}
 startChild :: Supervisor -> Ending -> CreateProcess -> IO (Maybe Handle, Child)
-startChild supervisor ending command = modifyMVarMasked (supervisorGroups supervisor) $ \live -> do
-    interruptIfRecorded supervisor
-    (output, process, socket) <- case supervisorGuard supervisor of
-        Nothing -> (\(_, output, _, process) -> (output, process, Nothing)) <$> createProcess command{create_group = not (new_session command), close_fds = True}
-        Just locate -> do
-            infector <- either (const (throwIO GuardFailure)) pure =<< try @IOException locate
-            (output, process, socket) <- startGuarded infector command
-            pure (output, process, Just socket)
-    leader <- getPid process
-    case leader of
-        Just group -> do
-            key <- newUnique
-            control <- maybe (pure (directControl group)) guardedControl socket
-            pure (Map.insert key (controlSignal control) live, (output, Child ending process key control))
-        Nothing -> traverse_ closeQuietly socket >> waitForProcess process >> ioError (userError "the started child has no process id")
+startChild supervisor ending command = mask_ $ do
+    (output, child, awaitStart) <- modifyMVarMasked (supervisorGroups supervisor) $ \live -> do
+        interruptIfRecorded supervisor
+        (output, process, socket, awaitStart) <- case supervisorGuard supervisor of
+            Nothing -> (\(_, output, _, process) -> (output, process, Nothing, pure ())) <$> createProcess command{create_group = not (new_session command), close_fds = True}
+            Just locate -> do
+                infector <- either (const (throwIO GuardFailure)) pure =<< try @IOException locate
+                (output, process, socket, awaitStart) <- startGuarded infector command
+                pure (output, process, Just socket, awaitStart)
+        leader <- getPid process
+        case leader of
+            Just group -> do
+                key <- newUnique
+                control <- maybe (pure (directControl group)) guardedControl socket
+                pure (Map.insert key (controlSignal control) live, (output, Child ending process key control, awaitStart))
+            Nothing -> do
+                traverse_ closeQuietly socket
+                closeAndReap output process
+                ioError (userError "the started child has no process id")
+    (output, child) <$ (awaitStart `onException` abandon output child)
+  where
+    -- A contended lock can't interrupt the bookkeeping, so the entry and the socket never outlive a failed start.
+    abandon :: Maybe Handle -> Child -> IO ()
+    abandon output child@(Child _ process _ _) = do
+        uninterruptibleMask_ (forgetChild supervisor child)
+        closeAndReap output process
 
-{- | Starts the guard and waits for it to start the command.
-Returns the output handle, the guard's process handle, and the supervisor's end of the socket.
+    closeAndReap :: Maybe Handle -> ProcessHandle -> IO ()
+    closeAndReap output process = traverse_ hClose output `finally` void (waitForProcess process)
+
+{- | Starts the guard and sends it the request that starts the command.
+Returns the output handle, the guard's process handle, the supervisor's end of the socket, and the wait for the guard's reply.
 The guard gets the command's environment, standard output, and standard error, and the control socket as its standard input.
 The command gets @\/dev\/null@ as its standard input.
-A failure of the command's start reaches the caller as an 'IOException' with the failure's errno, and a failure of the guard as 'GuardFailure'.
+A failure of the guard's own start closes the socket and fails with 'GuardFailure'.
+The wait fails when the command didn't start, with an 'IOException' with the failure's errno, and with 'GuardFailure' when the guard gave no valid reply.
 -}
-startGuarded :: FilePath -> CreateProcess -> IO (Maybe Handle, ProcessHandle, Fd)
+startGuarded :: FilePath -> CreateProcess -> IO (Maybe Handle, ProcessHandle, Fd, IO ())
 startGuarded infector command = do
     (executable, arguments) <- case cmdspec command of
         RawCommand executable arguments -> pure (executable, arguments)
@@ -268,20 +286,19 @@ startGuarded infector command = do
             flip finally (hClose control) $
                 (\(_, output, _, process) -> (output, process))
                     <$> createProcess (proc infector (guardArguments guarded)){env = env command, std_in = UseHandle control, std_out = std_out command, std_err = std_err command, close_fds = True, create_group = True}
-    started <- try @IOException startGuard
+    started <- try @IOException startGuard `onException` closeQuietly socket
     case started of
         Left _ -> closeQuietly socket >> throwIO GuardFailure
         Right (output, process) -> do
-            reply <- sendBytes socket startRequest >>= bool (pure NoReply) (readStartReply socket)
-            case reply of
-                Started -> pure (output, process, socket)
-                _ -> do
-                    closeQuietly socket
-                    traverse_ hClose output
-                    _ <- waitForProcess process
+            sent <- sendBytes socket startRequest
+            let awaitStart :: IO ()
+                awaitStart = do
+                    reply <- bool (pure NoReply) (readStartReply socket) sent
                     case reply of
+                        Started -> pure ()
                         FailedToStart errno -> ioError (errnoToIOError "createProcess" errno Nothing (Just executable))
-                        _ -> throwIO GuardFailure
+                        NoReply -> throwIO GuardFailure
+            pure (output, process, socket, awaitStart)
 
 {- | Waits for the child and gives its exit code, or this action's value once a poll finds the child still running and the action gives one.
 The action may end the child with 'endChild' before it gives its value.
@@ -347,7 +364,7 @@ Even a guard that missed the request then ends the group.
 A guard that failed meanwhile changes nothing here, so the end never replaces the exception that ended a wait.
 -}
 endChild :: Supervisor -> Child -> IO ()
-endChild supervisor child@(Child ending process key control) = graceful `finally` (killUnreaped >> void (waitForProcess process))
+endChild supervisor child@(Child ending process key control) = graceful `finally` (forgetChild supervisor child >> void (waitForProcess process))
   where
     graceful :: IO ()
     graceful = case ending of
@@ -363,9 +380,10 @@ endChild supervisor child@(Child ending process key control) = graceful `finally
         MonotonicTime now <- supervisorClock supervisor
         when (isNothing outcome && now < deadline) (threadDelay pause >> awaitUntil deadline (min 10000 (2 * pause)))
 
-    killUnreaped :: IO ()
-    killUnreaped = modifyMVarMasked_ (supervisorGroups supervisor) $ \live ->
-        if Map.member key live then Map.delete key live <$ (controlSignal control sigKILL >> controlRelease control) else pure live
+-- | Sends the group of a child that the supervisor hasn't reaped @SIGKILL@, closes its end of the socket, and drops the child from the supervisor's children.
+forgetChild :: Supervisor -> Child -> IO ()
+forgetChild supervisor (Child _ _ key control) = modifyMVarMasked_ (supervisorGroups supervisor) $ \live ->
+    if Map.member key live then Map.delete key live <$ (controlSignal control sigKILL >> controlRelease control) else pure live
 
 -- | The number of an exit code as the operating system gives it, where a signal that ended the process is the signal's number negated.
 exitCodeNumber :: ExitCode -> Int

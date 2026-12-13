@@ -64,9 +64,29 @@ The representative contributes once to the score.
 The default measures each ID independently, including when a suite reads `INFECTOR_ACTIVE`.
 Use `--mutant ID` to measure any member on its own.
 
+## Run independent mutations in parallel
+
+Use `infector run --jobs 2` to run up to two test suites at once.
+The limit includes separate copies of the same suite testing different mutations.
+Each mutation runs in one suite at a time and stops at the first detection.
+The default is `--jobs 1`.
+The limit leaves [Cabal's build jobs](https://cabal.readthedocs.io/en/stable/cabal-project-description-file.html#cfg-field-jobs) unchanged.
+
+When mutations can run together, the CLI checks for interference after the two isolated baselines.
+It prints the number of suites and the concurrency limit before running them together without a mutation.
+If a suite fails the concurrent check, its measurements run alone.
+The CLI confirms a timeout under load by running the test alone if the mutation still needs a verdict.
+Each run has separate output, temporary files, and coverage data.
+Tests still share the project's files and external services.
+Use `--jobs 1` for suites that depend on exclusive access to a port or database.
+
+Progress follows the order of decisions.
+You can change the limit when you resume a campaign.
+
 ## Resume an interrupted campaign
 
-Each completed run of a mutant goes to `dist-infector/infector/journal.jsonl` before the next run starts.
+The CLI saves each reusable result in `dist-infector/infector/journal.jsonl` before another mutation can use its slot.
+An interrupted run and a timeout awaiting confirmation have no record.
 A journaled run survives a killed `infector`, and after a power loss the newest runs can be missing.
 A later `infector run` runs both baselines again and takes each journaled run whose inputs still match instead of running it again.
 The inputs are the `infector` executable, the plugin, the compiler, the build's units and manifests, the mutable sources, each suite's captured invocation, and the suite's executable.
@@ -74,13 +94,14 @@ If `cabal path` reports a different `abi-tag` for the compiler or stops reportin
 Keep the directories in `PATH` in the same order between runs.
 Changing the order can make Cabal reconfigure packages even when the journal still supplies every mutant result.
 A journaled run also needs a time within the suite's new deadline, or for a run that timed out, a deadline at least as long.
+If a busy machine slowed a run, a shorter deadline on the next invocation can cause another measurement even when the executable stayed the same.
 The selection isn't an input, so `--mutant` and `--since` keep the journal.
 `--mutate-package` decides which packages the build instruments, so in a project of more than one package, another package selection reuses nothing.
 Standard error names how many measured mutants the journal decides, which inputs or suite executables changed since the journal, and each suite executable that `infector` can't read.
 `--mutant ID` always runs its mutant again.
 Use `--fresh` to reuse nothing and start another journal after a change to a file that a suite reads at run time or to a variable that it inherits.
 
-`SIGINT`, `SIGQUIT`, `SIGTERM`, and `SIGHUP` end the running suite or other child at once, and `infector` then reports what it decided.
+`SIGINT`, `SIGQUIT`, `SIGTERM`, and `SIGHUP` stop every active suite, and `infector` then reports what it decided.
 Cabal and its compilers get `SIGTERM` first and up to two seconds to remove their unfinished files.
 Cabal runs without the terminal, so a `source-repository-package` that needs a password or a passphrase can't ask for it.
 Let a credential helper or an SSH agent supply the credential instead.
@@ -92,7 +113,8 @@ infector: 20 killed, 1 survived, 44 not-reached, 24 pending
 infector: interrupted by SIGINT with 24 of the 45 mutants to measure left, and the same command continues from the journal
 ```
 
-Each requested report then lists those mutants as `pending`, and the run that the signal cut leaves no record.
+Each requested report then lists undecided mutants as `pending`.
+Interrupted runs leave no record.
 With `--fresh`, the second line says that the same command without `--fresh` continues from the journal.
 `infector` then ends by the signal, so a shell reports 130 for `SIGINT`, 131 for `SIGQUIT`, 143 for `SIGTERM`, and 129 for `SIGHUP`.
 As process 1 in a container, it exits with that number instead.
@@ -100,10 +122,10 @@ A signal that comes after the last run still lets the campaign write its lines a
 Another signal less than a second after the first belongs to the same interruption and changes nothing.
 A second signal a second or more after the first ends `infector` and every child at once.
 A `SIGHUP` or `SIGTERM` that `infector` started with ignored, as under `nohup`, stays ignored.
-`SIGTSTP` stops `infector` alone, and the running suite or cabal goes on until `infector` continues.
+`SIGTSTP` stops `infector` alone, and running suites or Cabal continue.
 While another campaign holds the project, `infector` prints `infector: waiting for another campaign in this project to end` and waits.
 
-If `SIGKILL` ends the CLI during a command, a separate process stops the command and its process group.
+If `SIGKILL` ends the CLI, a separate guard for each active command stops its process group.
 The CLI can't write an interruption report.
 Run the same command again to continue from the journal.
 Cleanup can't reach a process that left the group or a command whose guard also died.

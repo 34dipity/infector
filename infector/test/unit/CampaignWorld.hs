@@ -39,6 +39,7 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
 import Data.Kind (Type)
 import Data.List (intercalate, isPrefixOf, stripPrefix)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe)
@@ -50,8 +51,10 @@ import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnknownInterface, UsesManifest),
     Program (Finish, Perform),
     ProjectCompiler (ProjectCompiler),
+    ScheduledRun (ScheduledRun),
     Step (
         AppendDurably,
+        AwaitRun,
         CanonicalPath,
         CanonicalWorkingDirectory,
         DirectoriesIn,
@@ -227,6 +230,8 @@ data Event
     | ListedDirectories FilePath
     | Walked FilePath
     | RanSuite RunView FilePath FilePath
+    | -- | The trace paths of all outstanding runs when the world delivers a completion.
+      AwaitedRuns [FilePath]
     | -- | The lines that the program wrote to standard error at once.
       WroteProgress [Text]
     | -- | A request that waits, by the name of its constructor, which answered that a signal interrupted it.
@@ -362,19 +367,23 @@ answer world step = case step of
     MonotonicNanoseconds continue -> case worldClock world of
         [] -> pure (continue (toInteger (length (worldLog world)) + worldElapsed world), world)
         now : later -> pure (continue now, world{worldClock = later})
-    RunWithDeadline deadline run stdout stderr continue -> waitFor "RunWithDeadline" continue $ do
-        let limit = 1000 * toInteger deadline
-            took = maybe 0 (\active -> Map.findWithDefault 0 active (worldDurations world)) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
-            ending started = if took >= limit then RunEndedAs TimedOut else deadlineRunEnding started
-        (started, later) <- runSuite world{worldDeadlines = deadline : worldDeadlines world} run stdout stderr
-        pure (fmap ending started, later{worldElapsed = worldElapsed later + min took limit})
+    RunWithDeadline deadline run stdout stderr continue -> waitFor "RunWithDeadline" continue (timedRun world deadline run stdout stderr)
+    AwaitRun (first@(ScheduledRun deadline run stdout stderr continue) :| others) -> do
+        let traces = [runTraceDirectory suite | ScheduledRun _ suite _ _ _ <- first : others]
+            observed = logged (AwaitedRuns traces) world
+            start = toInteger (length (worldLog world)) + worldElapsed world
+        if Set.size (Set.fromList traces) == length traces then Right () else Left "a concurrent request repeated a trace directory"
+        let action :: String
+            action = if Map.member "INFECTOR_ACTIVE" (runEnvironment run) then "AwaitRun" else "AwaitBaseline"
+        (ending, after) <- waitFor action id (timedRun observed deadline run stdout stderr)
+        pure (continue start (start + worldElapsed after - worldElapsed world) ending, after)
     WriteProgress written next -> pure (next, logged (WroteProgress written) world)
     RunSuite run standardOutput standardError continue -> waitFor "RunSuite" continue (runSuite world run standardOutput standardError)
   where
     {- The answer of a request that waits, given the name of its constructor and its own answer with the world after its work.
     The world's interruption replaces the answer from its request that waits on, and the work stays only when it happened before the signal.
     -}
-    waitFor :: String -> (Waited a -> next) -> Either String (a, World) -> Either String (next, World)
+    waitFor :: String -> (Waited a -> result) -> Either String (a, World) -> Either String (result, World)
     waitFor name continue own = case worldInterruption world of
         Just (Interruption at signal acted)
             | worldWaits world >= at -> do
@@ -384,6 +393,15 @@ answer world step = case step of
 
     counted :: World -> World
     counted later = later{worldWaits = worldWaits world + 1}
+
+-- | Limit a suite run to its deadline and advance the model clock by the time it took.
+timedRun :: World -> Int -> SuiteRun -> FilePath -> FilePath -> Either String (Maybe DeadlineRunEnding, World)
+timedRun world deadline run stdout stderr = do
+    let limit = 1000 * toInteger deadline
+        took = maybe 0 (\active -> Map.findWithDefault 0 active (worldDurations world)) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
+        ending started = if took >= limit then RunEndedAs TimedOut else deadlineRunEnding started
+    (started, later) <- runSuite world{worldDeadlines = deadline : worldDeadlines world} run stdout stderr
+    pure (fmap ending started, later{worldElapsed = worldElapsed later + min took limit})
 
 {- | The ending of a run of a suite and the world after it, or nothing when the suite didn't start.
 The world checks the run's trace directory, its capture, and the rest of what the run assumes.
