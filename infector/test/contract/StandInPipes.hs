@@ -14,6 +14,7 @@ The runtime's event queue reports no end of a named pipe on macOS.
 module StandInPipes (
     StandInPipes (..),
     withStandInPipes,
+    startChildren,
     blockingLines,
     outlivingLines,
     holdingLines,
@@ -72,12 +73,14 @@ It starts both children before its start line, so a release after that line reac
 After the release it closes both pipes and goes on.
 -}
 blockingLines :: String -> StandInPipes -> [String]
-blockingLines line pipes =
+blockingLines line pipes = startChildren line pipes <> ["wait \"$!\"", "exec 3>&- 4<&-"]
+
+-- | Starts both children in the stand-in's group and writes the start line without waiting for them.
+startChildren :: String -> StandInPipes -> [String]
+startChildren line pipes =
     [ "exec 3> " <> quoted (pipesAlive pipes) <> " 4< " <> quoted (pipesRelease pipes)
     , "read -r line <&4 | read -r line &"
     , "printf '%s\\n' " <> quoted line <> " > " <> quoted (pipesStart pipes)
-    , "wait \"$!\""
-    , "exec 3>&- 4<&-"
     ]
 
 {- | The lines of a stand-in that blocks as 'blockingLines' says, and whose group outlives @SIGTERM@, with this start line.
@@ -98,23 +101,30 @@ outlivingLines marker line pipes =
 {- | The lines of a stand-in with this start line that leaves a child in a process group of its own.
 The child holds the stand-in's standard output until the test releases it.
 It moves to its own group through Perl's @setpgrp@, since the shell on Linux turns job control off without a terminal.
-It writes the start line only after the move, and no signal to the stand-in's group reaches it after that line.
+The child confirms the move through a pipe before the parent can exit and the guard can end the group.
+The start line follows the move, so no signal to the stand-in's group reaches the child after that line.
 After the release, the child writes a line to the output it holds and notes in the marker whether the write worked: @written@ or @refused@.
-A stand-in that waits ends after the child, and any other ends at once.
+A stand-in that waits ends after the child, and any other ends after the move.
 -}
 holdingLines :: String -> FilePath -> Bool -> StandInPipes -> [String]
 holdingLines line marker waits pipes =
-    [ "exec 4< " <> quoted (pipesRelease pipes)
-    , "/usr/bin/perl -e " <> quoted holder <> " " <> unwords (map quoted [line, pipesStart pipes, marker]) <> " <&4 &"
-    , "exec 4<&-"
-    ]
-        <> ["wait \"$!\"" | waits]
+    ["exec /usr/bin/perl -e " <> quoted holder <> " " <> unwords (map quoted arguments) <> " < " <> quoted (pipesRelease pipes)]
   where
+    arguments :: [String]
+    arguments = [line, pipesStart pipes, marker, if waits then "1" else "0"]
+
     holder :: String
     holder =
-        "my ($line, $start, $marker) = @ARGV; setpgrp(0, 0) or die; open(my $s, '>', $start) or die; print $s \"$line\\n\"; close $s; <STDIN>; "
-            <> "$SIG{PIPE} = 'IGNORE'; my $written = print STDOUT \"late\\n\"; $written = close(STDOUT) && $written; "
-            <> "open(my $m, '>', $marker) or die; print $m ($written ? \"written\\n\" : \"refused\\n\"); close $m;"
+        unlines
+            [ "my ($line, $start, $marker, $wait) = @ARGV;"
+            , "pipe(my $ready, my $moved) or die;"
+            , "my $child = fork; die unless defined $child;"
+            , "if ($child) { close $moved; <$ready> or die; waitpid($child, 0) if $wait; exit 0; }"
+            , "close $ready; setpgrp(0, 0) or die; print $moved \"ready\\n\"; close $moved;"
+            , "open(my $s, '>', $start) or die; print $s \"$line\\n\"; close $s; <STDIN>;"
+            , "$SIG{PIPE} = 'IGNORE'; my $written = print STDOUT \"late\\n\"; $written = close(STDOUT) && $written;"
+            , "open(my $m, '>', $marker) or die; print $m ($written ? \"written\\n\" : \"refused\\n\"); close $m;"
+            ]
 
 {- | The lines of the file once it holds at least one within ten seconds.
 No event announces the file's lines, so the wait polls the file a millisecond apart.

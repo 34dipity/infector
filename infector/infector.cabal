@@ -89,7 +89,10 @@ library
     src
     plugin/protocol
 
-  c-sources: cbits/signal_arrival.c
+  c-sources:
+    cbits/command_guard.c
+    cbits/signal_arrival.c
+
   exposed-modules:
     Infector.Adapter.CampaignInterpreter
     Infector.Adapter.CaptureWrapper
@@ -131,6 +134,7 @@ library
 
   other-modules:
     Infector.Adapter.GitDiff
+    Infector.Adapter.GuardProtocol
     Infector.Adapter.InterfaceQuery
     Infector.Adapter.PluginBuild
     Infector.Adapter.PluginSources

@@ -8,32 +8,28 @@ date: 2026-12-13
 ## Context
 
 [`SIGKILL` bypasses the interruption handlers](report-an-interrupted-campaign-and-end-by-its-signal.md).
-On Linux a blocked suite still ran four seconds after infector died.
-A looping mutant could outlive its deadline indefinitely.
+On Linux a blocked suite outlived infector by at least four seconds.
 
 ## Decision
 
-For each command the CLI starts a copy of itself as a guard.
-The guard starts the command and watches a private socket.
-Only the campaign holds the peer.
-A [closed connection](https://pubs.opengroup.org/onlinepubs/9799919799/functions/recv.html) ends the command's group.
+The CLI starts a copy of itself to guard each command.
+The guard ends the command's group when the [campaign's socket closes](https://pubs.opengroup.org/onlinepubs/9799919799/functions/recv.html).
 The guard observes exits with [`waitid` and `WNOWAIT`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/waitid.html).
-It [signals the group](https://pubs.opengroup.org/onlinepubs/9799919799/functions/kill.html) before it reaps the leader, while the group ID still belongs to that leader.
+It [signals the group](https://pubs.opengroup.org/onlinepubs/9799919799/functions/kill.html) before reaping the leader, while the leader reserves the group ID.
 
 ## Alternatives
 
-A later campaign can't trust a saved process ID.
-A separate installed helper would need to match the CLI in every installation.
+Process IDs can recur.
+A shared guard needs a protocol to transfer environments and descriptors.
+Each guard can inherit both at launch.
 
 ## Consequences
 
-Each command costs another process.
-A descendant that leaves the group escapes cleanup.
-Killing the guard itself can leave a command running.
+On macOS, 27 short runs took a median of 5.12 seconds per campaign with guards and 4.26 without, over four trials each.
+Cleanup depends on a live guard and group membership.
 
 ## Confirmation
 
-Send `SIGKILL` to infector alone during a build, a query, a baseline, and a mutant run.
-Every group must end on macOS and Linux.
-The next campaign must repeat only unfinished work.
-Reconsider if guard startup dominates short runs.
+Send `SIGKILL` to infector alone during builds, queries, baselines, and mutant runs on macOS and Linux.
+Verify group exit and resumption of unfinished work.
+Reconsider a shared guard if startup limits parallel throughput.

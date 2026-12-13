@@ -19,6 +19,9 @@ Each interrupted run must end by its signal with the core's lines for the interr
 The journal must hold the records of exactly the runs that ended before the signal.
 The run's standard error must reach its end, which shows that no process still writes to it.
 The same command then completes with the report of a campaign that nothing interrupted.
+
+When @SIGKILL@ reaches infector alone, no handler can write the interruption lines or a report.
+The test checks that the held group still ends before it drains standard error.
 -}
 module InterruptedRunContract (interruptedRunTests) where
 
@@ -51,7 +54,7 @@ import Infector.Protocol.Manifest (MutantRecord, mutantRecordId)
 import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (runInfector, runInfectorInterruptible)
 import InterpreterTree (expectedBytes)
-import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, holdingLines, notedWithin, quoted, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, holdingLines, notedWithin, quoted, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (doesFileExist, doesPathExist, getPermissions, renameFile, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath ((</>))
@@ -75,6 +78,7 @@ import WholeRunContract (
     reportIs,
     reportWith,
     standardScenario,
+    stopCampaignAt,
     suiteRecord,
     withProject,
     writeScript,
@@ -98,10 +102,17 @@ interruptedRunTests infector =
                , testCase "writes the native and the Stryker report of an interruption among the mutants' runs with each mutant left pending" (pendingReports infector)
                , testCase "completes a campaign that a signal reaches after its last run, with the lines and the report of a completed campaign, and then ends by that signal" (lateSignal infector)
                , testCase "ends a read of Git at the first signal while a process outside Git's group still holds its output" (heldGitOutput infector)
+               , testCase "ends the children in Git's group when Git exits and keeps the failed lookup" (finishedGit infector)
                , testCase "ends by the signal that interrupts the plugin's build also when the removal of the build's attempt fails" (unremovableAttempt infector)
                , testCase "keeps a hang-up signal that it inherited as ignored, and completes" (ignoredSignal infector IgnoredHangup Hangup)
                , testCase "keeps a termination signal that it inherited as ignored, and completes" (ignoredSignal infector IgnoredTermination Terminate)
                , testCase "takes the end of each child that it starts while it inherited the child signal as ignored, and completes" (ignoredChildSignal infector)
+               , testGroup
+                    "SIGKILL to infector alone"
+                    [ testCase "ends Cabal's group during a build and leaves no report" (killedAlone infector "cabal" [] (\_ _ -> pure ()))
+                    , testCase "ends the suite's group during a baseline and leaves no report" (killedAlone infector "baseline" [] (\_ _ -> pure ()))
+                    , testCase "ends Git's group during a lookup and leaves no report" (killedAlone infector "git" ["--since", "HEAD"] blockingGit)
+                    ]
                ]
 
 -- | Where the test interrupts a campaign.
@@ -359,6 +370,30 @@ lateSignal infector = withProject $ \project -> do
     assertBool ("expected the lines of a completed campaign, but " <> describeEnd run) (completed `ByteString.isInfixOf` runStandardError run && not ("interrupted by" `ByteString.isInfixOf` runStandardError run))
     reportIs project ["layout-test"] statuses
 
+{- | The Git stand-in writes a plausible commit and exits with a failure.
+Two children hold its output open until the guard ends the group.
+The failure must still reach the campaign.
+-}
+finishedGit :: FilePath -> Assertion
+finishedGit infector = withProject $ \project -> do
+    (scenario, _) <- prepared infector project
+    run <- withStandInPipes (projectExpect project) "git" $ \pipes -> do
+        writeScript (projectBin project </> "git") (startChildren "git" pipes <> ["echo 0123456789012345678901234567890123456789", "exit 17"])
+        runInfectorInterruptible
+            DefaultSignals
+            ( \started -> do
+                startedWithin pipes >>= (@?= Just "git")
+                endedWithin pipes >>= assertBool "expected Git's children to end when Git exited"
+                drained started
+            )
+            infector
+            (projectRoot project)
+            (projectDirectory project)
+            (campaignArguments project <> ["--since", "HEAD"])
+            (scenarioEnvironment scenario)
+    endsWith (ExitFailure 64) run
+    runStandardError run @?= "infector: can't resolve the Git commit HEAD\n"
+
 {- | A campaign with @--since@, whose Git stand-in ends at once and leaves a process of a group of its own that holds Git's standard output.
 The test signals once the stand-in started that process, so infector waits for Git's output or for Git's end then.
 Infector ends at the first signal before the first mutant ran, and the process outside Git's group stays until the test releases it.
@@ -511,6 +546,24 @@ pendingReports infector = withProject $ \project -> do
     expected <- either (assertFailure . show) pure (encodeStrykerReport (Map.singleton path source) (Report (Map.singleton "layout:test:layout-test" record) (Map.singleton path [ReportedMutant mutant status | (mutant, status, _) <- cut])))
     expectedBytes stryker >>= (@?= expected)
     assertBool "expected a pending mutant in the Stryker report" ("\"status\": \"Pending\"" `ByteString.isInfixOf` expected)
+
+-- | A forced stop before the first mutant leaves no journal entry, and a later campaign can still complete.
+killedAlone :: FilePath -> String -> [String] -> (Project -> StandInPipes -> IO ()) -> Assertion
+killedAlone infector key extra setup = withProject $ \project -> do
+    (scenario, Measured statuses _ _) <- prepared infector project
+    let arguments = campaignArguments project
+        environment = scenarioEnvironment scenario
+    withStandInPipes (projectExpect project) key $ \pipes -> do
+        setup project pipes
+        stopCampaignAt infector project scenario (arguments <> extra) key pipes
+    journalRecords project >>= (@?= [])
+    rerun <- runInfector infector (projectRoot project) (projectDirectory project) arguments environment
+    completesWithReport (ExitFailure 1) rerun
+    reportIs project ["layout-test"] statuses
+
+-- | The Git stand-in waits in the same group as its two children.
+blockingGit :: Project -> StandInPipes -> IO ()
+blockingGit project pipes = writeScript (projectBin project </> "git") (blockingLines "git" pipes)
 
 {- | A run that starts with this signal ignored keeps it ignored.
 The signal then changes nothing while the first mutant's run waits, and the run completes.

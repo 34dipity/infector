@@ -21,7 +21,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import Infector.Adapter.CampaignInterpreter (interpretProjectWithin, performWithin)
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, endChildren, interruptIfRecorded, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (Program, Step (InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
@@ -36,7 +36,7 @@ import System.FilePath (takeDirectory, (<.>), (</>))
 import System.Info (os)
 import System.Process (proc)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (Assertion, assertBool, testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 
 interpreterInterruptionTests :: TestTree
 interpreterInterruptionTests =
@@ -48,6 +48,7 @@ interpreterInterruptionTests =
         , testCase "starts no package tool after the record ended the compiler's wait" noLaterChild
         , testCase "ends the wait for a compiler's output at the record while a process outside the compiler's group holds the output, and closes infector's end of it" heldOutput
         , testCase "ends the group of a running child for a second signal" secondSignal
+        , testCase "rejects a guard that ends without a start reply or an exit report" missingGuardReport
         , testCase "ends a suite whose group ignores SIGTERM at once, whatever the grace of a building child" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
         , testCase "ends a building child's group that outlives SIGTERM with SIGKILL once the grace passed" buildingAfterGrace
@@ -341,6 +342,25 @@ lateRecord = withBase $ \base -> exclusively $ do
     endingOf supervisor executable =
         either (\(Interruption signal) -> Left signal) Right
             <$> try (startChild supervisor KilledAtOnce (proc executable []) >>= awaitChild supervisor . snd)
+
+-- | A guard's successful exit gives no suite result, even after it acknowledged the start.
+missingGuardReport :: Assertion
+missingGuardReport = withBase $ \base -> exclusively $ do
+    let executable = base </> "guard"
+        install reply = standIn executable (["dd bs=1 count=1 >/dev/null 2>&1"] <> reply <> ["exit 0"])
+    supervisor <- newGuardedSupervisor (pure executable)
+    let start = startChild supervisor KilledAtOnce (proc "/bin/sh" ["-c", "exit 17"])
+    install []
+    failedStart <- within (try @GuardFailure start)
+    case failedStart of
+        Just (Left GuardFailure) -> pure ()
+        _ -> assertFailure "expected the missing reply to fail the start"
+    install ["printf A >&0"]
+    (_, child) <- within start >>= maybe (assertFailure "expected an acknowledged start") pure
+    failedWait <- within (try @GuardFailure (awaitChild supervisor child))
+    case failedWait of
+        Just (Left GuardFailure) -> pure ()
+        _ -> assertFailure "expected the missing report to fail the wait"
 
 -- | The platform's numbers of the signals equal the numbers that the core reports in an exit status.
 signalNumbers :: Assertion

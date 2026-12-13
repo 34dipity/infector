@@ -15,7 +15,9 @@ Every request that waits for a process, and the wait for the project's lock, run
 Each child leads a process group of its own, and cabal a session of its own.
 A request that waits notices the supervisor's record of an interrupting signal before it starts and while it waits.
 It then ends its child's group and answers with the recorded signal, so every later request that waits answers so before it starts.
-Cabal's group gets @SIGTERM@ first and @SIGKILL@ only after the supervisor's grace, and every other child's group gets @SIGKILL@ at once.
+Cabal gets @SIGTERM@ first and a grace period to exit.
+Other commands get @SIGKILL@ at once.
+A guard also ends any group members that outlive their leader.
 A request that doesn't wait never looks at the record.
 
 Four requests read the state of the process itself: @CanonicalWorkingDirectory@, @EnvironmentEntries@, @ExecutablePath@, and @RunCabal@.
@@ -452,8 +454,9 @@ An unset @PATH@ makes the search fail with an IO error, which also answers that 
 A relative or an empty entry of the search path names a file relative to infector's own working directory, so the start takes the found path made absolute.
 Both of cabal's output streams get a duplicate of infector's standard error, since the start closes the handles that it gets, and the interpreter relays nothing.
 Cabal starts in a session of its own, so the record's signals reach the compilers and linkers that it started together with it.
-The record gives that group @SIGTERM@, so cabal and GHC can remove their unfinished files, and @SIGKILL@ only when cabal outlives the supervisor's grace.
-A member of the group that outlives cabal's reap gets no further signal.
+The group gets @SIGTERM@ so Cabal and GHC can remove unfinished files.
+The supervisor requests @SIGKILL@ if the grace period expires.
+A guard ends the remaining group members before reaping Cabal, even on a normal exit.
 Its writes to a terminal never stop for the terminal's job control.
 -}
 runCabal :: Supervisor -> [String] -> Map String String -> FilePath -> IO (Maybe ProcessEnding)
