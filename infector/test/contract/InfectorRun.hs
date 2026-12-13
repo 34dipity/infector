@@ -52,7 +52,7 @@ runInfectorReadingError reader = checkedRun (runExactlyReadingError reader)
 
 {- | Runs @infector@ as 'runInfector' does, with the same checks, the same environment, the lock, and the deadline, as the leader of a process group of its own.
 It starts with these dispositions of the hang-up and termination signals, and the action may signal it and its group while it runs.
-The action gets the process's id and its standard error's pipe, which it must drain, and the run's standard error holds the bytes that the action gives.
+The action gets the process id and drains the socket that carries standard error.
 -}
 runInfectorInterruptible :: StartingSignals -> (Interruptible -> IO ByteString) -> FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run
 runInfectorInterruptible signals action = checkedRun (runExactlyInterruptible signals action)

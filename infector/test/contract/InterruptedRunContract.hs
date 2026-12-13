@@ -138,7 +138,7 @@ send target signal started = case target of
     Alone -> signalProcess (platformSignal signal) (interruptibleProcess started)
     Group -> signalProcessGroup (platformSignal signal) (interruptibleProcess started)
 
-{- | Infector's standard error up to its end, which arrives once no process holds the pipe.
+{- | Infector's standard error up to its end, which arrives once no process holds the socket pair's writing end.
 The case fails when the end doesn't arrive within ten seconds, since a process that outlived infector still holds it then.
 -}
 drained :: Interruptible -> IO ByteString
