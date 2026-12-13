@@ -1019,7 +1019,8 @@ A path with a lone surrogate fails as a path that isn't Unicode, before a path t
 It takes the environment's snapshot, 16 random bytes for the salt and the run id, and the path of the running executable.
 An answer of another count than 16 random bytes fails the campaign with that count.
 Every failure that the program can decide from these reads comes before its first write, so a run that can't start leaves the project without `dist-infector`.
-It then makes the workspace's directories, lists the runs directory, and removes the earlier runs if there are any.
+It then makes the workspace's directories, lists the runs directory, and opens the journal.
+It keeps the earlier runs that a record names, or every earlier run if it can't read the journal, and removes the rest.
 The removal takes each named entry whatever its kind, a symbolic link without its target, and a name without an entry is no failure.
 It makes the run's directory with a request that answers whether the directory is new.
 A listed directory must exist, so a trace directory or the capture directory that vanished ends the run and never reads as empty.

@@ -140,7 +140,7 @@ runDirectory root (RunId run) = runsDirectory root </> Text.unpack (renderDigest
 
 {- | The earlier runs among the entries of the runs directory, given the current run's id and the entries' names, in ascending order without repeats.
 An entry belongs to an earlier run when its name is 16 lowercase hexadecimal digits other than the current run id's.
-The program removes them when a run starts, so the current run never belongs to them, and neither does an entry with another name.
+The campaign consults the journal before removing any of them.
 The result holds run ids, so the program parses no name and can't name a path of its own choosing for a removal.
 -}
 earlierRuns :: RunId -> [FilePath] -> [RunId]
