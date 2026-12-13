@@ -60,7 +60,7 @@ import Infector.Core.ProcessEnding (endingOfCode, interruptingSignalOf)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitSuccess, exitWith)
 import System.IO (Handle, IOMode (ReadWriteMode), hClose, hGetContents, withBinaryFile)
 import System.IO.Error (isDoesNotExistError, isPermissionError)
-import System.Posix.Process (getProcessID)
+import System.Posix.Process (exitImmediately, getProcessID)
 import System.Posix.Signals (Handler (Catch, Default), Signal, installHandler, sigCHLD, sigHUP, sigINT, sigKILL, sigQUIT, sigTERM, signalProcessGroup)
 import System.Posix.Types (ProcessID)
 import System.Process (CreateProcess (close_fds, create_group, new_session, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, UseHandle), createProcess, getPid, getProcessExitCode, waitForProcess)
@@ -314,10 +314,10 @@ installInterruptHandlers supervisor = for_ [minBound .. maxBound] $ \signal -> d
         when (delivery == SecondSignal) $ do
             endChildren supervisor
             place <- currentPlace
-            -- The handler runs in a thread of its own, where an exit would end only that thread.
+            -- The handler runs in a thread of its own, where 'exitWith' would end only that thread.
             case processEnd place Nothing (Interrupted signal) of
-                ExitWithStatus code -> shutdownHaskellAndExit (fromIntegral code) 1
-                EndBySignal ending -> shutdownHaskellAndSignal (platformSignal ending) 1
+                ExitWithStatus code -> exitImmediately (ExitFailure code)
+                EndBySignal ending -> endBySignal ending
 
 foreign import capi unsafe "signal.h value SIG_IGN" ignoredDisposition :: FunPtr (CInt -> IO ())
 
@@ -333,7 +333,7 @@ resetChildSignal = void (installHandler sigCHLD Default Nothing)
 {- | Ends the process with the status, or by the signal that the record holds, as 'processEnd' decides.
 A signal recorded after the campaign's last wait thus ends the process after the lines and the reports of the campaign's own status.
 A signal that reached the process before its handler ran counts as recorded, as 'firstArrival' notes it.
-GHC's runtime restores the signal's default disposition, raises the signal, and exits with 255 only if the signal didn't end the process.
+The calling thread raises the signal under its default disposition.
 -}
 endWith :: Supervisor -> ExitStatus -> IO a
 endWith supervisor status = do
@@ -343,7 +343,7 @@ endWith supervisor status = do
     case processEnd place ((recordedSignal <$> recorded) <|> arrived) status of
         ExitWithStatus 0 -> exitSuccess
         ExitWithStatus code -> exitWith (ExitFailure code)
-        EndBySignal signal -> shutdownHaskellAndSignal (platformSignal signal) 0 >> exitWith (ExitFailure 255)
+        EndBySignal signal -> endBySignal signal
 
 -- | The place of this process in its PID namespace.
 currentPlace :: IO ProcessPlace
@@ -360,8 +360,10 @@ foreign import ccall unsafe "infector_note_arrivals" noteArrivals :: CInt -> IO 
 
 foreign import ccall unsafe "infector_first_arrival" noteOfFirstArrival :: IO CInt
 
--- | The runtime's shutdown that ends the process by a signal, where a fast exit skips the runtime's own shutdown.
-foreign import ccall "shutdownHaskellAndSignal" shutdownHaskellAndSignal :: CInt -> CInt -> IO ()
+{- | Raise the signal in the calling thread.
+On macOS the runtime's signal to the whole process can lose the race to its fallback exit with status 255.
+-}
+endBySignal :: InterruptingSignal -> IO a
+endBySignal signal = raiseDefault (platformSignal signal) >> exitImmediately (ExitFailure 255)
 
--- | The runtime's shutdown that ends the process with a status from any thread, where a fast exit skips the runtime's own shutdown.
-foreign import ccall "shutdownHaskellAndExit" shutdownHaskellAndExit :: CInt -> CInt -> IO ()
+foreign import ccall unsafe "infector_raise_default" raiseDefault :: CInt -> IO ()

@@ -1492,8 +1492,12 @@ infector: interrupted by SIGINT with 24 of the 45 mutants to measure left, and t
 With `--fresh`, the second line ends with `and the same command without --fresh continues from the journal`, since `--fresh` would start another journal.
 
 The status `Interrupted` of `Infector.Core.ExitStatus` names the signal.
-`endWith` ends the process by the signal's default action through the runtime's `shutdownHaskellAndSignal`, so a shell reports 130, 131, 143, or 129.
-As process 1, which a signal with its default action never ends, it exits with 128 plus the signal's number instead.
+`endWith` ends the process by the signal's default action, so a shell reports 130, 131, 143, or 129.
+GHC's [`shutdownHaskellAndSignal`](https://github.com/ghc/ghc/blob/ghc-9.14.2-release/rts/RtsStartup.c#L692-L741) signals the whole process and then exits with 255 if control returns.
+On macOS another thread can receive that signal too late.
+In infector the calling thread restores the default action, unblocks the signal, and sends it to itself with [`raise`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/raise.html).
+One C call keeps all three operations on the same thread.
+As process 1, infector exits with 128 plus the signal's number because the signal's default action can't end that process.
 A signal after the last request that waits lets the campaign complete its lines and reports, and `endWith` then ends the process by that signal as well.
 A report that an interrupted campaign can't write gets its line, and the process still ends by the signal.
 GHC's runtime runs each Haskell handler in a thread of its own once a capability is free, so a busy campaign can reach `endWith` before the handler ran.

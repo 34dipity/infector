@@ -5,6 +5,7 @@
  * The supervisor reads this note just before the process ends, so a signal whose Haskell handler hasn't run yet still ends the process.
  */
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 
@@ -51,4 +52,19 @@ int infector_note_arrivals(int signal)
 int infector_first_arrival(void)
 {
     return atomic_load(&first_arrival);
+}
+
+/*
+ * A process can exit before another thread receives a signal sent to the whole process.
+ * Unblock and raise it on the calling thread before the runtime can switch threads.
+ */
+void infector_raise_default(int signo)
+{
+    struct sigaction action = { .sa_handler = SIG_DFL };
+    sigset_t signals;
+    if (sigemptyset(&action.sa_mask) == 0 && sigaction(signo, &action, NULL) == 0 &&
+        sigemptyset(&signals) == 0 && sigaddset(&signals, signo) == 0 &&
+        pthread_sigmask(SIG_UNBLOCK, &signals, NULL) == 0) {
+        raise(signo);
+    }
 }
