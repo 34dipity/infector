@@ -71,6 +71,8 @@ A journaled run survives a killed `infector`, and after a power loss the newest 
 A later `infector run` runs both baselines again and takes each journaled run whose inputs still match instead of running it again.
 The inputs are the `infector` executable, the plugin, the compiler, the build's units and manifests, the mutable sources, each suite's captured invocation, and the suite's executable.
 If `cabal path` reports a different `abi-tag` for the compiler or stops reporting one, `infector` measures the mutants again even when you supply the plugin.
+Keep the directories in `PATH` in the same order between runs.
+Changing the order can make Cabal reconfigure packages even when the journal still supplies every mutant result.
 A journaled run also needs a time within the suite's new deadline, or for a run that timed out, a deadline at least as long.
 The selection isn't an input, so `--mutant` and `--since` keep the journal.
 `--mutate-package` decides which packages the build instruments, so in a project of more than one package, another package selection reuses nothing.
@@ -109,8 +111,9 @@ Each format includes the source used to check the manifest and the same mutant I
 The native report records each suite's outcome under the mutant's `runs` field.
 Stryker reports use schema version `"2"` and display thresholds of 60 and 80.
 The campaign exit code depends on the native results.
-An interrupted campaign's native report counts `pending` in its `summary`, has format 4 because of those mutants, and records 128 plus the signal's number as its `exit-code`.
-Its Stryker report shows each such mutant as `Pending`.
+When an interruption leaves undecided mutants, the native report uses format 4 and counts them as `pending` in its `summary`.
+The Stryker report shows each undecided mutant as `Pending`.
+The native report of an interrupted campaign records 128 plus the signal number as its `exit-code`.
 
 ## Verify the source distributions
 

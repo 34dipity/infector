@@ -674,6 +674,10 @@ The function `readInterfaceUsage` in `Infector.Core.InterfaceUsage` decodes one 
 Each fingerprint has 32 lowercase hexadecimal digits, and the first 16 digits of the source fingerprint form the source digest.
 A failed query or a malformed response gives no evidence.
 
+The supervisor reads the full response while it waits for the compiler's exit status.
+If another process holds the output pipe open after the compiler exits, an interruption still ends the read.
+An interruption during the read leaves the cache unchanged.
+
 The responses in `infector/fixtures/interface-usage` cover all three supported GHC series.
 A plugin registers `witness.txt` and a second file whose path includes quotes and a line feed for the module `Registered`.
 The module `Forged` has rule names that resemble file entries and no file dependencies.
@@ -1195,7 +1199,9 @@ Experiment 4 showed that the wrapper flag belongs to the reconfigure key.
 Adding `--test-wrapper` after a `cabal build` with the same plugin flags reconfigured every local unit, libraries included, while `--test-show-details` didn't count.
 With a plugin that returned a fingerprint, no module recompiled during that reconfigure.
 A `cabal build` with the identical wrapper flag avoided that reconfigure and didn't run the wrapper, and repeating the same `cabal test` rebuilt nothing.
-One `cabal test` invocation builds and captures, and every other invocation on the build directory carries the identical wrapper flag.
+When the campaign needs a separate `cabal build`, it passes the same `--test-wrapper` to the build and to the `cabal test` that captures the suites.
+The earlier `cabal test all:tests --dry-run` can list configuration changes without applying them.
+On containers at `953428ad`, a second campaign kept the 18 local `setup-config` files and all 15 suite executables unchanged.
 
 When no capture appears, the CLI derives the environment from `plan.json` and the `.cabal` files, and the report states that it did so.
 The derivation reproduces the variables that experiment 4 observed, `<pkg>_datadir` for every local package, `HASKELL_DIST_DIR`, `HPCTIXFILE` under coverage, and the additions to `PATH`.
@@ -2154,8 +2160,9 @@ They interrupt the wait for the project's lock, cabal's build, a baseline, a mut
 A held stand-in and two children of its own keep a liveness pipe open, so the pipe's end shows that the stand-in's whole group ended.
 Only one of those children reads the pipe that releases them, since a second reader of a named pipe on macOS once stayed blocked after the pipe's end.
 Between two runs, the test fills infector's standard error, so infector waits to write the first run's line after its record reached the journal.
-On macOS a write that doesn't fit grows a pipe up to 64 KiB while all pipes of the system take less than 16 MiB.
-Every fill thus goes on until the pipe holds 64 KiB, which no later write can grow.
+The test connects standard error to one end of an `AF_UNIX` stream socket pair.
+It writes in nonblocking mode until even one byte would block and restores blocking mode before releasing the held suite.
+The next write waits for a read on both macOS and Linux, regardless of the socket buffer size.
 GHC's runtime runs a signal's Haskell handler only some time after the signal arrived, so infector may start the next run before the record holds the signal.
 The next run's stand-in thus waits as well, and the record then ends that run.
 Each run must end by its signal with the core's lines and keep the journal's records of the runs before the signal.
@@ -2717,7 +2724,7 @@ Cabal's spelling of a suite in a package below the project root, or in a project
 The second container run of commit `14f55dc` ran the contract suite and the acceptance test on `linux/amd64` under emulation and a UTF-8 locale, and both passed.
 Testing on native Linux under a non-UTF-8 locale remains part of the platform work.
 A check of the dependency closure in cabal's plan would close what `ghc-free-components` leaves open, a dependency on `ghc` through another package.
-The `warnings` gate refuses no diagnostic of a C compiler yet, and that waits until the project holds C sources.
+The `warnings` gate checks GHC diagnostics and misses C compiler diagnostics for `infector/cbits/signal_arrival.c`.
 It also misses a diagnostic header that the output of another job splits across lines, which a later change of the decision may close.
 It misses a header whose file touches text with a colon and no space between, such as `details):src/A.hs:3:5: error:` or the text of an operating system command without a terminator.
 Reading the location from the right end of the word would close that case.
