@@ -2,9 +2,11 @@
 
 Run `infector run` in the directory containing your Cabal project or standalone package.
 The command builds the project, applies ignore directives, and checks the remaining selected mutations for equivalence before starting any test executable.
-Status 0 covers an empty selection or a report containing only `killed`, `equivalent`, `duplicate`, and `ignored` results.
-Exit status 1 means at least one mutation survived or no suite reached it.
-Exit status 2 means a result was inconclusive and the run found no undetected mutation.
+The default requires the tests to detect every mutation that counts toward the score.
+You can [choose a score threshold](#choose-a-score-threshold) for a completed campaign.
+Exit status 0 means the campaign passed, including an empty selection.
+Status 1 means the score fell short.
+Status 2 means the score passed or had no data, but an inconclusive result remains.
 A failing baseline exits with status 3, a failing build with status 4, and an infrastructure error with status 5.
 An interrupted campaign ends by its signal, as [Resume an interrupted campaign](#resume-an-interrupted-campaign) describes.
 Use `infector run --mutant ID` to rerun one change after adding an assertion.
@@ -93,6 +95,27 @@ Each skipped ID appears as `duplicate` with a `duplicate-of` ID in native format
 The representative contributes once to the score.
 The default measures each ID independently, including when a suite reads `INFECTOR_ACTIVE`.
 Use `--mutant ID` to measure any member on its own.
+
+## Choose a score threshold
+
+Use `infector run --min-score 75` to require a score of at least 75%.
+Enter a number from 0 to 100 without `%`.
+The CLI accepts both `--min-score 65.625` and `--min-score=65.625`.
+
+Divide the number of kills by the total number of killed, surviving, and unreached mutants.
+With 21 kills among 32 mutants, `--min-score 65.625` passes.
+The same counts fall short of 65.626%.
+The comparison uses the exact counts.
+The score excludes ignored mutants, equivalent mutants, and skipped duplicates.
+An inconclusive result stays outside the score and still gives status 2 if the score passes.
+The CLI reports no data when the denominator is zero.
+An inconclusive result then gives status 2.
+Otherwise the command exits with status 0.
+
+Changing the threshold reuses eligible journal entries.
+The native report records the resulting exit code.
+Stryker's display thresholds stay the same.
+An interrupted campaign keeps its signal even if the partial score meets the threshold.
 
 ## Run independent mutations in parallel
 

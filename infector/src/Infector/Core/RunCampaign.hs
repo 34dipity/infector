@@ -84,8 +84,8 @@ import Infector.Core.CampaignProgram (
  )
 import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFailure, decodeCaptureFile)
 import Infector.Core.CaptureProtocol (RunId, runIdOf, saltLength, snapshotOf, snapshotVariables)
-import Infector.Core.CommandLine (Command (CampaignCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), RunSettings (RunSettings, runJournal), UsageError (ConflictingReportDestination), parseCommandLine)
-import Infector.Core.ExitStatus (ExitStatus (Interrupted))
+import Infector.Core.CommandLine (Command (CampaignCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), RunSettings (RunSettings, runJournal, runMinimumScore), UsageError (ConflictingReportDestination), parseCommandLine)
+import Infector.Core.ExitStatus (ExitStatus (Interrupted), scoredExitStatus)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy), waited)
 import Infector.Core.MutableSources (ComponentSources (sourcesComponent), MutableSources (mutablePaths), SourceComponent (Executable, ForeignLibrary, PublicLibrary, SubLibrary), candidatePaths, configuredSources, mutableSources, testsBuildLibrary)
 import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), decidedFrom, startMutantPhase)
@@ -93,10 +93,11 @@ import Infector.Core.ParallelPhase (Attempt (Confirming), Event (Concluded, Dupl
 import Infector.Core.Pipeline (
     CaptureEntries (captureFileNames, failureMarkerNames),
     InterruptionPoint (BeforeMutantRuns, DuringMutantRuns),
-    RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, HelpRequested, UsageFailed),
+    RunOutcome (CampaignInterrupted, CampaignStopped, HelpRequested, UsageFailed),
     bundledPluginAbi,
     cabalRequest,
     campaignBuildPlan,
+    campaignCompletedWith,
     campaignEnvironment,
     captureEntries,
     currentHashes,
@@ -184,6 +185,7 @@ A suite that fails the check runs alone.
 The schedule then keeps up to that many runs in flight, one of each mutant, and confirms a timeout of an overlapping run alone.
 Once the mutant phase completed, the journal keeps only its matching records, and the earlier runs that none of them names go after that.
 The program writes each requested format from the verified source snapshot and ends with the completed campaign's counts.
+With @--min-score@, the native report records the outcome of the score comparison.
 A signal that interrupts a request that waits before the first run of a mutant ends the program with that signal.
 A signal that interrupts a run of a mutant ends the phase, and the journal and the runs stay unchanged.
 The program then writes each requested format, where the runs, the journal's records, the proofs, and the reach decide the statuses, and every other selected mutant is @pending@.
@@ -230,7 +232,7 @@ runWithOptions settings wrapper separator options = do
             pure $ case result of
                 Left (Failed failure) -> (CampaignStopped failure, Map.empty)
                 Left (Cut signal) -> (CampaignInterrupted signal BeforeMutantRuns, Map.empty)
-                Right (Completed results output) -> (CampaignCompleted (summarize results) output, results)
+                Right (Completed results output) -> (campaignCompletedWith (runMinimumScore settings) (summarize results) output, results)
                 Right (CutAmongRuns signal results measured) -> (CampaignInterrupted signal (DuringMutantRuns (runJournal settings) (summarize results) measured), results)
 
 -- | Why a campaign stopped before its end.
@@ -289,7 +291,7 @@ writeDurably path bytes = decided . writtenFile path =<< ask (WriteFileDurably p
 
 -- | The campaign of these run options, which ends with its results or with the results that a signal left.
 campaign :: RunSettings -> FilePath -> [ReportRequest] -> Campaign FilePath -> Char -> RunOptions -> Campaign CampaignEnd
-campaign (RunSettings grouping journal jobs) root targets wrapper separator options = do
+campaign settings@(RunSettings grouping journal jobs) root targets wrapper separator options = do
     let resolve reference = decided . maybe (Left (InvalidGitReference reference)) Right =<< await (ResolveGitCommit root reference id)
     commit <- traverse resolve (optionSince options)
     entriesAtRoot <- ask (RegularFilesIn root id)
@@ -525,7 +527,9 @@ campaign (RunSettings grouping journal jobs) root targets wrapper separator opti
     let finished = campaignReport setups reported
         verdicts = fmap (fmap (\(SuiteExecution observation _) -> observationStatus observation)) executions
         terminal = terminalReportWithReasons reasons options executions sources reach finished
-    writeReports duplicates reasons baselineStatus (Interrupted . fst <$> cut) verdicts finished
+        -- An interruption takes precedence over the partial score.
+        gate = (`scoredExitStatus` summarize statuses) <$> runMinimumScore settings
+    writeReports duplicates reasons baselineStatus (maybe gate (Just . Interrupted . fst) cut) verdicts finished
     pure (maybe (Completed statuses terminal) (\(signal, measuredCount) -> CutAmongRuns signal statuses measuredCount) cut)
 
 {- | What the measurement of the mutants gives: the statuses that it decided, the runs, and the duplicates.

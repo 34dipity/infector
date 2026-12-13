@@ -22,12 +22,12 @@ import Infector.Core.CampaignFailure (CampaignFailure (BuildFailedWithStatus, Mi
 import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler), Step (RandomBytes), abortLine)
 import Infector.Core.CaptureProtocol (renderSalt, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
-import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), usageText)
+import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, captureEntries, currentHashes, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, currentHashes, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
-import Infector.Core.Result (MutantStatus (Killed, NotReached, Pending, Survived, Timeout), summarize)
+import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
 import Infector.Protocol.Digest (digestOf)
 import Infector.Protocol.Manifest (MutantRecord (MutantRecord), mutantRecordId)
@@ -190,6 +190,24 @@ pipelineTests =
             , testCase "writes the report lines for a completed campaign and exits with the status of its counts" $
                 [outcomeExit (CampaignCompleted (summarize statuses) ["result"]) | statuses <- [[], [Killed, Survived], [Killed, Timeout]]]
                     @?= [(["result"], GatePassed), (["result"], UndetectedMutants), (["result"], InconclusiveResults)]
+            , testCase "adds one line with the exact score and the minimum as entered, and exits by the score" $ do
+                let completed :: String -> [MutantStatus] -> IO ([Text], ExitStatus)
+                    completed value statuses = case parseMinimumScore value of
+                        Just threshold -> pure (outcomeExit (campaignCompletedWith (Just threshold) (summarize statuses) ["result"]))
+                        Nothing -> assertFailure ("expected a minimum for " <> value)
+                    scored = replicate 21 Killed <> replicate 6 Survived <> replicate 5 NotReached
+                completed "65.625" scored >>= (@?= (["result", "infector: score 21/32 meets the minimum of 65.625%"], GatePassed))
+                completed "065.62500000000001" scored >>= (@?= (["result", "infector: score 21/32 falls below the minimum of 065.62500000000001%"], UndetectedMutants))
+                completed "0" [Survived, Timeout] >>= (@?= (["result", "infector: score 0/1 meets the minimum of 0%"], InconclusiveResults))
+                completed "100" [Killed, Timeout, Survived] >>= (@?= (["result", "infector: score 1/2 falls below the minimum of 100%"], UndetectedMutants))
+                completed "50" [Ignored, Timeout] >>= (@?= (["result", "infector: score 0/0 has no data for the minimum of 50%"], InconclusiveResults))
+                completed "50" [] >>= (@?= (["result", "infector: score 0/0 has no data for the minimum of 50%"], GatePassed))
+            , testCase "matches a completion with a minimum as a completed campaign and gives the default without one" $ do
+                case campaignCompletedWith (parseMinimumScore "50") (summarize [Killed]) ["result"] of
+                    CampaignCompleted summary lines' -> (summary, lines') @?= (summarize [Killed], ["result"])
+                    other -> assertFailure (show other)
+                campaignCompletedWith Nothing (summarize [Survived]) ["result"] @?= CampaignCompleted (summarize [Survived]) ["result"]
+                outcomeExit (campaignCompletedWith Nothing (summarize [Survived]) ["result"]) @?= (["result"], UndetectedMutants)
             , testCase "writes one line for an interruption before the first mutant ran, and ends by the signal" $
                 [outcomeExit (CampaignInterrupted signal BeforeMutantRuns) | signal <- [minBound .. maxBound]]
                     @?= [ (["infector: interrupted by SIGHUP before the first mutant ran"], Interrupted Hangup)

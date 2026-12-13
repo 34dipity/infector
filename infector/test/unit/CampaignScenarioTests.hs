@@ -72,7 +72,7 @@ import Infector.Core.CampaignFailure (
 import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request, temporaryPath)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
-import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (EmptyValue, InvalidJobs, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
+import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
@@ -163,6 +163,8 @@ campaignScenarioTests =
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
+            , testCase "changes the exit status across one third without measuring any mutant again" minimumScoreCampaign
+            , testCase "preserves the status without score data or after an interruption" minimumScoreWithoutData
             , testCase "completes an empty selection without any suite launches" noMutant
             , testCase "replays cabal's prepended segment and removed variable in every suite run" replay
             , testCase "empties the journal, removes the earlier run, measures every mutant again, and keeps the session file's path in a second campaign with --fresh" freshCampaign
@@ -316,7 +318,7 @@ ignoredCampaign = do
         @?= (["infector: 1 killed"], ["infector: stale ignore directive at src/Layout.hs:1:1: Nothing<U+000A>here.", "infector: 1 mutant selected: 1 to measure"])
     (parallel, concurrent) <- campaign world (arguments <> ["--jobs=2"])
     (parallel, reportOf concurrent, sort (mutantRuns concurrent)) @?= (outcome, reportOf after, sort (mutantRuns after))
-    for_ [arguments, arguments <> ["--jobs=2"]] $ \options -> do
+    for_ [arguments, arguments <> ["--jobs=2"], arguments <> ["--min-score=0"]] $ \options -> do
         (_, whole) <- campaign world options
         (interruption, halted) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole) world) options
         case interruption of
@@ -707,6 +709,44 @@ onlyInconclusive = do
     let names = map digits (fixtureIds values)
     (outcome, _) <- campaign (withActs suiteExecutable ((Nothing, SuiteAct names (Just (ExitedWith 0))) : [(Just name, SuiteAct [] (Just (ExitedWith 0))) | name <- names]) (layoutWorld values)) arguments
     snd (outcomeExit outcome) @?= InconclusiveResults
+
+{- | The fixture scores one third and leaves one result inconclusive.
+The two thresholds straddle the exact score, so the status changes from 2 to 1 without another measurement.
+-}
+minimumScoreCampaign :: Assertion
+minimumScoreCampaign = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    let report status = Just (annotatedReport values (ReportAnnotations Map.empty Map.empty Map.empty) BaselinePassed (Just status) (map snd (fixtureRecords values)) [[(suiteId, Killed)], [(suiteId, Survived)], [], [(suiteId, NotActivated)]])
+    -- The default status as an explicit code writes the default report's bytes.
+    (snd (outcomeExit first), reportOf afterFirst) @?= (UndetectedMutants, report UndetectedMutants)
+    for_ [(["--min-score", "33.33333333333333333333"], "33.33333333333333333333", "meets", InconclusiveResults), (["--min-score=33.33333333333333333334"], "33.33333333333333333334", "falls below", UndetectedMutants), (["--min-score", "0", "--jobs=2"], "0", "meets", InconclusiveResults)] $ \(option, value, verdict, status) -> do
+        (reused, afterReuse) <- campaign (nextCampaign 17 afterFirst) (arguments <> option)
+        outcomeExit reused @?= (fst (outcomeExit first) <> ["infector: score 1/3 " <> verdict <> " the minimum of " <> value <> "%"], status)
+        (mutantRuns afterReuse, reportOf afterReuse, Map.lookup (journalPath root) (worldEntries afterReuse)) @?= ([], report status, Map.lookup (journalPath root) (worldEntries afterFirst))
+        (measured, afterMeasurement) <- campaign (layoutWorld values) (arguments <> option)
+        (outcomeExit measured, reportOf afterMeasurement) @?= (outcomeExit reused, reportOf afterReuse)
+
+-- | Check that a zero denominator preserves the status and that an interruption preserves the signal.
+minimumScoreWithoutData :: Assertion
+minimumScoreWithoutData = do
+    values <- either assertFailure pure fixture
+    binding <- directiveAt 2 "The order of ties can vary." (fixtureIds values)
+    ignoring <- withDirectives layoutManifestPath [binding] (layoutWorld values)
+    (ignored, _) <- campaign ignoring (arguments <> ["--min-score", "50"])
+    outcomeExit ignored @?= (["infector: 4 ignored", "infector: score 0/0 has no data for the minimum of 50%"], GatePassed)
+    let names = map digits (fixtureIds values)
+        inconclusive = withActs suiteExecutable ((Nothing, SuiteAct names (Just (ExitedWith 0))) : [(Just name, SuiteAct [] (Just (ExitedWith 0))) | name <- names]) (layoutWorld values)
+    (usual, afterUsual) <- campaign inconclusive arguments
+    (scored, afterScored) <- campaign inconclusive (arguments <> ["--min-score=100"])
+    outcomeExit scored @?= (fst (outcomeExit usual) <> ["infector: score 0/0 has no data for the minimum of 100%"], InconclusiveResults)
+    reportOf afterScored @?= reportOf afterUsual
+    (_, whole) <- campaign (layoutWorld values) arguments
+    let cut = interruptedBefore Interrupt (waitsBeforeMutantRuns whole) (layoutWorld values)
+    (interrupted, halted) <- campaign cut arguments
+    (gated, haltedUnderMinimum) <- campaign cut (arguments <> ["--min-score", "0"])
+    (gated, reportOf haltedUnderMinimum) @?= (interrupted, reportOf halted)
+    snd (outcomeExit gated) @?= Interrupted Interrupt
 
 noMutant :: Assertion
 noMutant = do
@@ -1476,6 +1516,11 @@ usageErrors = do
         , (complete <> ["--verbose"], UnknownOption "--verbose")
         , (complete <> ["--jobs", "0"], InvalidJobs "0")
         , (complete <> ["--jobs", "1", "--jobs=2"], RepeatedOption "--jobs")
+        , (complete <> ["--min-score", "100.0000000000000000001"], InvalidMinimumScore "100.0000000000000000001")
+        , (complete <> ["--min-score", "--help"], InvalidMinimumScore "--help")
+        , (complete <> ["--min-score=50%"], InvalidMinimumScore "50%")
+        , (complete <> ["--min-score", "50", "--min-score=50"], RepeatedOption "--min-score")
+        , (complete <> ["--min-score"], MissingValue "--min-score")
         , (["run", "--plugin-package-db", "/work/db", "--plugin-unit-id"], MissingValue "--plugin-unit-id")
         , (["run", "--plugin-package-db", "", "--plugin-unit-id", "x"], EmptyValue "--plugin-package-db")
         , (["run", "--plugin-unit-id", "x"], MissingOption "--plugin-package-db")

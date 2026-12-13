@@ -5,6 +5,9 @@ module Infector.Core.ExitStatus (
     ExitStatus (..),
     exitStatusCode,
     completedExitStatus,
+    ScoreComparison (..),
+    compareScore,
+    scoredExitStatus,
     ProcessPlace (..),
     processPlace,
     ProcessEnd (..),
@@ -13,17 +16,18 @@ module Infector.Core.ExitStatus (
 
 import Control.Applicative ((<|>))
 import Data.Kind (Type)
+import Infector.Core.CommandLine (MinimumScore, minimumScoreFraction)
 import Infector.Core.Interruption (InterruptingSignal, signalNumber)
-import Infector.Core.Result (MutantStatus (NotActivated, NotReached, OutputLimit, Survived, Timeout), Summary, summaryCount)
+import Infector.Core.Result (MutantStatus (NotActivated, NotReached, OutputLimit, Survived, Timeout), Summary, summaryCount, summaryScore)
 
 -- | How a run of @infector@ ends.
 type ExitStatus :: Type
 data ExitStatus
-    = -- | The campaign completed, no mutant went undetected, and no result stayed inconclusive.
+    = -- | The campaign passed with no inconclusive results.
       GatePassed
-    | -- | The campaign completed with a @survived@ or a @not-reached@ mutant.
+    | -- | The score fell short of the required threshold.
       UndetectedMutants
-    | -- | The campaign completed without an undetected mutant, but with a @not-activated@, @timeout@, or @output-limit@ result.
+    | -- | The score passed or had no data, but an inconclusive result remains.
       InconclusiveResults
     | -- | The baseline failed or proved unstable.
       BaselineFailed
@@ -55,16 +59,53 @@ exitStatusCode status = case status of
 A @survived@ or a @not-reached@ mutant gives 'UndetectedMutants', also beside inconclusive results.
 Otherwise a @not-activated@, @timeout@, or @output-limit@ result gives 'InconclusiveResults'.
 Otherwise the status is 'GatePassed', which covers a campaign without mutants and a campaign of @killed@ and @ignored@ mutants alone.
-The function gives no other status, and a threshold of the score is later work.
+Use 'scoredExitStatus' for an explicit threshold.
 -}
 completedExitStatus :: Summary -> ExitStatus
 completedExitStatus summary
-    | any present [Survived, NotReached] = UndetectedMutants
-    | any present [NotActivated, Timeout, OutputLimit] = InconclusiveResults
+    | any (present summary) [Survived, NotReached] = UndetectedMutants
+    | inconclusive summary = InconclusiveResults
     | otherwise = GatePassed
+
+-- | Whether a @not-activated@, @timeout@, or @output-limit@ result remains.
+inconclusive :: Summary -> Bool
+inconclusive summary = any (present summary) [NotActivated, Timeout, OutputLimit]
+
+present :: Summary -> MutantStatus -> Bool
+present summary status = summaryCount status summary > 0
+
+-- | How the exact score compares with the threshold.
+type ScoreComparison :: Type
+data ScoreComparison
+    = -- | The denominator is zero.
+      NoScoreData
+    | MeetsMinimum
+    | FallsBelowMinimum
+    deriving stock (Eq, Show)
+
+{- | Compare the score @k / n@ with a threshold of @a / b@ expressed as a percentage.
+For positive @n@, both products use 'Integer' to avoid overflow and rounding.
+-}
+compareScore :: MinimumScore -> Summary -> ScoreComparison
+compareScore threshold summary
+    | counted == 0 = NoScoreData
+    | 100 * toInteger kills * scale >= numerator * toInteger counted = MeetsMinimum
+    | otherwise = FallsBelowMinimum
   where
-    present :: MutantStatus -> Bool
-    present status = summaryCount status summary > 0
+    (kills, counted) = summaryScore summary
+    (numerator, scale) = minimumScoreFraction threshold
+
+{- | Apply the threshold to a completed campaign.
+A score that falls short takes precedence over inconclusive results.
+Without score data, keep the default status.
+-}
+scoredExitStatus :: MinimumScore -> Summary -> ExitStatus
+scoredExitStatus threshold summary = case compareScore threshold summary of
+    NoScoreData -> completedExitStatus summary
+    FallsBelowMinimum -> UndetectedMutants
+    MeetsMinimum
+        | inconclusive summary -> InconclusiveResults
+        | otherwise -> GatePassed
 
 -- | Which process the process is in its PID namespace.
 type ProcessPlace :: Type

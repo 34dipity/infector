@@ -18,10 +18,11 @@ import Infector.Core.CommandLine (
     PluginLocation (PluginLocation),
     ReportRequest (JsonReport, StrykerReport),
     RunOptions (RunOptions, optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince),
-    RunSettings (RunSettings),
+    RunSettings (RunSettings, runMinimumScore),
     UsageError (
         EmptyValue,
         InvalidJobs,
+        InvalidMinimumScore,
         InvalidMutantId,
         MissingOption,
         MissingValue,
@@ -34,13 +35,16 @@ import Infector.Core.CommandLine (
         UnknownOption,
         UnknownReportFormat
     ),
+    minimumScoreFraction,
     parseCommandLine,
+    parseMinimumScore,
+    renderMinimumScore,
     renderUsageError,
     usageText,
  )
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertBool, testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
 
 commandLineTests :: TestTree
@@ -95,6 +99,28 @@ commandLineTests =
             , testCase "jobs names the default and the limit on suite runs in the help" $ do
                 assertBool "missing jobs option" ("[--jobs N]" `Text.isInfixOf` usageText)
                 assertBool "missing jobs limit" ("--jobs N                 run at most N suites at once (default 1)" `Text.isInfixOf` usageText)
+            , testCase "both forms of --min-score preserve the spelling and exact percentage" $ do
+                for_ ["0", "100", "65.625", "065.6250", "100.000", "0.0", "33.33333333333333333333"] $ \value -> do
+                    threshold <- maybe (assertFailure ("expected a minimum for " <> value)) pure (parseMinimumScore value)
+                    renderMinimumScore threshold @?= Text.pack value
+                    let expected :: Either UsageError Command
+                        expected = Right (CampaignCommand (RunSettings MeasureIndividually ReuseJournal 1){runMinimumScore = Just threshold} (runOptions []))
+                    parseCommandLine (complete <> ["--min-score", value]) @?= expected
+                    parseCommandLine (complete <> ["--min-score=" <> value]) @?= expected
+                map (fmap minimumScoreFraction . parseMinimumScore) ["065.6250", "100", "0.5", "100.000"] @?= map Just [(656250, 10000), (100, 1), (5, 10), (100000, 1000)]
+                fmap runMinimumScore (settingsOf (parseCommandLine complete)) @?= Just Nothing
+            , testCase "--min-score rejects invalid decimal syntax and percentages outside the range" $
+                for_ ["-0", "+50", "50%", " 50", "50 ", "5 0", "5e1", "1E2", "50.", ".5", "5..0", "5.0.0", "100.0000001", "101", "1000", "\x0665\x0660", "\xFF15\xFF10", "0x10", "NaN", "Infinity", "50,5", "--help", "50\n"] $ \value ->
+                    parseCommandLine (complete <> ["--min-score", value]) @?= Left (InvalidMinimumScore value)
+            , testCase "--min-score consumes one value and rejects missing, empty, or repeated percentages" $ do
+                parseCommandLine ["run", "--min-score"] @?= Left (MissingValue "--min-score")
+                parseCommandLine ["run", "--min-score="] @?= Left (EmptyValue "--min-score")
+                parseCommandLine (complete <> ["--min-score=50", "--min-score", "50"]) @?= Left (RepeatedOption "--min-score")
+                parseCommandLine ["run", "--min-score", "101", "--help"] @?= Right ShowHelp
+                parseCommandLine (complete <> ["--since", "--min-score"]) @?= Right (RunCommand ReuseJournal (runOptions []){optionSince = Just "--min-score"})
+            , testCase "help describes the range of --min-score" $ do
+                assertBool "missing minimum option" ("[--jobs N] [--min-score PCT] [--fresh]" `Text.isInfixOf` usageText)
+                assertBool "missing minimum description" ("\n  --min-score PCT          fail when the score falls below PCT percent (0 to 100)\n" `Text.isInfixOf` usageText)
             , testCase "discards the journal only when the flag is a separate option, with or without grouping" $ do
                 parseCommandLine (complete <> ["--fresh"]) @?= Right (RunCommand DiscardJournal (runOptions []))
                 parseCommandLine ("run" : "--fresh" : "--group-duplicates" : drop 1 complete) @?= Right (GroupedRunCommand DiscardJournal (runOptions []))
@@ -181,7 +207,7 @@ commandLineTests =
                         ]
             , testProperty "renders every argument inert on one line, as the inert text function does with line feeds escaped" $ withTests 200 $ property $ do
                 argument <- forAll steeringText
-                for_ [UnknownCommand, UnknownOption, MissingValue, EmptyValue, MissingOption, RepeatedOption, UnknownReportFormat, ReportWithoutPath, UnexpectedArgument, InvalidJobs] $ \failure -> do
+                for_ [UnknownCommand, UnknownOption, MissingValue, EmptyValue, MissingOption, RepeatedOption, UnknownReportFormat, ReportWithoutPath, UnexpectedArgument, InvalidJobs, InvalidMinimumScore] $ \failure -> do
                     annotateShow (failure argument)
                     assert (Text.all (not . steers) (renderUsageError (failure argument)))
                     renderUsageError (failure argument) === renderUsageError (failure (Text.unpack (inertText EscapeLineFeeds argument)))
@@ -205,7 +231,14 @@ commandLineTests =
         , (ReportWithoutPath "json", "infector: report without a path: json")
         , (UnexpectedArgument "extra", "infector: argument that isn't an option: extra")
         , (InvalidJobs "0", "infector: expected a positive decimal integer for --jobs: 0")
+        , (InvalidMinimumScore "101", "infector: expected a decimal percentage from 0 to 100 for --min-score: 101")
         ]
+
+-- | The settings of a campaign's command.
+settingsOf :: Either UsageError Command -> Maybe RunSettings
+settingsOf result = case result of
+    Right (CampaignCommand settings _) -> Just settings
+    _ -> Nothing
 
 -- | The command @run@ with both required options and nothing else.
 complete :: [String]
