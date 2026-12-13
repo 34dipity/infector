@@ -153,13 +153,17 @@ runFrom input stream executable directory arguments environment =
 type Interruptible :: Type
 data Interruptible = Interruptible
     { interruptibleProcess :: ProcessID
-    -- ^ The process's id, which also names the process group that the process leads, and which no other process can take before the run waits for the process.
+    -- ^ The process's id, which also names the process group that the process leads, and which no other process can take before a wait for the process.
     , interruptibleError :: Handle
     -- ^ The reading end of the process's standard error.
     , interruptibleFill :: IO ()
     -- ^ Fills the pipe of the process's standard error with the byte 1 until no write can add a byte, so the process's next write waits for a read.
     , interruptibleDrain :: IO ByteString
     -- ^ Closes the test's writing end of that pipe and reads the rest of the pipe to its end, without the bytes of the fill.
+    , interruptibleEnded :: IO (Maybe ExitCode)
+    {- ^ Waits for the process to end and gives its exit status, or nothing after ten seconds.
+    The run's own wait then gives the same status, and the action signals the ended process no more, since its id may name another process.
+    -}
     }
 
 -- | The dispositions of the hang-up, termination, and child signals that a process starts with.
@@ -205,7 +209,14 @@ runExactlyInterruptible signals action input executable directory arguments envi
                     let interrupted = do
                             group <- getProcessGroupIDOf leader
                             unless (leader > 1 && group == leader) (assertFailure "the started process must lead a process group of its own")
-                            action (Interruptible leader errors (fill readEnd writeEnd) (given >> ByteString.filter (/= 1) <$> ByteString.hGetContents errors))
+                            action
+                                ( Interruptible
+                                    leader
+                                    errors
+                                    (fill readEnd writeEnd)
+                                    (given >> ByteString.filter (/= 1) <$> ByteString.hGetContents errors)
+                                    (timeout 10000000 (waitForProcess process))
+                                )
                     bytes <- interrupted `onException` (signalProcess sigKILL leader >> waitForProcess process)
                     (,bytes) <$> waitForProcess process
         Run exitCode <$> ByteString.readFile outputPath <*> pure bytes

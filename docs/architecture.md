@@ -2156,6 +2156,8 @@ Only one of those children reads the pipe that releases them, since a second rea
 Between two runs, the test fills infector's standard error, so infector waits to write the first run's line after its record reached the journal.
 On macOS a write that doesn't fit grows a pipe up to 64 KiB while all pipes of the system take less than 16 MiB.
 Every fill thus goes on until the pipe holds 64 KiB, which no later write can grow.
+GHC's runtime runs a signal's Haskell handler only some time after the signal arrived, so infector may start the next run before the record holds the signal.
+The next run's stand-in thus waits as well, and the record then ends that run.
 Each run must end by its signal with the core's lines and keep the journal's records of the runs before the signal.
 Its standard error must reach its end, which shows that no process still writes to it.
 The same command then completes with the report of a campaign that nothing interrupted.
@@ -2163,6 +2165,8 @@ Further runs pin a repeated delivery, a second signal, both reports with `pendin
 An interrupt right after a termination signal is the same interruption, so infector still writes its lines and both reports and ends by the termination signal.
 The second signal follows a termination signal, whose default action would end infector before the held group, so the group's end shows that infector recorded the first signal.
 It comes one second after the group's end and ends infector at once.
+The test drains infector's standard error only after infector ended.
+An earlier drain could let infector end by the first signal before the second signal's handler ran.
 A signal after the last run lets infector write the lines and the report of a completed campaign, and infector then ends by that signal.
 Two runs hold a cabal stand-in whose group outlives `SIGTERM` and whose leader notes each `SIGTERM` in a file.
 After the first signal, the note appears and the group ends no sooner than two seconds later.

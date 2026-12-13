@@ -10,7 +10,9 @@ The test holds a stand-in through the named pipes of the module "StandInPipes" w
 It thus signals at a known point and knows without a clock that the stand-in's group ended.
 Before the project's lock, the test holds the lock itself and signals once infector's line about the wait arrives.
 Between two runs of mutants, the test fills infector's standard error while the first run waits, releases the run, and signals once the journal holds the run's record.
-Infector then waits to write the run's line, and the record is on disk before the signal, so the run counts and the next one never starts.
+Infector then waits to write the run's line, and the record is on disk before the signal, so the run counts.
+The next run's stand-in waits as well, since infector may start that run once the test drains its standard error and before its handler records the signal.
+The record then ends that run, so the next mutant stays pending.
 No event announces the record, so the wait for it polls the journal until the record arrives or ten seconds pass.
 
 Each interrupted run must end by its signal with the core's lines for the interruption at the end of its standard error.
@@ -29,10 +31,11 @@ import Data.ByteString.Char8 qualified as Char8
 import Data.Kind (Type)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import ExactEnvironment (Interruptible (interruptibleDrain, interruptibleError, interruptibleFill, interruptibleProcess), Run (runStandardError), StartingSignals (DefaultSignals, IgnoredChildSignal, IgnoredHangup, IgnoredTermination))
+import ExactEnvironment (Interruptible (interruptibleDrain, interruptibleEnded, interruptibleError, interruptibleFill, interruptibleProcess), Run (runStandardError), StartingSignals (DefaultSignals, IgnoredChildSignal, IgnoredHangup, IgnoredTermination))
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.Types (CInt (CInt))
 import GHC.Clock (getMonotonicTime)
@@ -168,7 +171,7 @@ The same command then completes with the report of a campaign that nothing inter
 -}
 interruptedAt :: FilePath -> Point -> InterruptingSignal -> Target -> Assertion
 interruptedAt infector point signal target = withProject $ \project -> do
-    (scenario, measured@(Measured statuses first _)) <- prepared infector project
+    (scenario, measured@(Measured statuses first second)) <- prepared infector project
     let interrupt = runInfectorInterruptible DefaultSignals
         arguments = campaignArguments project
         environment = scenarioEnvironment scenario
@@ -197,7 +200,7 @@ interruptedAt infector point signal target = withProject $ \project -> do
         CabalBuild -> held "cabal" False
         BaselineRun -> held "baseline" False
         MutantRun -> held first False
-        BetweenRuns -> held first True
+        BetweenRuns -> withStandInPipes (projectExpect project) second (const (held first True))
     let decided = case point of
             BetweenRuns -> [first]
             _ -> []
@@ -298,6 +301,8 @@ repeatedDelivery infector = withProject $ \project -> do
 {- | The first signal arrives while the first mutant's run waits and infector's standard error is full, so infector waits to write its lines.
 The first signal is the termination signal, whose default action would end infector before the stand-in's group, so the group's end shows that infector recorded the signal.
 The interrupt comes a second after the group's end and ends infector by that signal at once.
+The test drains infector's standard error only after infector ended.
+A drain right after the interrupt would let infector write its lines and end by the first signal before the interrupt's handler ran.
 -}
 secondSignal :: FilePath -> Assertion
 secondSignal infector = withProject $ \project -> do
@@ -321,6 +326,7 @@ secondSignal infector = withProject $ \project -> do
         assertBool "expected the held stand-in's group to end after the first signal" ended
         aSecondLater
         send Alone Interrupt started
+        interruptibleEnded started >>= assertBool "expected infector to end at the second signal while its lines still wait" . isJust
         drained started
 
 {- | A signal after the last mutant's run, which no request that waits notices.
