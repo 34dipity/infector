@@ -22,6 +22,7 @@ import Data.Kind (Type)
 import Data.List.NonEmpty (NonEmpty ((:|)), nonEmpty)
 import Data.Map.Strict qualified as Map
 import Data.Scientific (Scientific)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.JsonMembers (
@@ -41,6 +42,7 @@ import Infector.Core.JsonMembers (
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, PeerProof, ProofInput))
 import Infector.Protocol.Digest (DigestRejection, parseDigest)
 import Infector.Protocol.Manifest (
+    IgnoreDirective (IgnoreDirective),
     Instrumentation (Instrumentation),
     Manifest (Manifest),
     ModuleOutcome (Instrumented, InternalError),
@@ -52,6 +54,7 @@ import Infector.Protocol.Manifest (
     encodeManifest,
     parseRejectionReason,
     parseSkipReason,
+    withIgnoreDirectives,
     withProofInputs,
  )
 import Infector.Protocol.MutantIdentity (
@@ -72,8 +75,9 @@ Each collection keeps the order of the bytes, which is the order that the encode
 The reader checks other bytes in four steps and returns the failure of the first step that they don't pass.
 First, the bytes must be one JSON value in UTF-8, or they fail with 'MalformedJson'.
 Second, the object must name a supported schema, or decoding fails with 'UnsupportedSchema'.
-Third come the members that the encoder writes for the manifest's status, of which only the replacement of a rejected candidate may be absent.
-Each must be present, have its JSON type, and hold a value that the protocol accepts, or the bytes fail with 'InvalidMember'.
+Third come the members that the encoder writes for the manifest's status and schema.
+An instrumented module in schema 5 requires directives and can omit proof inputs.
+Missing required fields, incorrect types, and invalid values give 'InvalidMember'.
 When more than one member is at fault, the failure names one of them.
 Last, the bytes must equal the encoder's bytes for the manifest read, or they fail with 'NonCanonicalEncoding'.
 That comparison alone refuses a member that the encoder doesn't write for the status, and members or elements in another order.
@@ -129,7 +133,7 @@ schemaObject :: Value -> Either ManifestDecodeFailure Object
 schemaObject value = case value of
     Object members
         | Just (Number schema) <- KeyMap.lookup "schema" members ->
-            if schema `elem` [1, 2, 3, 4] then Right members else Left (UnsupportedSchema (Just schema))
+            if schema `elem` [1, 2, 3, 4, 5] then Right members else Left (UnsupportedSchema (Just schema))
     _ -> Left (UnsupportedSchema Nothing)
 
 -- | The members that every manifest holds before its status, as a manifest that still needs its outcome.
@@ -160,12 +164,19 @@ moduleOutcome :: Object -> Either MemberFault ModuleOutcome
 moduleOutcome members = do
     status <- topLevelMember "status" (code parseStatus) members
     case status of
-        InstrumentedStatus
-            | KeyMap.lookup "schema" members `elem` map (Just . Number) [2, 3, 4] ->
-                withProofInputs <$> instrumentation members <*> (Map.fromList <$> topLevelMember "proofs" (arrayOf (objectOf evidence)) members)
-            | otherwise -> Instrumented <$> instrumentation members
+        InstrumentedStatus -> do
+            result <- instrumentation members
+            let proven = withProofInputs result . Map.fromList <$> topLevelMember "proofs" (arrayOf (objectOf evidence)) members
+            case KeyMap.lookup "schema" members of
+                Just (Number 1) -> pure (Instrumented result)
+                Just (Number 5) -> do
+                    outcome <- if KeyMap.member "proofs" members then proven else pure (Instrumented result)
+                    directives <- topLevelMember "ignore-directives" (arrayOf (objectOf directive)) members
+                    pure (withIgnoreDirectives directives outcome)
+                _ -> proven
         InternalErrorStatus -> InternalError <$> topLevelMember "detail" string members
   where
+    directive entry = IgnoreDirective <$> member "span" spanValue entry <*> member "reason" string entry <*> (Set.fromList <$> member "mutants" (arrayOf (digestWith parseMutantId)) entry)
     evidence entry = (,) <$> member "id" (digestWith parseMutantId) entry <*> member "inputs" (arrayOf (objectOf input)) entry
     input :: Object -> Either ValueFault ProofInput
     input fields

@@ -9,7 +9,7 @@ import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import FixtureTree (digestTree)
-import NativeReport (Mutant (mutantId, mutantOperator, mutantRuns, mutantSpan, mutantStatus), MutantStatus (Equivalent, Killed, NotActivated, NotReached), SourceSpan (spanStartColumn, spanStartLine))
+import NativeReport (Mutant (mutantId, mutantOperator, mutantRuns, mutantSpan, mutantStatus), MutantStatus (Equivalent, Ignored, Killed, NotActivated, NotReached), SourceSpan (spanStartColumn, spanStartLine))
 import System.Directory (createDirectory, doesFileExist)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, takeFileName, (</>))
@@ -168,6 +168,22 @@ proofCampaignTests =
                 launched <- doesFileExist counter
                 assertEqual (describeRun result) (ExitSuccess, False, [(Equivalent, Map.empty)]) (runExitCode result, launched, [(mutantStatus m, mutantRuns m) | m <- mutants])
                 assertBaseline project "not-run"
+        , testCase "runs no suite when a proof and an ignore directive cover every edit" $
+            withEligibility $ \project run -> do
+                counter <- countingSuite project "exitFailure"
+                Bytes.writeFile (project </> "src/Eligibility.hs") $
+                    Bytes.unlines
+                        [ "module Eligibility where"
+                        , "same :: Bool -> Bool"
+                        , "-- infector:ignore-next [condition-negation] Keep the connective under test."
+                        , "same p = p && p"
+                        ]
+                (result, mutants) <- run ["--group-duplicates", "--jobs=2"]
+                assertEqual (describeRun result) ExitSuccess (runExitCode result)
+                [(mutantOperator m, mutantStatus m) | m <- mutants] @?= [("condition-negation", Ignored), ("boolean-connective", Equivalent), ("condition-negation", Ignored)]
+                assertBool (describeRun result) (all (Map.null . mutantRuns) mutants)
+                doesFileExist counter >>= (@?= False)
+                assertBaseline project "not-run"
         , testCase "counts actual baseline and mutant launches for a mixed selection" $
             withEligibility $ \project run -> do
                 counter <- countingSuite project "unless (same True && not (same False)) exitFailure"
@@ -196,7 +212,7 @@ proofCampaignTests =
                 assertEqual (describeRun result) (ExitFailure 64, []) (runExitCode result, mutants)
                 assertBool (describeRun result) ("0000000000000000 is absent" `Text.isInfixOf` runStandardError result)
                 doesFileExist counter >>= (@?= False)
-        , testCase "requires a proof from a suite compiling its own copy of the module" $
+        , testCase "requires a proof or an ignore directive from a suite compiling its own copy of the module" $
             withEligibility $ \project run -> do
                 counter <- countingSuite project "exitFailure"
                 let specs = project </> "specs"
@@ -222,6 +238,11 @@ proofCampaignTests =
                 assertEqual (describeRun result) (ExitFailure 3) (runExitCode result)
                 launches <- lines <$> readFile counter
                 launches @?= ["baseline"]
+                Bytes.writeFile counter ""
+                Bytes.writeFile (project </> "src/Eligibility.hs") "module Eligibility where\n-- infector:ignore-binding Check agreement across copies.\nsame :: Bool -> Bool\nsame p = p && p\n"
+                (unconfirmed, _) <- run []
+                assertEqual (describeRun unconfirmed) (ExitFailure 3) (runExitCode unconfirmed)
+                readFile counter >>= (@?= ["baseline"]) . lines
         ]
 
 assertBaseline :: FilePath -> Bytes.ByteString -> Assertion

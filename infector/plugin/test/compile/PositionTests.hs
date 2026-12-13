@@ -1,14 +1,20 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 {- | Candidates out of their place switch nothing.
 Each program compiles with every module mutable, at @-O0@ and @-O1@.
 A run with the id that a moved or preprocessed candidate would have as a mutant prints the program's baseline.
 A run with the id of an accepted site of the same build changes that site's lines, so a plugin that switches nothing fails each case.
+Ignore directives keep their written positions through preprocessing, literate code, and other characters.
 -}
 module PositionTests (positionTests) where
 
 import Data.Foldable (for_)
 import Data.List (isInfixOf)
+import Data.Text qualified as Text
+import Data.Text.Encoding (encodeUtf8)
 import Harness.Session (CompileResult (resultOutcome), Diagnostic (diagnosticKind, diagnosticText), Harness, MessageKind (ErrorMessage, FatalMessage, WarningMessage), Optimisation (O0), Outcome (Compiled, NotCompiled), PluginUse (WithoutPlugin))
 import Harness.Workspace (copyFixture, withWorkspace)
+import ManifestTests (ExpectedDirective (ExpectedDirective), assertIgnoreDirectives)
 import SwitchBuilds (activeEnvironment, buildInstrumented, buildWith, printing, runProgram, siteId)
 import SwitchPrograms (
     Occurrence,
@@ -33,11 +39,117 @@ positionTests harness =
     testGroup
         "positions"
         ( diagnosticsTest harness
-            : [ behaviourTest harness program occurrences control optimisation
-              | (program, occurrences, control) <- [(collision, [movedPlus], earlySite), (preprocessed, preprocessedPluses, keptSite)]
-              , optimisation <- [minBound .. maxBound]
-              ]
+            : ignoreDirectiveTests harness
+                <> [ behaviourTest harness program occurrences control optimisation
+                   | (program, occurrences, control) <- [(collision, [movedPlus], earlySite), (preprocessed, preprocessedPluses, keptSite)]
+                   , optimisation <- [minBound .. maxBound]
+                   ]
         )
+
+-- | Ignore directives keep the positions of the written source through each form of input that GHC reads.
+ignoreDirectiveTests :: Harness -> [TestTree]
+ignoreDirectiveTests harness =
+    [ testCase "honors the active ignore directive between preprocessor conditionals" $
+        assertIgnoreDirectives
+            harness
+            O0
+            "Ignored.hs"
+            ( encodeUtf8 . Text.unlines $
+                [ "{-# LANGUAGE CPP #-}"
+                , "module Ignored where"
+                , "first :: Int -> Int"
+                , "#if 0"
+                , "-- infector:ignore-next a disabled directive"
+                , "#else"
+                , "-- infector:ignore-next an active directive"
+                , "#endif"
+                , "first x = x + 1"
+                , "second :: Int -> Int"
+                , "#if 0"
+                , "-- infector:ignore-binding another disabled directive"
+                , "#endif"
+                , "second x = x + 2"
+                ]
+            )
+            [ExpectedDirective 7 1 "-- infector:ignore-next an active directive" "an active directive" [("arithmetic-operator", "plus-to-minus", 9, 13, "+", "-")]]
+    , testCase "covers a whole binding in a preprocessed module with ignore-binding" $
+        assertIgnoreDirectives
+            harness
+            O0
+            "Ignored.hs"
+            ( encodeUtf8 . Text.unlines $
+                [ "{-# LANGUAGE CPP #-}"
+                , "module Ignored where"
+                , "#define LIMIT 3"
+                , "first :: Int -> Bool"
+                , "-- infector:ignore-binding a binding over two lines"
+                , "first x ="
+                , "  x + 1"
+                , "    > 0"
+                , "second :: Int -> Int"
+                , "second x = x + LIMIT"
+                ]
+            )
+            [ ExpectedDirective
+                5
+                1
+                "-- infector:ignore-binding a binding over two lines"
+                "a binding over two lines"
+                [("arithmetic-operator", "plus-to-minus", 7, 5, "+", "-"), ("comparison-boundary", "greater-to-greater-equal", 8, 5, ">", ">="), ("comparison-negation", "greater-to-less-equal", 8, 5, ">", "<=")]
+            ]
+    , testCase "keeps a binding renumbered by a LINE pragma apart from earlier edits for ignore-binding" $
+        assertIgnoreDirectives
+            harness
+            O0
+            "Ignored.hs"
+            ( encodeUtf8 . Text.unlines $
+                [ "module Ignored where"
+                , "first :: Int -> Int"
+                , "first x = x + 1"
+                , "{-# LINE 1 \"Ignored.hs\" #-}"
+                , "second :: Int -> Int"
+                , "-- infector:ignore-binding a renumbered binding"
+                , "second x = x + 2"
+                ]
+            )
+            [ExpectedDirective 6 1 "-- infector:ignore-binding a renumbered binding" "a renumbered binding" []]
+    , testCase "honors an ignore directive in literate code and not in its prose" $
+        assertIgnoreDirectives
+            harness
+            O0
+            "Ignored.lhs"
+            ( encodeUtf8 . Text.unlines $
+                [ "The prose -- infector:ignore-next stays prose"
+                , "-- infector:ignore-next is prose as well"
+                , ""
+                , "> module Ignored where"
+                , "> first :: Int -> Int"
+                , ">   -- infector:ignore-next a bird track"
+                , "> first x = x + 1"
+                ]
+            )
+            [ExpectedDirective 6 5 "-- infector:ignore-next a bird track" "a bird track" [("arithmetic-operator", "plus-to-minus", 7, 15, "+", "-")]]
+    , testCase "places ignore directives after a byte order mark, tabs, wide characters, and carriage returns" $
+        assertIgnoreDirectives
+            harness
+            O0
+            "Ignored.hs"
+            ( encodeUtf8 . (Text.singleton '\xFEFF' <>) . Text.concat . map (<> "\r\n") $
+                [ "module Ignored where"
+                , "first :: Int -> Int"
+                , "\t-- infector:ignore-next \x00F6 is unspecified"
+                , "first x = length \"\x00F6\" + x"
+                , "second :: Int -> Int"
+                , "-- infector:ignore-binding the binding after \x1F600"
+                , "second x = x + length \"\x1F600\""
+                , "third :: Int -> Int"
+                , "third x = x - 1"
+                ]
+            )
+            [ ExpectedDirective 3 9 "-- infector:ignore-next \x00F6 is unspecified" "\x00F6 is unspecified" [("arithmetic-operator", "plus-to-minus", 4, 22, "+", "-")]
+            , ExpectedDirective 6 1 "-- infector:ignore-binding the binding after \x1F600" "the binding after \x1F600" [("arithmetic-operator", "plus-to-minus", 7, 14, "+", "-")]
+            ]
+    ]
 
 diagnosticsTest :: Harness -> TestTree
 diagnosticsTest harness =

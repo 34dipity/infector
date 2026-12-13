@@ -6,7 +6,7 @@ import BoundaryCampaign (withEligibility)
 import CapturedRun (CapturedRun (runExitCode, runStandardError), describeRun)
 import Data.ByteString.Char8 qualified as Bytes
 import Data.Text qualified as Text
-import NativeReport (Mutant (mutantOriginal, mutantReplacement))
+import NativeReport (Mutant (mutantId, mutantOriginal, mutantReplacement, mutantRuns, mutantStatus), MutantStatus (Ignored, Killed))
 import System.Directory (doesDirectoryExist, listDirectory, makeAbsolute)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
@@ -47,6 +47,27 @@ gitSelectionTests =
                 assertBool (describeRun full) (not (any (\line -> any (`Text.isPrefixOf` line) ["infector: these", "infector: the executable"]) (journalLines full)))
                 (again, _) <- run ["--since=HEAD"]
                 assertEqual (describeRun again) ["infector: the journal decides 2 of the 2 mutants to measure"] (journalLines again)
+                -- Adding just the directive changes no expression and leaves the match outside the selection.
+                let annotated suffix =
+                        Bytes.unlines $
+                            concat
+                                [ if Bytes.isPrefixOf "eligible age " line
+                                    then ["-- infector:ignore-next [comparison-boundary] The caller rules out ties.", line <> suffix]
+                                    else [line]
+                                | line <- Bytes.lines original
+                                ]
+                Bytes.writeFile source (annotated "")
+                (commentOnly, outside) <- run ["--since=HEAD"]
+                assertEqual (describeRun commentOnly) (ExitSuccess, []) (runExitCode commentOnly, outside)
+                assertBool (describeRun commentOnly) (not (Text.isInfixOf "stale" (runStandardError commentOnly)))
+                Bytes.writeFile source (annotated " ")
+                (inside, pair) <- run ["--since=HEAD", "--jobs=2"]
+                assertEqual (describeRun inside) (ExitSuccess, [(">", Ignored), ("<", Killed)]) (runExitCode inside, [(mutantReplacement m, mutantStatus m) | m <- pair])
+                let wanted = [mutantId m | m <- pair, mutantStatus m == Ignored]
+                (single, ignored) <- run (["--mutant"] <> map Text.unpack wanted)
+                assertEqual (describeRun single) (ExitSuccess, wanted, [Ignored]) (runExitCode single, map mutantId ignored, map mutantStatus ignored)
+                assertBool (describeRun single) (all (null . mutantRuns) ignored && not (Text.isInfixOf "twice without a mutation" (runStandardError single)))
+                assertBool (describeRun single) (Text.isInfixOf "The caller rules out ties." (runStandardError single))
                 let runs = project </> "dist-infector/infector/runs"
                 before <- listDirectory runs
                 Bytes.writeFile (project </> "eligibility.cabal") "invalid package\n"

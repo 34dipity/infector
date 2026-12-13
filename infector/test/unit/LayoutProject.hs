@@ -20,6 +20,7 @@ module LayoutProject (
     completedReport,
     interruptedReport,
     interruptedGroupedReport,
+    reportWithAnnotations,
     groupedWorld,
     planWith,
     actsOf,
@@ -54,7 +55,7 @@ import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedV
 import Infector.Core.ExitStatus (ExitStatus (Interrupted))
 import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
-import Infector.Core.Report (BaselineStatus (BaselinePassed), Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithDuplicates)
+import Infector.Core.Report (BaselineStatus (BaselinePassed), Report (Report), ReportAnnotations (ReportAnnotations), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithAnnotations)
 import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Survived))
 import Infector.Core.Workspace (runDirectory, sessionFilePath)
 import Infector.Protocol.BooleanProof (ProofInput (PeerProof), RuleScope (RuleScope), encodeRuleScope)
@@ -275,7 +276,7 @@ groupedWorld values world = world{worldCabal = cabal{cabalOutputs = filter ((`no
         left : right : _ -> withProofInputs (Instrumentation records [] []) (Map.singleton left [PeerProof right [1] [1] "%?!>0[4]uu" "%?l0[4]uu"])
         _ -> Instrumented (Instrumentation records [] [])
     grouped =
-        [ (directory <> "Layout.hi", RegularFile (interfaceResponse [(witness, scope)]))
+        [ (directory <> "Layout.hi", RegularFile (interfaceResponse Nothing [(witness, scope)]))
         , (directory <> "Layout.hi.infector-rules", RegularFile scope)
         , (directory <> "Layout.hi.infector.json", RegularFile (encodeManifest (bundled (manifestOf values (fixtureLayout values) "Layout" layoutSource records)){manifestOutcome = certified}))
         , (directory <> "Other.infector.json", RegularFile (encodeManifest (bundled (manifestOf values (fixtureOther values) "Other" otherSource []))))
@@ -350,10 +351,14 @@ reportOf values = reportWithDuplicates values Map.empty
 
 -- | The report as 'reportOf' gives it, with these duplicates, each by its id and its representative's.
 reportWithDuplicates :: Fixture -> Map MutantId MutantId -> Maybe ExitStatus -> [MutantStatus] -> [(Text, FilePath)] -> [[(Text, MutantStatus)]] -> ByteString
-reportWithDuplicates values duplicates failure statuses suites runs =
-    encodeReportWithDuplicates
-        duplicates
-        BaselinePassed
+reportWithDuplicates values duplicates = reportWithAnnotations values (ReportAnnotations duplicates Map.empty Map.empty) BaselinePassed
+
+-- | Render the fixture's report with annotations and a baseline status.
+reportWithAnnotations :: Fixture -> ReportAnnotations -> BaselineStatus -> Maybe ExitStatus -> [MutantStatus] -> [(Text, FilePath)] -> [[(Text, MutantStatus)]] -> ByteString
+reportWithAnnotations values annotations baseline failure statuses suites runs =
+    encodeReportWithAnnotations
+        annotations
+        baseline
         (Map.mapMaybe sourceText (Map.fromList [(fixtureLayout values, layoutSource), (fixtureOther values, otherSource)]))
         failure
         Map.empty

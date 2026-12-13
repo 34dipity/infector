@@ -79,7 +79,8 @@ Every mutable file of a built component needs a manifest.
 The record [embed every mutant in one build](adr/embed-every-mutant-in-one-build.md) explains why one build carries every mutant.
 
 Selection can narrow the manifest mutants by ID, by changed lines since a Git revision, or by both.
-The extracted Rocq scheduler partitions the distinct selected IDs by their proof verdicts.
+The campaign sets aside edits that every compilation excludes by an [ignore directive](#ignore-directives).
+The extracted Rocq scheduler partitions the remaining selected IDs by their proof verdicts.
 An empty measurement set completes without starting a suite.
 Otherwise the baseline runs each suite twice on the instrumented binary with tracing on and no active mutant.
 Both runs must pass, and the union of the guard files they leave behind gives each suite's reached set.
@@ -637,6 +638,11 @@ Each GHC interface for the source must attest a verified manifest, including int
 A compiled copy without a matching manifest sends its source to measurement.
 Formats 1 and 2 still supply measurement candidates.
 Format 2 records only occurrence counts.
+Format 4 adds guarded paths, multivariate arithmetic, and pairs of independent edits.
+Format 5 adds `ignore-directives` in source order and retains `proofs` when present.
+Each directive carries its comment's `span`, its `reason` and the ascending IDs in `mutants`.
+An empty array of IDs preserves a directive that matched no edit.
+Without directives, the manifest keeps its earlier format.
 
 Boolean terms preserve the result and the sequence of first demands on up to eight local variables.
 Branch terms combine Boolean predicates with opaque result expressions identified by their branch paths.
@@ -804,7 +810,8 @@ GHC asks a plugin for a recompilation fingerprint through `pluginRecompile`, and
 The plugin returns `MaybeRecompile` with one fingerprint over its option string and its own build fingerprint, because a per-module answer isn't possible.
 It takes exactly one option, the path of the session file, and never depends on option order.
 The session file contains only stable data, the project root and the mutable files, and never the selection.
-As a result, changing the operators, scopes, or suppression directives never triggers a rebuild.
+Changing a selection leaves the session unchanged.
+Editing a directive changes the source and follows normal recompilation.
 
 Experiment 3 measured how cabal and GHC decide to recompile.
 An identical second `cabal test` printed `Up to date` and never started GHC, so GHC never consulted `pluginRecompile`.
@@ -1602,7 +1609,8 @@ The run's entry must itself be a directory, which its own status shows without f
 `journalReuse` takes each kept record whose suite's executable the campaign read and whose time the suite's deadline holds.
 A reused record's output files thus stay where the report names them.
 `decidedFrom` of `Infector.Core.MutantPhase` gives the measured mutants that the reused records decide, without a mutant that `--group-duplicates` may skip as a duplicate.
-`--mutant ID` takes no record of its mutant, so it always measures that mutant and journals those runs, and a later campaign takes the newer records.
+`--mutant ID` takes no record of its mutant.
+If the mutant needs measurement, the campaign journals the runs and a later campaign takes the newer records.
 Once the mutant phase completes, the campaign writes the journal with exactly the kept records of the journal and of its own appends, when the bytes differ.
 Only then does it remove the earlier runs that no kept record names.
 No stop thus leaves a record that names a removed run, and a campaign stopped before its measurement completes leaves every earlier record in place.
@@ -1639,7 +1647,7 @@ The [duplicate measurement decision](adr/measure-one-representative-of-proven-du
 
 The results `not activated`, `timeout`, and `output limit` are inconclusive and count neither as killed nor as survived.
 `ignored` marks a mutant that an in-source directive suppressed with its mandatory reason.
-Reports always list ignored mutants, and the score excludes them.
+Reports list selected ignored mutants, and the score excludes them.
 A failed or unstable baseline, a failed build, and an infrastructure error are campaign failures, not mutant results.
 The record [classify unverifiable runs as inconclusive](adr/classify-unverifiable-runs-as-inconclusive.md) explains the inconclusive class.
 
@@ -1743,8 +1751,9 @@ Later fields join the subset without renaming or retyping any field in it, and a
 The keys use kebab-case, so the summary names each result's counter exactly as the result's status.
 
 The top-level object carries `format` with the value `infector-report`, `format-number`, `baseline`, `suites`, `summary`, and `files`.
-The format number is 4 if the report contains a `pending` mutant, 3 if it contains a skipped duplicate, and 2 otherwise.
-A reader of a number knows every member of the lower numbers, so a completed campaign's report keeps the number that it had before.
+The format number is 5 if the report includes a reason for ignoring a mutant or a stale directive.
+Otherwise the encoder uses 4 for a `pending` mutant, 3 for a skipped duplicate, and 2 for all other reports.
+Each format retains the fields of earlier formats.
 Each element of `suites` describes one test suite, and its `id` is the suite's Cabal target, such as `layout:test:layout-test`.
 Its `executable` is the absolute path of the suite executable, and its `working-directory` is the directory where cabal ran the suite.
 Its `cabal-environment` object maps each variable that cabal added or changed to its value, so a user can run the suite outside cabal.
@@ -1778,6 +1787,8 @@ The `variant` distinguishes the replacements that one operator offers at one sit
 The `span` object holds `start-line`, `start-column`, `end-line`, and `end-column`, which count from 1 as GHC reports them, with the end column one past the last character.
 The `status` field holds `killed`, `survived`, `not-reached`, `not-activated`, `timeout`, `output-limit`, `ignored`, `equivalent`, `duplicate`, or `pending`.
 A skipped duplicate carries the representative ID in `duplicate-of`.
+An ignored mutant carries its `ignore-reason` without any `runs`.
+A file with stale directives lists their spans and reasons under `stale-directives`, in source order.
 
 The file [`infector/fixtures/reports/example.json`](../infector/fixtures/reports/example.json) shows a whole report with two suites and three files.
 A test keeps that file equal to the encoder's output for the example report that the test builds.
@@ -1788,6 +1799,7 @@ Its lines and UTF-16 columns start at 1 and have an exclusive end.
 The native report uses GHC columns, which count code points and expand tabs to eight-column stops.
 The viewer's display thresholds are 60 and 80.
 infector maps `killed` to `Killed`, `survived` to `Survived`, `not reached` to `NoCoverage`, and `ignored` to `Ignored`.
+The `statusReason` for a directive matches the native `ignore-reason`.
 The `equivalent` status maps to `Ignored` with `statusReason` set to `equivalent`.
 A duplicate maps to `Ignored` with the reason `Duplicate of ID`.
 The three inconclusive results map to `RuntimeError` with the reason in `statusReason`.
@@ -1812,7 +1824,8 @@ When the two formats resolve to the same path, the CLI exits with status 64 befo
 
 `--mutate-package PACKAGE` limits mutable files to the chosen local Cabal package while running all local test suites.
 A second component compiling a selected file uses its canonical project-relative path and the same mutant ID.
-`--mutant` selects an ID in the current sources and runs the current test suites.
+`--mutant` selects an ID in the current sources.
+An ignored ID gives its reason without starting a test executable.
 The printed replay command keeps the selected Cabal package and any explicit plugin registration.
 It runs the ID independently of the earlier Git comparison and accepts a fresh report destination.
 Replaying a rejected ID writes the selected rejection to each native JSON report and returns exit code 64 with the compiler's reason.
@@ -1835,6 +1848,40 @@ The override pair supplies GHC's `-package-db` and `-plugin-package-id` argument
 Rebuilding an override in place can change the plugin under its existing unit ID.
 Use a fresh registration for the rebuilt plugin.
 
+### Ignore directives
+
+The [compiler resolves directives](adr/resolve-ignore-directives-in-the-compiler.md) in whole-line Haskell comments.
+
+```haskell
+-- infector:ignore-next [comparison-boundary] Callers rule out ties.
+-- infector:ignore-binding The order of ties can vary.
+```
+
+Both commands require a nonblank reason.
+An optional comma-separated list of operator IDs in brackets precedes the reason.
+An empty list, a malformed filter or an unknown ID invalidates the whole directive.
+GHC's lexer distinguishes a line comment from text in a string or a block comment.
+A comment after code excludes nothing.
+
+`ignore-next` skips blank lines and comments.
+It covers edits that start on the next line of code.
+A type signature counts as code.
+`ignore-binding` covers the following binding in the renamed syntax tree.
+Its scope includes every equation, guard, and local definition.
+The plugin follows a single-name signature to a later binding of the same renamed name.
+Place a comment directly before a pattern binding to cover the whole pattern.
+An ambiguous signature leaves the directive without a match.
+The plugin leaves uncertain targets active.
+
+For each source, intersect the matched IDs of the same comment and reason across current manifests with the edits installed in every unit.
+A compilation without a matching manifest prevents exclusion for its source.
+A missing manifest alone never makes a directive stale.
+An unknown interface prevents all exclusions.
+Keep the switches and accept their traces in baselines, but exclude ignored IDs from proof checks, duplicate groups, and measurement.
+When two or more directives apply, list distinct reasons in source order separated by ` | `.
+The CLI reports a directive with no shared match as stale before running suites.
+The test for staleness precedes selection by ID and changed lines.
+
 ### Proposed command extensions
 
 ```text
@@ -1853,18 +1900,6 @@ A scope is a file, a directory, a module, or a package.
 `infector list` builds the instrumented tree and lists the mutants without running any test.
 `infector show` prints a mutant's diff, status, reaching suites, captured output, and reproduce command.
 The output that `--patch` adds to the default diff remains an open design point.
-
-The proposed in-source suppression directives use whole-line comments with a mandatory reason.
-
-```haskell
--- infector:ignore-next <reason>
--- infector:ignore-binding <reason>
-```
-
-`ignore-next` addresses the code that follows the comment, and `ignore-binding` addresses a whole binding.
-An optional operator list in brackets narrows a directive to those operators.
-The exact extent of each directive and the position of the bracketed list remain open design points.
-A directive that matches no mutant appears in the report as stale.
 
 ## Verification strategy
 
@@ -2274,7 +2309,8 @@ It expects the golden manifest to read as a manifest that the encoder writes as 
 It expects the encoding of an internal error to read as that manifest with its detail.
 Each refused variant derives from the golden's bytes or from the encoder's output, so no test spells out a whole manifest.
 At the first step, the golden cut in half and a word in Latin-1 inside a string fail as malformed JSON.
-At the second, schema 3 fails with the number kept, while a missing schema, the string `"1"` as the schema, and an array around the golden fail without a number.
+At the second, schema 6 fails with the number kept, while a missing schema, the string `"1"` as the schema, and an array around the golden fail without a number.
+Schema 5 requires `ignore-directives` for an instrumented module and preserves compatible proof inputs.
 At the third, the failure names the member for a missing occurrence count, occurrences as a string, and a digest in uppercase.
 It names the member for a span that ends before it starts, an unknown status, and an unknown reason of a rejected candidate or a skipped region as well.
 The same holds for an absolute source path, an operator id in mixed case, and an empty declaration path.
@@ -2283,7 +2319,7 @@ At the fourth, reordered members, an added member, another valid mutant id, and 
 An extra or a missing final line feed, occurrences written as `2.0`, and collections beside an internal error fail the same way.
 Each such failure must give the offset of the first byte where the variant and the encoder's bytes differ.
 Two cases check the order of the steps.
-Schema 3 beside an unknown status fails at the schema, and an invalid digest in reordered members fails at the member.
+Schema 6 beside an unknown status fails at the schema, and an invalid digest in reordered members fails at the member.
 Further tests pin outcomes that the contract leaves to the implementation.
 A mutant id in uppercase fails at that id, before the comparison with the derived id.
 A replacement of `null`, occurrences with a fraction, and occurrences with an exponent beyond the range of `Int` fail with the wrong JSON type.

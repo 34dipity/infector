@@ -17,6 +17,7 @@ module Infector.Core.Campaign (
     campaignCandidates,
     CampaignInventory (..),
     campaignInventory,
+    campaignInventoryWithDirectives,
     currentManifest,
     BaselineRun (..),
     requireBaselineSuccess,
@@ -83,6 +84,7 @@ import Infector.Core.Workspace (BaselineOutputPaths (baselineOutputStandardError
 import Infector.Protocol.BooleanProof (ProofInput (PeerProof), certifiesPair, certifiesPositions)
 import Infector.Protocol.Digest (Digest)
 import Infector.Protocol.Manifest (
+    IgnoreDirective (IgnoreDirective, directiveMutants, directiveReason, directiveSpan),
     Instrumentation (instrumentationMutants, instrumentationRejected),
     Manifest (manifestOutcome, manifestPlugin, manifestSession, manifestSource, manifestUnit),
     ModuleOutcome (Instrumented, InternalError),
@@ -91,6 +93,7 @@ import Infector.Protocol.Manifest (
     RejectedCandidate (RejectedCandidate),
     RejectionReason (PartialOccurrence),
     SourceFile (sourceFileHash, sourceFilePath),
+    moduleIgnoreDirectives,
     moduleProofInputs,
     mutantRecordId,
  )
@@ -276,7 +279,14 @@ data CampaignInventory = CampaignInventory
 
 -- | Reconcile the current manifests across build units to identify runnable mutations, rejected candidates, and traceable IDs.
 campaignInventory :: Session -> Map SourcePath Digest -> [(FilePath, Maybe Manifest)] -> Either CampaignFailure CampaignInventory
-campaignInventory campaignSession hashes files = do
+campaignInventory campaignSession hashes = fmap fst . campaignInventoryWithDirectives campaignSession hashes
+
+{- | List each file's directives in source order alongside the inventory.
+Keep a runnable mutant under a directive when every unit agrees on the span and the nonblank reason.
+A directive without a match is stale.
+-}
+campaignInventoryWithDirectives :: Session -> Map SourcePath Digest -> [(FilePath, Maybe Manifest)] -> Either CampaignFailure (CampaignInventory, Map SourcePath [IgnoreDirective])
+campaignInventoryWithDirectives campaignSession hashes files = do
     case nonEmpty [(file, sort (Map.findWithDefault [] file stale)) | file <- Set.toAscList mutable, file `Map.notMember` current] of
         Just missing -> Left (MissingManifests missing (sort [path | (path, Nothing) <- files]))
         Nothing -> Right ()
@@ -338,7 +348,20 @@ campaignInventory campaignSession hashes files = do
             | all ((== expected) . pluginBuild . manifestPlugin . snd) currentManifests =
                 Set.unions (Map.elems (Map.mapWithKey (pairs selected) current))
             | otherwise = Set.empty
-    pure (CampaignInventory (fmap fst reconciled) (fmap snd reconciled) (Map.keysSet byId) forBuild pairsForBuild)
+        directives :: SourcePath -> [(FilePath, Manifest)] -> [IgnoreDirective]
+        directives file entries =
+            [IgnoreDirective site reason (agreed key) | key@(site, reason) <- Set.toAscList (foldMap Map.keysSet matches)]
+          where
+            installed = maybe Set.empty (Map.keysSet . fst) (Map.lookup file reconciled)
+            matches =
+                [ Map.fromListWith Set.union [((directiveSpan d, directiveReason d), directiveMutants d) | d <- moduleIgnoreDirectives (manifestOutcome entry)]
+                | (_, entry) <- entries
+                ]
+            agreed key@(_, reason)
+                | Text.null (Text.strip reason) = Set.empty
+                | otherwise = foldr (Set.intersection . Map.findWithDefault Set.empty key) installed matches
+        inventory = CampaignInventory (fmap fst reconciled) (fmap snd reconciled) (Map.keysSet byId) forBuild pairsForBuild
+    pure (inventory, Map.filter (not . null) (Map.mapWithKey directives current))
   where
     digest :: SessionDigest
     digest = sessionDigest (encodeSession campaignSession)

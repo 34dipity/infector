@@ -16,6 +16,7 @@ module ManifestFileProperties (
 
 import Data.Kind (Type)
 import Data.List.NonEmpty (NonEmpty)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
 import Generators (buildOperator, buildSourcePath, buildSpan, genKebabCase, genSourcePath, genSpanBounds, genText, genVariant)
@@ -25,6 +26,7 @@ import Hedgehog.Range qualified as Range
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Protocol.Digest (digestOf)
 import Infector.Protocol.Manifest (
+    IgnoreDirective (IgnoreDirective),
     Instrumentation (Instrumentation, instrumentationMutants, instrumentationRejected, instrumentationSkippedRegions),
     Manifest (Manifest, manifestModule, manifestOutcome, manifestPlugin, manifestSession, manifestSource, manifestUnit),
     ModuleOutcome (Instrumented, InternalError),
@@ -55,6 +57,8 @@ import Infector.Protocol.Manifest (
     SkippedRegion (SkippedRegion, regionReason, regionSpan),
     SourceFile (SourceFile, sourceFileHash, sourceFilePath),
     encodeManifest,
+    mutantRecordId,
+    withIgnoreDirectives,
  )
 import Infector.Protocol.Session (sessionDigest)
 import Test.Tasty (TestTree, testGroup)
@@ -89,6 +93,11 @@ genManifest placement = do
         if instrumented
             then genInstrumented placement
             else InternalError <$> forAll genText
+    let keys = case outcome of
+            Instrumented result -> map (mutantRecordId path) (instrumentationMutants result)
+            InternalError _ -> []
+        directive (bounds, (reason, identifiers)) = IgnoreDirective <$> buildSpan bounds <*> pure reason <*> pure (Set.fromList identifiers)
+    directives <- traverse directive =<< forAll (placement ((,) <$> genText <*> Gen.subsequence keys))
     pure
         Manifest
             { manifestPlugin = PluginIdentity{pluginVersion = version, pluginBuild = build}
@@ -96,7 +105,7 @@ genManifest placement = do
             , manifestUnit = unit
             , manifestModule = moduleName
             , manifestSource = SourceFile{sourceFilePath = path, sourceFileHash = hash}
-            , manifestOutcome = outcome
+            , manifestOutcome = withIgnoreDirectives directives outcome
             }
 
 genInstrumented :: (forall element. Gen element -> Gen [((Int, Int, Int, Int), element)]) -> PropertyT IO ModuleOutcome
