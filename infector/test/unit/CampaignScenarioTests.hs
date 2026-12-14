@@ -155,6 +155,7 @@ campaignScenarioTests =
             , testCase "jobs keeps the serial results and reuses the journal across different limits" parallelCampaigns
             , testCase "jobs checks the suite of a dependent released by an inconclusive record before overlapping its run" parallelDependent
             , testCase "jobs records only the isolated confirmation of a timeout and repeats the provisional run after an interruption" parallelTimeout
+            , testCase "jobs journals a confirmed timeout before a later detection and replays both without running the mutant" timeoutBeforeKill
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
@@ -519,6 +520,29 @@ parallelTimeout = do
     (mutantRuns halted, numbers halted) @?= ([(suiteId, first)], [])
     (_, resumed) <- campaign (nextCampaign 17 halted){worldDurations = Map.empty} arguments
     (mutantRuns resumed, reportOf resumed) @?= (mutantRuns usual, reportOf usual)
+
+{- | A 5.5-second run exceeds the first suite's 5-second deadline and meets the second suite's 6-second deadline.
+The second suite detects the mutant.
+The journal keeps both observations for a serial retry.
+-}
+timeoutBeforeKill :: Assertion
+timeoutBeforeKill = do
+    values <- either assertFailure pure fixture
+    (killed, _, _, _) <- mutantIds values
+    let readings :: [Integer]
+        readings = map (* 1000000000) [10, 11, 20, 22, 30, 31, 40, 41]
+        world = (twoSuiteScenario values){worldClock = readings, worldDurations = Map.singleton (digits killed) 5500000000}
+        recorded after = [(recordSuite record, recordObservation record) | record <- journalRecords after, recordMutant record == killed]
+    (_, serial) <- campaign world arguments
+    (_, confirmed) <- campaign world (arguments <> ["--jobs=2"])
+    (_, retried) <- campaign (nextCampaign 17 confirmed){worldClock = readings} arguments
+    mutantRuns retried @?= []
+    [suite | (suite, active) <- mutantRuns confirmed, active == digits killed] @?= [doctestsId, doctestsId, suiteId]
+    map fst (recorded confirmed) @?= [doctestsId, suiteId]
+    recorded confirmed @?= recorded serial
+    reportOf confirmed @?= reportOf serial
+    reportOf retried @?= reportOf confirmed
+    journalOf retried @?= journalOf confirmed
 
 baselineDeadlines :: Assertion
 baselineDeadlines = do

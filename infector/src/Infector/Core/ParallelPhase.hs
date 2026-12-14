@@ -55,13 +55,11 @@ data Event suite
       Duplicated MutantId MutantId
     deriving stock (Eq, Show)
 
-{- | A mutant's observations so far, each suite's id with its value as one key, and the suites whose shared runs timed out.
-A suite's timeout counts as an observation until the mutant needs its confirmation.
--}
+-- | A mutant's observations so far, each suite's id with its value as one key.
 type Chain :: Type -> Type
 
 type role Chain nominal
-data Chain suite = Chain (Map (Arg Text suite) (Maybe RunObservation)) (Set (Arg Text suite))
+newtype Chain suite = Chain (Map (Arg Text suite) (Maybe RunObservation))
 
 -- | A mutant's chain with the run that continues it.
 type Next :: Type -> Type
@@ -109,49 +107,48 @@ startSchedule jobs alone reused representatives reach = foldM enter (Schedule jo
                 Nothing -> ([], schedule{scheduleWaiting = Map.insertWith (<>) representative [(mutant, suites)] (scheduleWaiting schedule)})
         _ -> begin mutant suites schedule
 
-{- | The events after the run in flight of this mutant gave this observation.
-A shared run's timeout waits for its confirmation, while the mutant's chain goes on as with any timeout.
-A @killed@ verdict drops every pending confirmation.
-Otherwise, the confirmations follow in ascending order of suite IDs once the chain ends.
-A confirmation's observation replaces the timeout, so a confirmed timeout never runs again.
+{- | Update the schedule after one run finishes.
+If a shared run times out, the scheduler runs the same suite alone before advancing to another suite.
+The chain uses the isolated result, even when the suite times out again.
 A mutant without a run in flight changes nothing.
 -}
 completeRun :: MutantId -> RunObservation -> Transition suite
 completeRun mutant observation schedule = case Map.lookup mutant (scheduleRunning schedule) of
     Nothing -> ([], schedule)
-    Just (Next (Chain observed held) key attempt) ->
-        let marked = if holdsTimeout attempt observation then Set.insert key held else Set.delete key held
-         in proceed mutant (Chain (Map.insert key (Just observation) observed) marked) schedule{scheduleRunning = Map.delete mutant (scheduleRunning schedule)} >>= launch
+    Just (Next chain@(Chain observed) key attempt)
+        | holdsTimeout attempt observation -> launch (ready mutant (Next chain key Confirming) settled)
+        | otherwise -> proceed mutant (Chain (Map.insert key (Just observation) observed)) settled >>= launch
+  where
+    settled = schedule{scheduleRunning = Map.delete mutant (scheduleRunning schedule)}
 
 -- | The schedule that starts no further run and releases no waiting mutant, while its runs in flight still complete and decide.
 stopSchedule :: Schedule suite -> Schedule suite
 stopSchedule schedule = schedule{scheduleStopped = True}
 
--- | Whether a run's observation is a timeout that only a confirmation alone decides.
+-- | Whether the timeout needs confirmation in isolation.
 holdsTimeout :: Attempt -> RunObservation -> Bool
 holdsTimeout attempt observation = attempt == Shared && runEnding observation == TimedOut
 
 -- | The mutant's chain from the start, which takes its first steps at once.
 begin :: MutantId -> Map Text suite -> Transition suite
-begin mutant suites = proceed mutant (Chain (Map.fromDistinctAscList [(Arg suite value, Nothing) | (suite, value) <- Map.toAscList suites]) Set.empty)
+begin mutant suites = proceed mutant (Chain (Map.fromDistinctAscList [(Arg suite value, Nothing) | (suite, value) <- Map.toAscList suites]))
 
 -- | The mutant's chain from here, which takes each record in its way until a run or a decision.
 proceed :: forall suite. MutantId -> Chain suite -> Transition suite
 proceed mutant = go []
   where
     go :: [Event suite] -> Chain suite -> Transition suite
-    go taken chain@(Chain observed held) schedule = case classifyMutant observed of
-        Decided status
-            | status /= Killed, Just key <- Set.lookupMin held -> (reverse taken, ready (Next chain key Confirming) schedule)
-            | otherwise -> first (reverse taken <>) (conclude mutant status (Concluded mutant status) schedule)
+    go taken chain@(Chain observed) schedule = case classifyMutant observed of
+        Decided status -> first (reverse taken <>) (conclude mutant status (Concluded mutant status) schedule)
         Undecided (key@(Arg suite _) :| _) -> case scheduleReused schedule mutant suite of
-            Just observation -> go (Reused mutant suite : taken) (Chain (Map.insert key (Just observation) observed) held) schedule
-            Nothing -> (reverse taken, ready (Next chain key (if Set.member suite (scheduleAlone schedule) then Alone else Shared)) schedule)
+            Just observation -> go (Reused mutant suite : taken) (Chain (Map.insert key (Just observation) observed)) schedule
+            Nothing -> (reverse taken, ready mutant (Next chain key (if Set.member suite (scheduleAlone schedule) then Alone else Shared)) schedule)
 
-    ready :: Next suite -> Schedule suite -> Schedule suite
-    ready next schedule
-        | scheduleStopped schedule = schedule
-        | otherwise = schedule{scheduleReady = Map.insert mutant next (scheduleReady schedule)}
+-- | The schedule where this mutant's next run waits for a slot, unless the schedule stopped.
+ready :: MutantId -> Next suite -> Schedule suite -> Schedule suite
+ready mutant next schedule
+    | scheduleStopped schedule = schedule
+    | otherwise = schedule{scheduleReady = Map.insert mutant next (scheduleReady schedule)}
 
 -- | The mutant's decision, given by this event, and the release of each mutant that waits for it.
 conclude :: MutantId -> MutantStatus -> Event suite -> Transition suite

@@ -80,7 +80,7 @@ mutantPhaseTests =
             [ testCase "fills a freed slot with the next mutant at once" rollingRefill
             , testCase "takes a record instead of a run and starts no run after a kill" reuseAndKill
             , testCase "starts a duplicate's runs only after its representative's inconclusive decision, without stalling a later mutant" representativeWait
-            , testCase "confirms a shared timeout alone after the mutant's other suites, and drops it after a kill" timeoutConfirmation
+            , testCase "confirms a shared timeout alone before the mutant's next suite or journal record" timeoutConfirmation
             , testCase "starts a run of a suite that goes alone only without other runs in flight" aloneSuite
             , testCase "starts no run after a stop and still decides the completed runs" stoppedSchedule
             , testProperty "gives the serial statuses, runs, and confirmations in every completion order within the limit" (withTests 500 (property everyOrder))
@@ -286,22 +286,39 @@ representativeWait = do
     let (_, both) = scheduleOf 2 Set.empty Map.empty (Map.fromList [(dependent, representative), (later, representative)]) reach
     fst (completeRun representative passedWithWitness both) @?= [Concluded representative Survived, Duplicated dependent representative, Duplicated later representative]
 
+{- | The confirmation waits for every other run in flight.
+A detection during confirmation ends the chain.
+-}
 timeoutConfirmation :: Assertion
 timeoutConfirmation = do
     slow <- mutantId 1
     other <- mutantId 2
-    let (initial, schedule) = scheduleOf 2 Set.empty Map.empty Map.empty (Map.fromList [(slow, Set.fromList ["pkg:test:a", "pkg:test:b"]), (other, Set.singleton "pkg:test:a")])
+    later <- mutantId 3
+    let reach :: Map MutantId (Set Text)
+        reach = Map.fromList [(slow, Set.fromList ["pkg:test:a", "pkg:test:b"]), (other, Set.singleton "pkg:test:a"), (later, Set.singleton "pkg:test:a")]
+        (initial, schedule) = scheduleOf 3 Set.empty Map.empty Map.empty reach
         (afterTimeout, held) = completeRun slow timedOut schedule
-        (afterPass, waiting) = completeRun slow passedWithWitness held
-        (afterOther, confirming) = completeRun other passedWithWitness waiting
-    initial @?= [startOf slow "pkg:test:a" Shared, startOf other "pkg:test:a" Shared]
-    afterTimeout @?= [startOf slow "pkg:test:b" Shared]
-    afterPass @?= []
-    afterOther @?= [Concluded other Survived, startOf slow "pkg:test:a" Confirming]
-    fst (completeRun slow timedOut confirming) @?= [Concluded slow Timeout]
-    fst (completeRun slow passedWithWitness confirming) @?= [Concluded slow Survived]
-    fst (completeRun slow failedWithWitness held) @?= [Concluded slow Killed]
-    fst (completeRun slow passedWithWitness (stopSchedule held)) @?= []
+        (afterOther, waiting) = completeRun other passedWithWitness held
+        (afterLater, confirming) = completeRun later passedWithWitness waiting
+        decide :: RunObservation -> RunObservation -> [Event Text]
+        decide confirmation following =
+            let (events, continued) = completeRun slow confirmation confirming
+             in events <> fst (completeRun slow following continued)
+    initial @?= [startOf slow "pkg:test:a" Shared, startOf other "pkg:test:a" Shared, startOf later "pkg:test:a" Shared]
+    afterTimeout @?= []
+    afterOther @?= [Concluded other Survived]
+    afterLater @?= [Concluded later Survived, startOf slow "pkg:test:a" Confirming]
+    decide timedOut failedWithWitness @?= [startOf slow "pkg:test:b" Shared, Concluded slow Killed]
+    decide timedOut passedWithWitness @?= [startOf slow "pkg:test:b" Shared, Concluded slow Timeout]
+    decide passedWithWitness passedWithWitness @?= [startOf slow "pkg:test:b" Shared, Concluded slow Survived]
+    fst (completeRun slow failedWithWitness confirming) @?= [Concluded slow Killed]
+    fst (completeRun later passedWithWitness (stopSchedule waiting)) @?= [Concluded later Survived]
+    fst (completeRun slow timedOut (stopSchedule confirming)) @?= []
+    let (_, journaled) = scheduleOf 3 Set.empty (Map.singleton (slow, "pkg:test:b") failedWithWitness) Map.empty reach
+        (beforeConfirmation, recorded) = completeRun slow timedOut journaled
+        (_, isolated) = completeRun later passedWithWitness (snd (completeRun other passedWithWitness recorded))
+    beforeConfirmation @?= []
+    fst (completeRun slow timedOut isolated) @?= [Reused slow "pkg:test:b", Concluded slow Killed]
 
 aloneSuite :: Assertion
 aloneSuite = do
@@ -327,6 +344,13 @@ decisionOf event = case event of
     Concluded mutant _ -> Just mutant
     Duplicated mutant _ -> Just mutant
     _ -> Nothing
+
+-- | The suite of this mutant's start or record in an event, with the start's attempt.
+stepOf :: MutantId -> Event suite -> [(Text, Maybe Attempt)]
+stepOf mutant event = case event of
+    Started other suite _ attempt | other == mutant -> [(suite, Just attempt)]
+    Reused other suite | other == mutant -> [(suite, Nothing)]
+    _ -> []
 
 -- | A run in flight records its mutant, its suite, and how it shares the machine.
 type Flight :: Type
@@ -371,7 +395,7 @@ serialModel representatives records oracle = foldM measure (Map.empty, []) . Map
 
 {- | A generated reach of up to three mutants in two suites, with records, representatives of earlier mutants, timeouts, and suites that go alone.
 Every completion order decides each mutant once with the serial status and preserves its suite order.
-The schedule confirms exactly the shared timeouts of mutants that no suite killed.
+The schedule confirms exactly the shared timeouts, each right after its run and before the mutant's next start or record.
 A dependent starts no run before its representative's decision, and no mutant starts a run after its decision.
 -}
 everyOrder :: PropertyT IO ()
@@ -389,7 +413,7 @@ everyOrder = do
         observe pair = Map.findWithDefault passedWithWitness pair observations
     (statuses, runs) <- evalEither (serialModel representatives records observe reach)
     histories <- evalEither (completionOrders limit (\(mutant, suite, _) -> observe (mutant, suite)) (scheduleOf limit alone records representatives reach))
-    let confirmations = sort [pair | pair@(mutant, suite) <- runs, Set.notMember suite alone, runEnding (observe pair) == TimedOut, Map.lookup mutant statuses /= Just Killed]
+    let confirmations = sort [pair | pair@(_, suite) <- runs, Set.notMember suite alone, runEnding (observe pair) == TimedOut]
     cover 10 "runs of two mutants" (length (nub (map fst runs)) > 1)
     cover 5 "multiple completion orders" (length histories > 1)
     cover 5 "a duplicate" (Duplicate `elem` statuses)
@@ -408,7 +432,11 @@ everyOrder = do
         [attempt == Alone | (_, _, attempt) <- starts, attempt /= Confirming] === [Set.member suite alone | (_, suite) <- measuring]
         for_ (Map.keys reach) $ \mutant -> do
             let made = [suite | (other, suite) <- measuring, other == mutant]
+                trail = concatMap (stepOf mutant) events
+                ordinary = [step | step@(_, attempt) <- trail, attempt /= Just Confirming]
             made === sort made
+            trail === concat [step : [(suite, Just Confirming) | attempt == Just Shared, runEnding (observe (mutant, suite)) == TimedOut] | step@(suite, attempt) <- ordinary]
+            map fst ordinary === Set.toAscList (Set.fromList (map fst ordinary))
             assert (all (< decidedAt mutant) (startedAt mutant))
         for_ (Map.toList representatives) $ \(dependent, representative) ->
             assert (all (> decidedAt representative) (startedAt dependent))

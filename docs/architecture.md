@@ -1544,7 +1544,8 @@ Only the interpreter performs I/O.
 The adapter [waits for workers](https://hackage-content.haskell.org/package/base-4.22.0.0/docs/Control-Concurrent.html) even when an exception ends the program.
 
 A timeout under load stays provisional until the suite runs alone.
-If another suite kills the mutant first, the scheduler drops the confirmation.
+The scheduler confirms it before advancing to another suite for the same mutant.
+A later detection can then stop the chain without leaving a gap in the journal.
 The confirmation uses the suite's number plus the number of suites for its trace and output paths.
 The journal never records a provisional timeout.
 An interruption stops further starts and ends every active group.

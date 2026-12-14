@@ -75,7 +75,8 @@ The limit leaves [Cabal's build jobs](https://cabal.readthedocs.io/en/stable/cab
 When mutations can run together, the CLI checks for interference after the two isolated baselines.
 It prints the number of suites and the concurrency limit before running them together without a mutation.
 If a suite fails the concurrent check, its measurements run alone.
-The CLI confirms a timeout under load by running the test alone if the mutation still needs a verdict.
+If a test times out under load, the CLI runs it alone before trying another suite for the same mutation.
+The journal keeps the result of the isolated run.
 Each run has separate output, temporary files, and coverage data.
 Tests still share the project's files and external services.
 Use `--jobs 1` for suites that depend on exclusive access to a port or database.
