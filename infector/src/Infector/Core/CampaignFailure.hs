@@ -12,9 +12,12 @@ Seven of them hold text from the file system, which never comes from the environ
 'UnknownTracedMutant' and 'ForeignTracedName' hold the name of a file in a trace directory.
 'UnexpectedCaptureEntry' holds the name of a file in the capture directory.
 'UndecodablePlan' holds the JSON parser's message about the build plan, which the rendering leaves out.
+'UnservedToolchain' holds the compiler id and the version of cabal-install that @cabal path@ printed.
 -}
 module Infector.Core.CampaignFailure (
     CampaignFailure (..),
+    Toolchain (..),
+    servedToolchains,
     campaignExitStatus,
     renderCampaignFailure,
 ) where
@@ -36,12 +39,26 @@ import Infector.Protocol.MutantIdentity (MutantId, SourcePath, renderMutantId, r
 import Infector.Protocol.Path (AbsolutePath, renderAbsolutePath)
 import Infector.Protocol.Session (SessionRejection (FileWithoutSourcePath, UnrepresentablePath))
 
+-- | A compiler id such as @ghc-9.14.2@ and the version of cabal-install, as @cabal path@ prints them.
+type Toolchain :: Type
+data Toolchain = Toolchain
+    { toolchainCompiler :: Text
+    , toolchainCabal :: Text
+    }
+    deriving stock (Eq, Show)
+
+-- | The toolchains that the bundled plugin serves, in the order that the failure names them.
+servedToolchains :: [Toolchain]
+servedToolchains = [Toolchain "ghc-9.14.1" "3.16.1.0", Toolchain "ghc-9.14.2" "3.18.2.0"]
+
 -- | Why a campaign stopped before it had results.
 type CampaignFailure :: Type
 data CampaignFailure
     = -- | The project root holds no regular file whose name ends in @.cabal@.
       MissingPackageDescription
     | PluginProvisionFailed Text
+    | -- | The campaign needs the bundled plugin, which doesn't serve this toolchain.
+      UnservedToolchain Toolchain
     | -- | The project root holds more than one such file, with their names in ascending order.
       AmbiguousPackageDescriptions [FilePath]
     | -- | Cabal-syntax can't read the package description at this path.
@@ -141,6 +158,7 @@ campaignExitStatus failure = case failure of
     AmbiguousPackageDescriptions _ -> InfrastructureError
     UnreadablePackage _ _ -> InfrastructureError
     PluginProvisionFailed _ -> BuildFailed
+    UnservedToolchain _ -> BuildFailed
     PackageWithoutTestSuite _ -> InfrastructureError
     CaptureFailed _ -> InfrastructureError
     CabalDidNotStart -> InfrastructureError
@@ -181,7 +199,7 @@ campaignExitStatus failure = case failure of
 
 {- | The failure as text that starts with @infector: @ and names what failed and which file, suite, or mutant it concerns.
 Missing manifests give one line for the files and then one line for each stale or undecodable manifest, and every other failure gives one line.
-Every embedded path, source path, suite id, name, marker's line, and detail goes through @inertText@, so none of its characters can steer a terminal.
+Every embedded path, source path, suite id, name, marker's line, compiler id, version, and detail goes through @inertText@, so none of its characters can steer a terminal.
 A field that holds one line by nature escapes its line feeds like the other characters, so no embedded text can forge a line.
 Only multi-line detail, the plugin's detail and the message of Cabal-syntax, keeps its line feeds.
 The rendering drops the detail's trailing line feeds, each non-empty continuation line starts with two spaces, and an empty one stays empty.
@@ -196,6 +214,8 @@ renderCampaignFailure failure = case failure of
     UnreadablePackage path (UnreadablePackageDescription (DescriptionError row column message :| _)) ->
         line ("Cabal-syntax can't read " <> inert path <> " at line " <> number row <> ", column " <> number column <> ": " <> detail message)
     PluginProvisionFailed reason -> line ("can't load the compiler plugin: " <> inert (Text.unpack reason))
+    UnservedToolchain found ->
+        line ("can't load the compiler plugin: the bundled plugin requires " <> Text.intercalate " or " (map toolchain servedToolchains) <> ", but the campaign found " <> toolchain found)
     PackageWithoutTestSuite path -> line (inert path <> " declares no test suite")
     CaptureFailed markerLines -> line ("a capture failed: " <> Text.intercalate ", " (map inertOf markerLines))
     CabalDidNotStart -> line "cabal didn't start"
@@ -269,6 +289,9 @@ renderCampaignFailure failure = case failure of
 
     source :: SourcePath -> Text
     source = inertOf . renderSourcePath
+
+    toolchain :: Toolchain -> Text
+    toolchain (Toolchain compiler cabal) = inertOf compiler <> " with cabal-install " <> inertOf cabal
 
     paths :: [FilePath] -> Text
     paths = Text.intercalate ", " . map inert

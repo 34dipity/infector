@@ -18,13 +18,13 @@ import Hedgehog.Range qualified as Range
 import InertTextTests (steers)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CabalInvocation (CabalTestRequest (CabalTestRequest, requestBuildDirectory, requestExtraArguments, requestPluginPackageDb, requestPluginUnitId, requestSessionFile, requestTestWrapper))
-import Infector.Core.CampaignFailure (CampaignFailure (BuildFailedWithStatus, MissingManifests, ModuleInternalError, MutantWithoutStatus, PathNotAbsolute, PathNotUnicode, UnexpectedCaptureEntry, UnreadableFile, UnusableRandomBytes))
-import Infector.Core.CampaignProgram (Step (RandomBytes), abortLine)
+import Infector.Core.CampaignFailure (CampaignFailure (BuildFailedWithStatus, MissingManifests, ModuleInternalError, MutantWithoutStatus, PathNotAbsolute, PathNotUnicode, PluginProvisionFailed, UnexpectedCaptureEntry, UnreadableFile, UnservedToolchain, UnusableRandomBytes), Toolchain (Toolchain))
+import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler), Step (RandomBytes), abortLine)
 import Infector.Core.CaptureProtocol (renderSalt, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, UndetectedMutants, UsageError), exitStatusCode)
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), RunOutcome (CampaignCompleted, CampaignStopped, UsageFailed), cabalRequest, captureEntries, currentHashes, interpretedExit, markerLine, outcomeExit, protocolPath, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), RunOutcome (CampaignCompleted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, captureEntries, currentHashes, interpretedExit, markerLine, outcomeExit, protocolPath, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Killed, Survived, Timeout), summarize)
 import Infector.Protocol.Digest (digestOf)
@@ -63,6 +63,27 @@ pipelineTests =
                 salt <- orFail (saltFromBytes sixteen)
                 [fmap renderSalt (saltOfAnswer bytes) | bytes <- [sixteen, ByteString.pack [1 .. 8], ByteString.pack [1 .. 17], ""]]
                     @?= [Right (renderSalt salt), Left (UnusableRandomBytes 8), Left (UnusableRandomBytes 17), Left (UnusableRandomBytes 0)]
+            ]
+        , testGroup
+            "bundled plugin"
+            [ testCase "takes the binary interface tag of each served toolchain, and refuses another pair before a missing tag" $ do
+                let served = Toolchain "ghc-9.14.2" "3.18.2.0"
+                    crossed = Toolchain "ghc-9.14.2" "3.16.1.0"
+                    older = Toolchain "ghc-9.12.4" "3.14.2.0"
+                map
+                    bundledPluginAbi
+                    [ ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.14.1" "3.16.1.0") (Just "ghc-9.14.1-aaaa")
+                    , ProjectCompiler "/toolchain/ghc" served (Just "ghc-9.14.2-bbbb")
+                    , ProjectCompiler "/toolchain/ghc" crossed (Just "ghc-9.14.2-bbbb")
+                    , ProjectCompiler "/toolchain/ghc" older Nothing
+                    , ProjectCompiler "/toolchain/ghc" served Nothing
+                    ]
+                    @?= [ Right "ghc-9.14.1-aaaa"
+                        , Right "ghc-9.14.2-bbbb"
+                        , Left (UnservedToolchain crossed)
+                        , Left (UnservedToolchain older)
+                        , Left (PluginProvisionFailed "cabal path reported no binary interface tag for ghc-9.14.2")
+                        ]
             ]
         , testGroup
             "failure markers"

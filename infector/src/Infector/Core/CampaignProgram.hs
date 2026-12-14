@@ -25,6 +25,7 @@ import Data.Set (Set)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.BuildPlan (UnitId)
+import Infector.Core.CampaignFailure (Toolchain)
 import Infector.Core.CaptureProtocol (RunId)
 import Infector.Core.CommandLine (PluginLocation)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
@@ -39,11 +40,12 @@ type InterfaceEvidence :: Type
 data InterfaceEvidence = UsesManifest | UnattestedSource Digest | UnknownInterface
     deriving stock (Eq, Show)
 
--- | Cabal's compiler executable and the ABI used to cache a compatible bundled plugin.
+-- | What @cabal path@ reports of Cabal's compiler: its executable, its toolchain, and the tag of its binary interface, which keys the bundled plugin's cache.
 type ProjectCompiler :: Type
 data ProjectCompiler = ProjectCompiler
     { compilerExecutable :: FilePath
-    , bundledPluginAbi :: Maybe Text
+    , compilerToolchain :: Toolchain
+    , compilerAbiTag :: Maybe Text
     }
 
 -- | The object name that Git resolved before the campaign started.

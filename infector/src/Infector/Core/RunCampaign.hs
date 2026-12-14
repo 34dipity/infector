@@ -82,6 +82,7 @@ import Infector.Core.MutantPhase (MutantPhase (PhaseComplete, RunNext), startMut
 import Infector.Core.Pipeline (
     CaptureEntries (captureFileNames, failureMarkerNames),
     RunOutcome (CampaignCompleted, CampaignStopped, HelpRequested, UsageFailed),
+    bundledPluginAbi,
     cabalRequest,
     campaignBuildPlan,
     campaignEnvironment,
@@ -271,11 +272,11 @@ campaign grouping root targets wrapper separator options = do
     writeBytes (gitignorePath root) gitignoreContent
     writeBytes (sessionFilePath root digest) sessionBytes
     ask (MakeDirectories [captures] ())
-    ProjectCompiler compiler bundledAbi <- decided . maybe (Left CabalDidNotStart) Right =<< ask (ReadProjectCompiler root id)
+    projectCompiler@(ProjectCompiler compiler _ _) <- decided . maybe (Left CabalDidNotStart) Right =<< ask (ReadProjectCompiler root id)
     plugin <- case optionPlugin options of
         Just location -> pure location
         Nothing -> do
-            abi <- decided (maybe (Left (PluginProvisionFailed (Text.pack "the bundled plugin requires a GHC and cabal-install pair listed in the installation instructions"))) Right bundledAbi)
+            abi <- decided (bundledPluginAbi projectCompiler)
             decided . either (Left . PluginProvisionFailed) Right =<< ask (ProvisionPlugin compiler abi id)
     library <- decided . either (Left . PluginProvisionFailed) Right =<< ask (RegisteredPluginLibrary root compiler plugin id)
     let (buildArgs, testArgs) = cabalTestCommands (Just library) (cabalRequest plugin root digest executable)
