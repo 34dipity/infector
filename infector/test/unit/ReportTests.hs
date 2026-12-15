@@ -4,39 +4,47 @@
 module ReportTests (reportTests) where
 
 import CompositionExamples (composedOf)
-import Data.Aeson (Key, Value (Array, Object, String), eitherDecodeStrict, withObject, (.:), (.:?))
+import Data.Aeson (Key, Value (Array, Object, String), eitherDecodeStrict, object, toJSON, withObject, (.:), (.:?), (.=))
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
-import Data.Foldable (toList)
+import Data.Foldable (for_, toList)
 import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
+import Infector.Core.CommandLine (RunOptions (RunOptions))
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedSegment, InheritedValue), VariableChange (Removed, SetTo))
 import Infector.Core.ExitStatus (ExitStatus (Interrupted))
 import Infector.Core.Interruption (InterruptingSignal (Interrupt))
 import Infector.Core.Report (
-    CampaignProgress (BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, RunningBaselines, SuitesChanged),
+    BaselineStatus (BaselinePassed),
+    CampaignProgress (BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, RunningBaselines, StaleDirective, SuitesChanged),
     Report (Report, reportFiles, reportSuites),
+    ReportAnnotations (ReportAnnotations),
     ReportedMutant (ReportedMutant),
     SuiteExecution (SuiteExecution),
     SuiteRecord (SuiteRecord, suiteEnvironment, suiteExecutable, suiteWorkingDirectory),
     encodeReport,
+    encodeReportWithAnnotations,
     encodeReportWithRejections,
     encodeStrykerReport,
+    encodeStrykerWithAnnotations,
     progressLine,
     summaryLine,
     terminalReport,
+    terminalReportWithReasons,
     terminalReportWithRuns,
  )
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Pending, Survived, Timeout), RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize)
 import Infector.Core.Workspace (CampaignInput (ToolInput), mutantRunPaths)
 import Infector.Protocol.Manifest (
+    IgnoreDirective (IgnoreDirective),
     MutantRecord (
         MutantRecord,
         mutantBoundaryOperand,
@@ -50,7 +58,7 @@ import Infector.Protocol.Manifest (
     ),
     mutantRecordId,
  )
-import Infector.Protocol.MutantIdentity (parseMutantId, parseOperatorId, parseSourcePath, renderMutantId, sourceSpan)
+import Infector.Protocol.MutantIdentity (MutantId, parseMutantId, parseOperatorId, parseSourcePath, renderMutantId, sourceSpan)
 import Infector.Protocol.SourceText (sourceText)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, assertFailure, testCase, (@?=))
@@ -104,6 +112,52 @@ reportTests =
             pending <- valid (encoded Pending) >>= valid . eitherDecodeStrict
             interrupted <- readToolFixture "reports/stryker-interrupted.json" >>= valid . eitherDecodeStrict
             (pending :: Value) @?= interrupted
+            site <- valid (sourceSpan 3 1 3 40)
+            let identifier = mutantRecordId path record
+                annotations = ReportAnnotations (Map.singleton identifier identifier) (Map.singleton identifier "Callers rule out ties.") (Map.singleton path [IgnoreDirective site "Stale." Set.empty])
+                annotated status = encodeStrykerWithAnnotations annotations (Map.singleton path source) (Report Map.empty (Map.singleton path [ReportedMutant record status]))
+            for_ [(Ignored, "Ignored", Just "Callers rule out ties."), (Killed, "Killed", Nothing), (Equivalent, "Ignored", Just "equivalent"), (Duplicate, "Ignored", Just ("Duplicate of " <> renderMutantId identifier)), (Timeout, "RuntimeError", Just "timeout")] $ \(status, label, reason) -> do
+                bytes <- valid (annotated status)
+                value <- valid (eitherDecodeStrict bytes)
+                (parseEither verdict value, ByteString.isInfixOf "Stale." bytes) @?= (Right (label, reason), False)
+            annotated Survived @?= encoded Survived
+        , testCase "writes ignore reasons and stale directives in format 5 and keeps a report without them unchanged" $ do
+            path <- valid (parseSourcePath "src/Layout.hs")
+            other <- valid (parseSourcePath "src/Other.hs")
+            ignored <- mutant (2, 5, 2, 6) "plus-to-minus" "+" "-"
+            killed <- mutant (3, 5, 3, 6) "minus-to-plus" "-" "+"
+            site <- valid (sourceSpan 1 1 1 40)
+            let report status = Report Map.empty (Map.fromList [(path, [ReportedMutant killed Killed, ReportedMutant ignored status]), (other, [])])
+                reasons :: Map MutantId Text
+                reasons = Map.fromList [(mutantRecordId path ignored, "Ties never occur. | \"Either\" order"), (mutantRecordId path killed, "Unused.")]
+                stale = [IgnoreDirective site "Stale\nreason" Set.empty]
+                encoded annotations = encodeReportWithAnnotations annotations BaselinePassed Map.empty Nothing Map.empty Map.empty . report
+                members :: Value -> Parser (Int, [Maybe Text], Maybe Value, Maybe Value)
+                members = withObject "report" $ \top -> do
+                    files <- top .: "files"
+                    case files of
+                        [first, second] -> do
+                            mutants <- first .: "mutants"
+                            (,,,) <$> top .: "format-number" <*> traverse (.:? "ignore-reason") mutants <*> first .:? "stale-directives" <*> second .:? "stale-directives"
+                        _ -> fail "expected two files"
+                spanValue = object ["start-line" .= (1 :: Int), "start-column" .= (1 :: Int), "end-line" .= (1 :: Int), "end-column" .= (40 :: Int)]
+                staleValue = toJSON [object ["span" .= spanValue, "reason" .= ("Stale\nreason" :: Text)]]
+                parsed annotations status = parseEither members =<< eitherDecodeStrict (encoded annotations status)
+            let overlapping = ReportAnnotations (Map.singleton (mutantRecordId path ignored) (mutantRecordId path killed)) reasons Map.empty
+            encoded overlapping Ignored @?= encoded (ReportAnnotations Map.empty reasons Map.empty) Ignored
+            encoded (ReportAnnotations Map.empty reasons (Map.singleton other [])) Killed @?= encodeReport (report Killed)
+            encoded (ReportAnnotations Map.empty Map.empty (Map.singleton path [])) Ignored @?= encodeReport (report Ignored)
+            parsed (ReportAnnotations Map.empty reasons Map.empty) Ignored @?= Right (5, [Just "Ties never occur. | \"Either\" order", Nothing], Nothing, Nothing)
+            parsed (ReportAnnotations Map.empty Map.empty (Map.singleton path stale)) Pending @?= Right (5, [Nothing, Nothing], Just staleValue, Nothing)
+            parsed (ReportAnnotations Map.empty Map.empty (Map.singleton other stale)) Killed @?= Right (5, [Nothing, Nothing], Nothing, Just staleValue)
+        , testCase "gives a requested ignored mutant's reason inert on the terminal" $ do
+            path <- valid (parseSourcePath "src/Layout.hs")
+            record <- mutant (5, 14, 5, 15) "plus-to-minus" "+" "-"
+            let identifier = mutantRecordId path record
+                render requested = terminalReportWithReasons (Map.singleton identifier "Ties\nnever \x1b occur.") (RunOptions Nothing requested Nothing Nothing []) Map.empty Map.empty Map.empty (Report Map.empty (Map.singleton path [ReportedMutant record Ignored]))
+            filter (Text.isPrefixOf "Test execution skipped") (render (Just identifier)) @?= ["Test execution skipped by ignore directive: Ties<U+000A>never <U+001B> occur."]
+            filter (Text.isPrefixOf "Reached by:") (render (Just identifier)) @?= []
+            render Nothing @?= ["infector: 1 ignored"]
         , testCase "renders complete lines on each side of a multiline edit" $ do
             path <- valid (parseSourcePath "Example.hs")
             let before :: Text
@@ -230,6 +284,14 @@ progressTests =
                     , "infector: [1/45] killed src/Text/Parsec/Char.hs:120:35 06096444d52ded14 0.1 s"
                     , "infector: [45/45] not-activated src/Text/Parsec/Char.hs:120:35 06096444d52ded14 15.1 s"
                     , "infector: [1/1] duplicate src/Text/Parsec/Char.hs:120:35 06096444d52ded14 0.0 s"
+                    ]
+        , testCase "renders a stale directive inert and counts ignored mutants among the selected ones" $ do
+            path <- valid (parseSourcePath "src/A\nB.hs")
+            site <- valid (sourceSpan 7 3 7 40)
+            map progressLine [StaleDirective path site "Ties\nnever occur.", MutantsSelectedWithIgnored 2 1 3 4, MutantsSelectedWithIgnored 1 0 0 1]
+                @?= [ "infector: stale ignore directive at src/A<U+000A>B.hs:7:3: Ties<U+000A>never occur."
+                    , "infector: 10 mutants selected: 2 to measure, 1 not-reached, 4 ignored, 3 equivalent"
+                    , "infector: 2 mutants selected: 1 to measure, 1 ignored"
                     ]
         , testCase "rounds nanoseconds half up to tenths of a second and renders a negative time as zero" $ do
             path <- valid (parseSourcePath "src/Layout.hs")

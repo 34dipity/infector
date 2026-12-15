@@ -95,6 +95,7 @@ library ghc-api
     Infector.Ghc.Ast
     Infector.Ghc.CandidateDecision
     Infector.Ghc.ExpressionForm
+    Infector.Ghc.IgnoreDirectives
     Infector.Ghc.MethodDeclarations
     Infector.Ghc.ModuleAction
     Infector.Ghc.MutationOffsets

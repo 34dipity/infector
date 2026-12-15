@@ -17,11 +17,15 @@ module Infector.Core.Report (
     BaselineStatus (..),
     encodeReportWithBaseline,
     encodeReportWithDuplicates,
+    ReportAnnotations (..),
+    encodeReportWithAnnotations,
     encodeStrykerWithDuplicates,
+    encodeStrykerWithAnnotations,
     encodeStrykerReport,
     terminalReport,
     terminalReportWithRuns,
     terminalReportForRun,
+    terminalReportWithReasons,
     summaryLine,
     CampaignProgress (..),
     progressLine,
@@ -32,7 +36,7 @@ import Data.Kind (Type)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CommandLine (RunOptions (RunOptions, optionMutant), replayCommand)
@@ -45,7 +49,7 @@ import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Pending, Survived, Timeout), RunObservation, Summary, observationStatus, renderMutantStatus, summarize, summaryCount)
 import Infector.Core.Workspace (CampaignInput, MutantRunPaths (mutantRunStandardError, mutantRunStandardOutput), inputName)
 import Infector.Protocol.Json (Json (JsonArray, JsonNumber, JsonObject, JsonString), renderJson)
-import Infector.Protocol.Manifest (MutantRecord (mutantBoundaryOperand, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan, mutantVariant), RejectedCandidate, mutantKeyMembers, mutantOrder, mutantRecordId, reportedCandidateJson)
+import Infector.Protocol.Manifest (IgnoreDirective (directiveReason, directiveSpan), MutantRecord (mutantBoundaryOperand, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan, mutantVariant), RejectedCandidate, directiveMembers, mutantKeyMembers, mutantOrder, mutantRecordId, reportedCandidateJson)
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath, SourceSpan, renderMutantId, renderOperatorId, renderSourcePath, spanEndLine, spanStartColumn, spanStartLine)
 import Infector.Protocol.OperatorCatalog (OperatorSwap (swapExample, swapOriginal, swapReplacement), swapForPatch, usesComparisonOperand)
 import Infector.Protocol.SourceText (SourceText, sourceContents, spanContext, spanText, spanUtf16Columns)
@@ -98,7 +102,11 @@ terminalReportWithRuns executions requested = terminalReportForRun (RunOptions N
 
 -- | Print findings with a replay command for the campaign's selected sources.
 terminalReportForRun :: RunOptions -> SuiteExecutions -> Map SourcePath SourceText -> Map MutantId (Map Text suite) -> Report -> [Text]
-terminalReportForRun options executions sources reach report =
+terminalReportForRun = terminalReportWithReasons Map.empty
+
+-- | Give the reason of a requested ignored mutant instead of its reach.
+terminalReportWithReasons :: Map MutantId Text -> RunOptions -> SuiteExecutions -> Map SourcePath SourceText -> Map MutantId (Map Text suite) -> Report -> [Text]
+terminalReportWithReasons reasons options executions sources reach report =
     concat
         [ details path record status
         | (path, mutants) <- Map.toAscList (reportFiles report)
@@ -132,6 +140,7 @@ terminalReportForRun options executions sources reach report =
         suites = maybe [] Map.keys (Map.lookup mutant reach)
         execution
             | status == Equivalent = "Test execution skipped by proof of equivalence."
+            | status == Ignored, Just reason <- Map.lookup mutant reasons = "Test execution skipped by ignore directive: " <> safe reason
             | null suites = "Reached by: none"
             | otherwise = "Reached by: " <> Text.intercalate ", " (map safe suites)
         exampleLines swap = case mutantBoundaryOperand record of
@@ -186,12 +195,17 @@ data CampaignProgress
       CheckingInterference Int Int
     | -- | The suite with this ID failed or timed out during the interference check.
       RunsAlone Text
+    | -- | A directive of this file at this span with this reason matches no edit.
+      StaleDirective SourcePath SourceSpan Text
+    | -- | The counts of 'MutantsSelected' and then the selected mutants that directives ignore.
+      MutantsSelectedWithIgnored Int Int Int Int
     deriving stock (Eq, Show)
 
 {- | The line that names the progress, which starts with @infector: @.
 A count of one names its noun in the singular, and a path or a suite id goes through @inertText@ with its line feeds escaped.
-The count of selected mutants is the sum of the three counts, since the campaign measures each selected mutant, finds it unreached, or proves it equivalent.
+The count of selected mutants is the sum of the counts, since the campaign measures each selected mutant, finds it unreached, ignores it, or proves it equivalent.
 The measured count always appears, and each other count appears only when it's more than zero, beside the status that @renderMutantStatus@ gives.
+A stale directive's reason goes through @inertText@ as well.
 A time renders in seconds with one decimal and a space before the unit, rounded half up, and a negative time renders as @0.0 s@.
 -}
 progressLine :: CampaignProgress -> Text
@@ -200,10 +214,8 @@ progressLine progress =
         CheckingMutants -> "checking the build's mutants"
         RunningBaselines suites -> "running " <> counted suites "suite" <> " twice without a mutation"
         BaselineMeasured suite elapsed deadline -> "baseline " <> inert suite <> " " <> seconds elapsed <> ", deadline " <> seconds (1000 * toInteger deadline)
-        MutantsSelected measured unreached equivalent ->
-            counted (measured + unreached + equivalent) "mutant"
-                <> " selected: "
-                <> Text.intercalate ", " ((number measured <> " to measure") : [number count <> " " <> renderMutantStatus status | (count, status) <- [(unreached, NotReached), (equivalent, Equivalent)], count > 0])
+        MutantsSelected measured unreached equivalent -> selection measured unreached equivalent 0
+        MutantsSelectedWithIgnored measured unreached equivalent ignored -> selection measured unreached equivalent ignored
         MutantMeasured position total status path site mutant elapsed ->
             "[" <> number position <> "/" <> number total <> "] " <> renderMutantStatus status <> " " <> inert (renderSourcePath path) <> ":" <> number (spanStartLine site) <> ":" <> number (spanStartColumn site) <> " " <> renderMutantId mutant <> " " <> seconds elapsed
         JournalUnreadable path -> "can't read the journal " <> inertText EscapeLineFeeds path <> ", so this campaign takes none of its records"
@@ -220,7 +232,14 @@ progressLine progress =
         JournalDecided decided measured -> "the journal decides " <> number decided <> " of the " <> counted measured "mutant" <> " to measure"
         CheckingInterference suites limit -> "checking " <> counted suites "suite" <> " for interference with up to " <> counted limit "run" <> " at once"
         RunsAlone suite -> "running " <> inert suite <> " alone after a failed interference check"
+        StaleDirective path site reason -> "stale ignore directive at " <> inert (renderSourcePath path) <> ":" <> number (spanStartLine site) <> ":" <> number (spanStartColumn site) <> ": " <> inert reason
   where
+    selection :: Int -> Int -> Int -> Int -> Text
+    selection measured unreached equivalent ignored =
+        counted (measured + unreached + equivalent + ignored) "mutant"
+            <> " selected: "
+            <> Text.intercalate ", " ((number measured <> " to measure") : [number count <> " " <> renderMutantStatus status | (count, status) <- [(unreached, NotReached), (ignored, Ignored), (equivalent, Equivalent)], count > 0])
+
     counted :: Int -> Text -> Text
     counted count noun = number count <> " " <> noun <> if count == 1 then "" else "s"
 
@@ -302,25 +321,60 @@ encodeReportWithBaseline = encodeReportWithDuplicates Map.empty
 
 -- | Link unexecuted IDs to the measured representative in format 3.
 encodeReportWithDuplicates :: Map MutantId MutantId -> BaselineStatus -> Map SourcePath SourceText -> Maybe ExitStatus -> Map SourcePath [RejectedCandidate] -> Map MutantId (Map Text MutantStatus) -> Report -> ByteString
-encodeReportWithDuplicates duplicates baseline sources failure rejected runs report =
+encodeReportWithDuplicates duplicates = encodeReportWithAnnotations (ReportAnnotations duplicates Map.empty Map.empty)
+
+-- | What a campaign knows about its mutants and files beyond their statuses.
+type ReportAnnotations :: Type
+data ReportAnnotations = ReportAnnotations
+    { annotatedDuplicates :: Map MutantId MutantId
+    -- ^ The measured representative of each skipped duplicate.
+    , annotatedIgnoreReasons :: Map MutantId Text
+    -- ^ The reasons of the directives that ignore each mutant.
+    , annotatedStaleDirectives :: Map SourcePath [IgnoreDirective]
+    -- ^ The directives of each file that match no edit.
+    }
+    deriving stock (Show)
+
+{- | Write an @ignore-reason@ for each ignored mutant with a reason and the @stale-directives@ of each listed file that has them.
+Either member raises the format number to 5.
+-}
+encodeReportWithAnnotations :: ReportAnnotations -> BaselineStatus -> Map SourcePath SourceText -> Maybe ExitStatus -> Map SourcePath [RejectedCandidate] -> Map MutantId (Map Text MutantStatus) -> Report -> ByteString
+encodeReportWithAnnotations annotations baseline sources failure rejected runs report =
     renderJson $
         JsonObject
             [ ("format", JsonString "infector-report")
-            , ("format-number", JsonNumber (formatNumber duplicates (foldMap (map reportedStatus) (reportFiles report))))
+            , ("format-number", JsonNumber (formatNumber annotations report))
             , ("baseline", JsonString (case baseline of BaselinePassed -> "passed"; BaselineNotRun -> "not-run"))
             , ("suites", JsonArray [suiteJson suiteId suite | (suiteId, suite) <- Map.toAscList (reportSuites report)])
             , ("summary", summaryJson failure (foldMap (map reportedStatus) (reportFiles report)))
-            , ("files", JsonArray [fileJson duplicates (Map.lookup path sources) runs path mutants (Map.findWithDefault [] path rejected) | (path, mutants) <- Map.toAscList (reportFiles report)])
+            , ("files", JsonArray [fileJson annotations (Map.lookup path sources) runs path mutants (Map.findWithDefault [] path rejected) | (path, mutants) <- Map.toAscList (reportFiles report)])
             ]
 
-{- | The report's format number: 4 for a report with a @pending@ mutant, 3 for one with a skipped duplicate, and 2 otherwise.
-A reader of a number knows every member of the lower numbers, so a completed campaign's report keeps the number that it had before.
+{- | Use format 5 for an ignore reason or a stale directive.
+Otherwise use 4 for a @pending@ mutant, 3 for a skipped duplicate, and 2 for other reports.
 -}
-formatNumber :: Map MutantId MutantId -> [MutantStatus] -> Int
-formatNumber duplicates statuses
-    | Pending `elem` statuses = 4
-    | Map.null duplicates = 2
+formatNumber :: ReportAnnotations -> Report -> Int
+formatNumber annotations report
+    | any hasDirective files = 5
+    | Pending `elem` map reportedStatus (concatMap snd files) = 4
+    | Map.null (annotatedDuplicates annotations) = 2
     | otherwise = 3
+  where
+    files = Map.toAscList (reportFiles report)
+    hasDirective :: (SourcePath, [ReportedMutant]) -> Bool
+    hasDirective (path, mutants) =
+        not (null (staleDirectives annotations path))
+            || (not (Map.null (annotatedIgnoreReasons annotations)) && any (isJust . ignoreReason annotations path) mutants)
+
+-- | The reason of an ignored mutant, which no other status has.
+ignoreReason :: ReportAnnotations -> SourcePath -> ReportedMutant -> Maybe Text
+ignoreReason annotations path (ReportedMutant record status)
+    | status == Ignored = Map.lookup (mutantRecordId path record) (annotatedIgnoreReasons annotations)
+    | otherwise = Nothing
+
+-- | The stale directives of a file in source order.
+staleDirectives :: ReportAnnotations -> SourcePath -> [IgnoreDirective]
+staleDirectives annotations path = sortOn (\directive -> (directiveSpan directive, directiveReason directive)) (Map.findWithDefault [] path (annotatedStaleDirectives annotations))
 
 -- | A suite with its id, how to run it outside cabal, and its changed variables split by their change.
 suiteJson :: Text -> SuiteRecord -> Json
@@ -338,23 +392,27 @@ suiteJson suiteId suite =
     changes = Map.toAscList (suiteEnvironment suite)
 
 -- | A file with its mutants in the order of a manifest's mutants.
-fileJson :: Map MutantId MutantId -> Maybe SourceText -> Map MutantId (Map Text MutantStatus) -> SourcePath -> [ReportedMutant] -> [RejectedCandidate] -> Json
-fileJson duplicates source runs path mutants rejected =
+fileJson :: ReportAnnotations -> Maybe SourceText -> Map MutantId (Map Text MutantStatus) -> SourcePath -> [ReportedMutant] -> [RejectedCandidate] -> Json
+fileJson annotations source runs path mutants rejected =
     JsonObject $
         [ ("path", JsonString (renderSourcePath path))
-        , ("mutants", JsonArray (map (mutantJson duplicates runs path) (sortOn (mutantOrder . reportedRecord) mutants)))
+        , ("mutants", JsonArray (map (mutantJson annotations runs path) (sortOn (mutantOrder . reportedRecord) mutants)))
         , ("rejected", JsonArray (map (reportedCandidateJson path) rejected))
         ]
             <> foldMap (\text -> [("source", JsonString (sourceContents text))]) source
+            <> [("stale-directives", JsonArray (map (JsonObject . directiveMembers) stale)) | not (null stale)]
+  where
+    stale = staleDirectives annotations path
 
 -- | A mutant with the members of its id and key fields, which a manifest writes the same way, and then its status.
-mutantJson :: Map MutantId MutantId -> Map MutantId (Map Text MutantStatus) -> SourcePath -> ReportedMutant -> Json
-mutantJson duplicates runs path (ReportedMutant record status) =
+mutantJson :: ReportAnnotations -> Map MutantId (Map Text MutantStatus) -> SourcePath -> ReportedMutant -> Json
+mutantJson annotations runs path reported@(ReportedMutant record status) =
     JsonObject $
         mutantKeyMembers path record
             <> [("status", JsonString (renderMutantStatus status))]
-            <> [("duplicate-of", JsonString (renderMutantId peer)) | Just peer <- [Map.lookup (mutantRecordId path record) duplicates]]
+            <> [("duplicate-of", JsonString (renderMutantId peer)) | status == Duplicate, Just peer <- [Map.lookup (mutantRecordId path record) (annotatedDuplicates annotations)]]
             <> [("runs", JsonObject [(suite, JsonString (renderMutantStatus verdict)) | (suite, verdict) <- Map.toAscList suites]) | not (Map.null suites)]
+            <> [("ignore-reason", JsonString reason) | Just reason <- [ignoreReason annotations path reported]]
   where
     suites = Map.findWithDefault Map.empty (mutantRecordId path record) runs
 
@@ -364,7 +422,11 @@ encodeStrykerReport = encodeStrykerWithDuplicates Map.empty
 
 -- | Include the representative in the Stryker reason for each skipped duplicate.
 encodeStrykerWithDuplicates :: Map MutantId MutantId -> Map SourcePath SourceText -> Report -> Either SourcePath ByteString
-encodeStrykerWithDuplicates duplicates sources report = do
+encodeStrykerWithDuplicates duplicates = encodeStrykerWithAnnotations (ReportAnnotations duplicates Map.empty Map.empty)
+
+-- | Give each ignored mutant its native ignore reason as the Stryker reason, without stale directives.
+encodeStrykerWithAnnotations :: ReportAnnotations -> Map SourcePath SourceText -> Report -> Either SourcePath ByteString
+encodeStrykerWithAnnotations annotations sources report = do
     files <- traverse file (Map.toAscList (reportFiles report))
     pure . renderJson $ JsonObject [("schemaVersion", JsonString "2"), ("thresholds", JsonObject [("low", JsonNumber 60), ("high", JsonNumber 80)]), ("files", JsonObject files)]
   where
@@ -372,7 +434,7 @@ encodeStrykerWithDuplicates duplicates sources report = do
         source <- maybe (Left path) Right (Map.lookup path sources)
         entries <- traverse (entry path source) (sortOn (mutantOrder . reportedRecord) mutants)
         pure (renderSourcePath path, JsonObject [("language", JsonString "haskell"), ("source", JsonString (sourceContents source)), ("mutants", JsonArray entries)])
-    entry path source (ReportedMutant record status)
+    entry path source reported@(ReportedMutant record status)
         | spanText source site == Just (mutantOriginal record)
         , Just (start, end) <- spanUtf16Columns source site =
             Right . JsonObject $
@@ -382,23 +444,23 @@ encodeStrykerWithDuplicates duplicates sources report = do
                 , ("location", JsonObject [("start", position (spanStartLine site) start), ("end", position (spanEndLine site) end)])
                 , ("status", JsonString label)
                 ]
-                    <> [("statusReason", JsonString ("Duplicate of " <> renderMutantId peer)) | Just peer <- [Map.lookup (mutantRecordId path record) duplicates]]
-                    <> [("statusReason", JsonString (renderMutantStatus status)) | label == "RuntimeError" || status == Equivalent]
+                    <> [("statusReason", JsonString value) | Just value <- [reason]]
         | otherwise = Left path
       where
         site = mutantSpan record
-        label :: Text
-        label = case status of
-            Killed -> "Killed"
-            Survived -> "Survived"
-            NotReached -> "NoCoverage"
-            Ignored -> "Ignored"
-            Equivalent -> "Ignored"
-            Duplicate -> "Ignored"
-            Pending -> "Pending"
-            NotActivated -> "RuntimeError"
-            Timeout -> "RuntimeError"
-            OutputLimit -> "RuntimeError"
+        runtimeError :: (Text, Maybe Text)
+        runtimeError = ("RuntimeError", Just (renderMutantStatus status))
+        (label, reason) = case status of
+            Killed -> ("Killed", Nothing)
+            Survived -> ("Survived", Nothing)
+            NotReached -> ("NoCoverage", Nothing)
+            Ignored -> ("Ignored", ignoreReason annotations path reported)
+            Equivalent -> ("Ignored", Just (renderMutantStatus status))
+            Duplicate -> ("Ignored", ("Duplicate of " <>) . renderMutantId <$> Map.lookup (mutantRecordId path record) (annotatedDuplicates annotations))
+            Pending -> ("Pending", Nothing)
+            NotActivated -> runtimeError
+            Timeout -> runtimeError
+            OutputLimit -> runtimeError
     position line column = JsonObject [("line", JsonNumber line), ("column", JsonNumber column)]
 
 -- | Count the observed outcomes and report the command's exit status.

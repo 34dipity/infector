@@ -9,6 +9,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text qualified as Text
 import EncodingEdits (dropFinalLineFeed, firstDifference, replaceOnce, swapTwoElements)
 import Infector.Core.ManifestFile (
@@ -30,13 +31,16 @@ import Infector.Core.ManifestFile (
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
 import Infector.Protocol.Digest (digestOf, parseDigest)
 import Infector.Protocol.Manifest (
+    IgnoreDirective (IgnoreDirective),
     Instrumentation (Instrumentation, instrumentationMutants),
     Manifest (Manifest, manifestModule, manifestOutcome, manifestPlugin, manifestSession, manifestSource, manifestUnit),
     ModuleOutcome (Instrumented, InternalError),
     PluginIdentity (PluginIdentity, pluginBuild, pluginVersion),
     SourceFile (SourceFile, sourceFileHash, sourceFilePath),
     encodeManifest,
+    moduleIgnoreDirectives,
     mutantRecordId,
+    withIgnoreDirectives,
     withProofInputs,
  )
 import Infector.Protocol.MutantIdentity (parseMutantId, parseOperatorId, parseSourcePath, sourceSpan)
@@ -104,6 +108,31 @@ acceptedTests =
                     let identified = manifest{manifestOutcome = withProofInputs records (Map.singleton identifier [LocatedProof [1] "&00" "|00"])}
                     assertBool "selects schema 3" (ByteString.isInfixOf "\"schema\": 3" (encodeManifest identified))
                     decodeManifest (encodeManifest identified) @?= Right identified
+        , testCase "sorts ignore directives by source location and preserves stale directives with or without proof inputs" $ do
+            golden <- goldenBytes
+            manifest <- either (fail . show) pure (decodeManifest golden)
+            case manifestOutcome manifest of
+                InternalError detail -> fail (show detail)
+                Instrumented result -> do
+                    before <- either (fail . show) pure (sourceSpan 1 2 1 42)
+                    after <- either (fail . show) pure (sourceSpan 9 1 9 33)
+                    let keys = Set.fromList (map (mutantRecordId (sourceFilePath (manifestSource manifest))) (instrumentationMutants result))
+                        matched = IgnoreDirective before "Unspecified order" keys
+                        stale = IgnoreDirective after "No longer needed" Set.empty
+                        proven = withProofInputs result (Map.fromSet (const [LocatedProof [1] "&00" "|00"]) keys)
+                        check initial = do
+                            let outcome = withIgnoreDirectives [stale, matched] initial
+                                bytes = encodeManifest manifest{manifestOutcome = outcome}
+                                expected = withIgnoreDirectives [matched, stale] initial
+                            assertBool "selects schema 5" (ByteString.isInfixOf "\"schema\": 5" bytes)
+                            decodeManifest bytes @?= Right manifest{manifestOutcome = expected}
+                            encodeManifest manifest{manifestOutcome = withIgnoreDirectives [] outcome} @?= encodeManifest manifest{manifestOutcome = initial}
+                            damaged <- replaceOnce "\"ignore-directives\":" "\"unexpected\":" bytes
+                            decodeManifest damaged @?= Left (InvalidMember (MemberKey "ignore-directives" :| []) MissingMember)
+                    assertBool "the matched directive needs an ID" (not (Set.null keys))
+                    check (Instrumented result)
+                    check proven
+                    moduleIgnoreDirectives (withIgnoreDirectives [matched] (InternalError "failed")) @?= []
         , testCase "refuses repeated count-only proofs of one switch" $ do
             let same = ProofInput 1 "&00" "|00"
             certifies 2 [same, same] @?= False
@@ -220,9 +249,13 @@ schemaTests =
     testGroup
         "schema"
         [ refusesGoldenEdit
-            "refuses schema 5 as an unsupported schema with the number 5"
+            "requires ignore directives in schema 5"
             (replaceOnce "\"schema\": 1," "\"schema\": 5,")
-            (UnsupportedSchema (Just 5))
+            (InvalidMember (MemberKey "ignore-directives" :| []) MissingMember)
+        , refusesGoldenEdit
+            "refuses schema 6 as an unsupported schema with the number 6"
+            (replaceOnce "\"schema\": 1," "\"schema\": 6,")
+            (UnsupportedSchema (Just 6))
         , refusesGoldenEdit
             "refuses a manifest without the member schema as an unsupported schema without a number"
             (replaceOnce "  \"schema\": 1,\n" "")
@@ -236,9 +269,9 @@ schemaTests =
             (\golden -> pure ("[" <> golden <> "]"))
             (UnsupportedSchema Nothing)
         , refusesGoldenEdit
-            "refuses schema 5 before reading an unknown status"
-            (replaceOnce "\"schema\": 1," "\"schema\": 5," >=> replaceOnce "\"status\": \"instrumented\"" "\"status\": \"skipped\"")
-            (UnsupportedSchema (Just 5))
+            "refuses schema 6 before reading an unknown status"
+            (replaceOnce "\"schema\": 1," "\"schema\": 6," >=> replaceOnce "\"status\": \"instrumented\"" "\"status\": \"skipped\"")
+            (UnsupportedSchema (Just 6))
         ]
 
 {- | The third step: a missing member, a member of another JSON type, or a member whose value the protocol refuses.

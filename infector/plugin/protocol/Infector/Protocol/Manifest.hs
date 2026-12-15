@@ -13,6 +13,10 @@ module Infector.Protocol.Manifest (
     ModuleOutcome (Instrumented, InternalError),
     withProofInputs,
     moduleProofInputs,
+    IgnoreDirective (..),
+    withIgnoreDirectives,
+    moduleIgnoreDirectives,
+    directiveMembers,
     Instrumentation (..),
     MutantRecord (..),
     mutantRecordId,
@@ -39,6 +43,8 @@ import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, PeerProof, ProofInput), pathEvidence)
 import Infector.Protocol.Digest (Digest, renderDigest)
@@ -63,6 +69,7 @@ import Infector.Protocol.Session (SessionDigest, renderSessionDigest)
 
 {- | One mutable module's manifest, encoded as an object with the keys @schema@, @plugin@, @session@, @unit@, @module@, @source@, and @status@, followed by the keys of its outcome.
 Format 4 adds guarded paths, multivariate arithmetic, and separate switch positions for two independent activations.
+Format 5 records ignore directives and retains the proof inputs when present.
 A span is an object with the keys @start-line@, @start-column@, @end-line@, and @end-column@.
 -}
 type Manifest :: Type
@@ -104,29 +111,50 @@ data SourceFile = SourceFile
 type ModuleOutcome :: Type
 data ModuleOutcome
     = -- | The key @status@ holds @instrumented@, and the keys @mutants@, @rejected@, and @skipped-regions@ follow.
-      Installed Instrumentation (Map MutantId [ProofInput])
+      Installed Instrumentation (Map MutantId [ProofInput]) [IgnoreDirective]
     | {- | The key @status@ holds @internal-error@, and the key @detail@ follows with the rendered exception.
       The module stayed unchanged, and no collection key appears.
       -}
       InternalError Text
     deriving stock (Eq, Show)
 
--- | Instrumentation shared by both manifest formats.
+-- | Instrumentation shared by the manifest formats.
 pattern Instrumented :: Instrumentation -> ModuleOutcome
-pattern Instrumented result <- Installed result _
+pattern Instrumented result <- Installed result _ _
   where
-    Instrumented result = Installed result Map.empty
+    Instrumented result = Installed result Map.empty []
 
 {-# COMPLETE Instrumented, InternalError #-}
 
 -- | Attach the Boolean terms for each source edit to the bytes fingerprinted by GHC.
 withProofInputs :: Instrumentation -> Map MutantId [ProofInput] -> ModuleOutcome
-withProofInputs = Installed
+withProofInputs result inputs = Installed result inputs []
 
 -- | Format 1 and failed modules carry no evidence.
 moduleProofInputs :: ModuleOutcome -> Map MutantId [ProofInput]
-moduleProofInputs (Installed _ proofs) = proofs
+moduleProofInputs (Installed _ proofs _) = proofs
 moduleProofInputs (InternalError _) = Map.empty
+
+{- | A whole-line comment, its reason for excluding edits, and the IDs of the edits it covers in the module.
+An empty set records a directive that matched no edit.
+-}
+type IgnoreDirective :: Type
+data IgnoreDirective = IgnoreDirective
+    { directiveSpan :: SourceSpan
+    , directiveReason :: Text
+    , directiveMutants :: Set MutantId
+    }
+    deriving stock (Eq, Show)
+
+-- | Record the module's directives alongside its instrumentation and proof inputs.
+withIgnoreDirectives :: [IgnoreDirective] -> ModuleOutcome -> ModuleOutcome
+withIgnoreDirectives directives (Installed result proofs _) = Installed result proofs directives
+withIgnoreDirectives _ failure@InternalError{} = failure
+
+-- | A failed module carries no directives.
+moduleIgnoreDirectives :: ModuleOutcome -> [IgnoreDirective]
+moduleIgnoreDirectives (Installed _ _ directives) = directives
+moduleIgnoreDirectives (InternalError _) = []
 
 -- | The collections of an instrumented module.
 type Instrumentation :: Type
@@ -248,6 +276,7 @@ The encoder orders the collections itself.
 Mutants follow their start line, start column, operator, variant, end line, end column, original text, and replacement text.
 Rejected candidates follow the same fields, then the reason code and the detail, with an absent replacement before any present one.
 Skipped regions follow their start line, start column, end line, end column, and reason code.
+Ignore directives follow their source spans, each with its mutant IDs in ascending order.
 Texts and codes compare by code point, and members that tie on every field keep their input order.
 -}
 encodeManifest :: Manifest -> ByteString
@@ -270,6 +299,7 @@ manifestJson manifest =
     located _ = False
     schema :: Int
     schema
+        | not (null (moduleIgnoreDirectives (manifestOutcome manifest))) = 5
         | Map.null proofs = 1
         | any (any pathEvidence) proofs = 4
         | any (any located) proofs = 3
@@ -283,18 +313,28 @@ manifestJson manifest =
 
 outcomeJson :: SourcePath -> ModuleOutcome -> [(Text, Json)]
 outcomeJson path outcome = case outcome of
-    Installed instrumentation proofs ->
+    Installed instrumentation proofs directives ->
         [ ("status", JsonString "instrumented")
         , ("mutants", JsonArray (map (mutantJson path) (sortOn mutantOrder (instrumentationMutants instrumentation))))
         , ("rejected", JsonArray (map candidateJson (sortOn candidateOrder (instrumentationRejected instrumentation))))
         , ("skipped-regions", JsonArray (map regionJson (sortOn regionOrder (instrumentationSkippedRegions instrumentation))))
         ]
             <> [("proofs", JsonArray [JsonObject [("id", JsonString (renderMutantId identifier)), ("inputs", JsonArray (map input terms))] | (identifier, terms) <- Map.toAscList proofs]) | not (Map.null proofs)]
+            <> [("ignore-directives", JsonArray (map directive (sortOn directiveSpan directives))) | not (null directives)]
     InternalError detail -> [("status", JsonString "internal-error"), ("detail", JsonString detail)]
   where
+    directive entry =
+        JsonObject $
+            directiveMembers entry
+                <> [("mutants", JsonArray (map (JsonString . renderMutantId) (Set.toAscList (directiveMutants entry))))]
+
     input (ProofInput count before after) = JsonObject [("occurrences", JsonNumber count), ("original", JsonString before), ("replacement", JsonString after)]
     input (LocatedProof sites before after) = JsonObject [("positions", JsonArray (map JsonNumber sites)), ("original", JsonString before), ("replacement", JsonString after)]
     input (PeerProof peer left right here there) = JsonObject [("peer", JsonString (renderMutantId peer)), ("positions", JsonArray (map JsonNumber left)), ("peer-positions", JsonArray (map JsonNumber right)), ("replacement", JsonString here), ("peer-replacement", JsonString there)]
+
+-- | The location and reason that a manifest and a report share for a directive.
+directiveMembers :: IgnoreDirective -> [(Text, Json)]
+directiveMembers entry = [("span", spanJson (directiveSpan entry)), ("reason", JsonString (directiveReason entry))]
 
 mutantJson :: SourcePath -> MutantRecord -> Json
 mutantJson path mutant =

@@ -14,6 +14,7 @@ import CampaignWorld (
     World (worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldEntries, worldEnvironment, worldInterruption, worldLog, worldRandom, worldRoot, worldSuites, worldUnwritable, worldWaits),
     WorldCabal (cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalRemoved, cabalSession, cabalSuites),
     cabalSpelling,
+    interfaceResponse,
     interpret,
     interruptAfter,
     requestCount,
@@ -75,9 +76,11 @@ import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (EmptyVa
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
+import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
-import Infector.Core.Result (MutantStatus (Duplicate, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize)
+import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), ReportAnnotations (ReportAnnotations))
+import Infector.Core.Result (MutantStatus (Duplicate, Ignored, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize, summaryCount)
 import Infector.Core.RunCampaign (runCampaign)
 import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
 import Infector.Core.Workspace (
@@ -92,8 +95,8 @@ import Infector.Core.Workspace (
     runsDirectory,
  )
 import Infector.Protocol.Digest (digestOf, renderDigest)
-import Infector.Protocol.Manifest (Manifest (manifestOutcome, manifestPlugin, manifestSession), ModuleOutcome (InternalError), PluginIdentity (PluginIdentity), encodeManifest)
-import Infector.Protocol.MutantIdentity (MutantId, parseSourcePath, renderMutantId)
+import Infector.Protocol.Manifest (IgnoreDirective (IgnoreDirective), Instrumentation (Instrumentation), Manifest (manifestOutcome, manifestPlugin, manifestSession, manifestUnit), ModuleOutcome (Instrumented, InternalError), PluginIdentity (PluginIdentity), encodeManifest, withIgnoreDirectives)
+import Infector.Protocol.MutantIdentity (MutantId, parseSourcePath, renderMutantId, sourceSpan)
 import Infector.Protocol.Path (parseAbsolutePath)
 import Infector.Protocol.Session (
     SessionRejection (UnrepresentablePath),
@@ -121,6 +124,7 @@ import LayoutProject (
     otherSource,
     planWith,
     projectWorld,
+    reportWithAnnotations,
     root,
     runDirectoryOf,
     sessionFile,
@@ -222,6 +226,14 @@ campaignScenarioTests =
             , testCase "writes the phase lines before a baseline that fails" progressBeforeFailedBaseline
             ]
         , testGroup
+            "ignore directives"
+            [ testCase "skips the runs of an ignored mutant serially, in parallel, and after an interruption, with its joined reasons and the stale directive" ignoredCampaign
+            , testCase "runs no suite when directives ignore every selected mutant, and gives a requested ignored mutant's reasons" onlyIgnored
+            , testCase "measures a mutant whose units disagree on its directive and reports both directives as stale" disagreeingUnits
+            , testCase "measures a directive's mutant beside an interface without a manifest's evidence" unattestedDirective
+            , testCase "groups no duplicate with an ignored representative" groupedIgnored
+            ]
+        , testGroup
             "failures"
             [ testCase "ends each usage error with the status 64 without a request" usageErrors
             , testCase "ends each failure of the project's shape with the status 5 without a cabal request" projectShape
@@ -252,6 +264,136 @@ campaignScenarioTests =
             , testCase "runs cabal twice after the dry run for a package with an internal library, both times with the same wrapper flag, and completes the campaign" internalLibraryRuns
             ]
         ]
+
+-- | A whole-line directive on this line with this reason and these matched mutants.
+directiveAt :: Int -> Text -> [MutantId] -> IO IgnoreDirective
+directiveAt line reason ids = either (assertFailure . show) (\site -> pure (IgnoreDirective site reason (Set.fromList ids))) (sourceSpan line 1 line 40)
+
+-- | The world whose manifest at this path below the build directory records these directives.
+withDirectives :: FilePath -> [IgnoreDirective] -> World -> IO World
+withDirectives path directives world = case lookup path (cabalOutputs (worldCabal world)) of
+    Just (RegularFile bytes) | Right manifest <- decodeManifest bytes -> pure (withOutput path (Just (RegularFile (encodeManifest manifest{manifestOutcome = withIgnoreDirectives directives (manifestOutcome manifest)}))) world)
+    _ -> assertFailure ("expected a manifest at " <> path)
+
+layoutManifestPath :: FilePath
+layoutManifestPath = "build/layout-0/build/Layout.infector.json"
+
+{- | The default project whose survived mutant three directives ignore with two distinct reasons, and with a stale directive on the first line.
+The stale directive's reason holds a line feed.
+-}
+ignoringWorld :: Fixture -> IO (World, IgnoreDirective, Text)
+ignoringWorld values = do
+    (_, survived, _, _) <- mutantIds values
+    stale <- directiveAt 1 "Nothing\nhere." []
+    matching <- sequence [directiveAt 2 "Either order." [survived], directiveAt 4 "Ties never occur." [survived], directiveAt 6 "Either order." [survived]]
+    world <- withDirectives layoutManifestPath (stale : matching) (layoutWorld values)
+    pure (world, stale, "Either order. | Ties never occur.")
+
+-- | The report of the default project with these annotations, baseline, failure, statuses, and runs.
+annotatedReport :: Fixture -> ReportAnnotations -> BaselineStatus -> Maybe ExitStatus -> [MutantStatus] -> [[(Text, MutantStatus)]] -> Entry
+annotatedReport values annotations baseline failure statuses = RegularFile . reportWithAnnotations values annotations baseline failure statuses [(suiteId, suiteExecutable)]
+
+{- | Directives exclude the mutant that would survive.
+The suite skips the mutant, and the report lists its reasons and the stale directive.
+The parallel campaign agrees, and an interruption keeps the ignored status.
+-}
+ignoredCampaign :: Assertion
+ignoredCampaign = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    (world, stale, reason) <- ignoringWorld values
+    (outcome, after) <- campaign world arguments
+    let statuses = [Killed, Ignored, NotReached, NotActivated]
+        annotations = ReportAnnotations Map.empty (Map.singleton survived reason) (Map.singleton (fixtureLayout values) [stale])
+    (summaryLine outcome, snd (outcomeExit outcome)) @?= (["infector: 1 killed, 1 not-reached, 1 not-activated, 1 ignored"], UndetectedMutants)
+    reportOf after @?= Just (annotatedReport values annotations BaselinePassed Nothing statuses [[(suiteId, Killed)], [], [], [(suiteId, NotActivated)]])
+    sort (mutantRuns after) @?= sort [(suiteId, digits killed), (suiteId, digits notActivated)]
+    take 3 (progressLog after) @?= ["cabal", "infector: checking the build's mutants", "infector: stale ignore directive at src/Layout.hs:1:1: Nothing<U+000A>here."]
+    filter (Text.isInfixOf "selected") (progressLog after) @?= ["infector: 4 mutants selected: 2 to measure, 1 not-reached, 1 ignored"]
+    -- Selecting another mutant leaves the matched directives out of the stale ones.
+    (chosen, narrowed) <- campaign world (arguments <> ["--mutant", digits killed])
+    (summaryLine chosen, filter (\line -> any (`Text.isInfixOf` line) ["stale", "selected"]) (progressLog narrowed))
+        @?= (["infector: 1 killed"], ["infector: stale ignore directive at src/Layout.hs:1:1: Nothing<U+000A>here.", "infector: 1 mutant selected: 1 to measure"])
+    (parallel, concurrent) <- campaign world (arguments <> ["--jobs=2"])
+    (parallel, reportOf concurrent, sort (mutantRuns concurrent)) @?= (outcome, reportOf after, sort (mutantRuns after))
+    for_ [arguments, arguments <> ["--jobs=2"]] $ \options -> do
+        (_, whole) <- campaign world options
+        (interruption, halted) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole) world) options
+        case interruption of
+            CampaignInterrupted Interrupt (DuringMutantRuns ReuseJournal summary 2) -> (summaryCount Ignored summary, summaryCount Pending summary) @?= (1, 2)
+            _ -> assertFailure (show interruption)
+        reportOf halted @?= Just (annotatedReport values annotations BaselinePassed (Just (Interrupted Interrupt)) [Pending, Ignored, NotReached, Pending] [[], [], [], []])
+
+{- | Directives that cover every mutant leave nothing to measure, so the campaign runs no suite.
+The terminal gives the reasons for a requested exclusion and checks for stale directives across the build.
+-}
+onlyIgnored :: Assertion
+onlyIgnored = do
+    values <- either assertFailure pure fixture
+    binding <- directiveAt 2 "The order of ties can vary." (fixtureIds values)
+    world <- withDirectives layoutManifestPath [binding] (layoutWorld values)
+    (outcome, after) <- campaign world arguments
+    outcomeExit outcome @?= (["infector: 4 ignored"], GatePassed)
+    (progressLog after, [() | RanSuite{} <- worldLog after]) @?= (["cabal", "infector: checking the build's mutants"], [])
+    reportOf after @?= Just (annotatedReport values (ReportAnnotations Map.empty (Map.fromList [(mutant, "The order of ties can vary.") | mutant <- fixtureIds values]) Map.empty) BaselineNotRun Nothing (replicate 4 Ignored) (replicate 4 []))
+    (_, survived, _, _) <- mutantIds values
+    (ignoring, _, reason) <- ignoringWorld values
+    (single, requested) <- campaign ignoring (arguments <> ["--mutant", digits survived])
+    (snd (outcomeExit single), filter (Text.isPrefixOf "Test execution") (fst (outcomeExit single)), summaryLine single) @?= (GatePassed, ["Test execution skipped by ignore directive: " <> reason], ["infector: 1 ignored"])
+    (filter (Text.isInfixOf "stale") (progressLog requested), [() | RanSuite{} <- worldLog requested]) @?= (["infector: stale ignore directive at src/Layout.hs:1:1: Nothing<U+000A>here."], [])
+
+{- | A second unit compiles @src/Layout.hs@ with another reason for the survived mutant's directive, so neither directive ignores it and both are stale.
+The same directive in both units ignores it.
+-}
+disagreeingUnits :: Assertion
+disagreeingUnits = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    ties <- directiveAt 4 "Ties never occur." [survived]
+    order <- directiveAt 4 "Either order." [survived]
+    let copied directive = withOutput "build/layout-0/build/copy/Layout.infector.json" (Just (RegularFile (encodeManifest (manifestOf values (fixtureLayout values) "Layout" layoutSource (map fst (fixtureRecords values))){manifestUnit = "copy", manifestOutcome = withIgnoreDirectives [directive] (Instrumented (Instrumentation (map fst (fixtureRecords values)) [] []))})))
+    disagreeing <- copied order <$> withDirectives layoutManifestPath [ties] (layoutWorld values)
+    (_, after) <- campaign disagreeing arguments
+    reportOf after @?= Just (annotatedReport values (ReportAnnotations Map.empty Map.empty (Map.singleton (fixtureLayout values) [order, ties])) BaselinePassed Nothing (map snd (fixtureRecords values)) [[(suiteId, Killed)], [(suiteId, Survived)], [], [(suiteId, NotActivated)]])
+    filter (Text.isInfixOf "stale") (progressLog after) @?= ["infector: stale ignore directive at src/Layout.hs:4:1: " <> reason | reason <- ["Either order.", "Ties never occur."]]
+    agreeing <- copied ties <$> withDirectives layoutManifestPath [ties] (layoutWorld values)
+    (_, agreed) <- campaign agreeing arguments
+    [() | (_, active) <- mutantRuns agreed, active == digits survived] @?= []
+
+-- | An interface without the evidence of a manifest leaves every directive's mutant measured, without making the directive stale.
+unattestedDirective :: Assertion
+unattestedDirective = do
+    values <- either assertFailure pure fixture
+    (world, stale, _) <- ignoringWorld values
+    let withInterface bytes = withOutput "build/layout-0/build/copy/Layout.hi" (Just (RegularFile bytes)) world
+        unattested bytes = interfaceResponse (Just bytes) []
+    (outcome, after) <- campaign (withInterface "") arguments
+    snd (outcomeExit outcome) @?= UndetectedMutants
+    reportOf after @?= Just (annotatedReport values (ReportAnnotations Map.empty Map.empty (Map.singleton (fixtureLayout values) [stale])) BaselinePassed Nothing (map snd (fixtureRecords values)) [[(suiteId, Killed)], [(suiteId, Survived)], [], [(suiteId, NotActivated)]])
+    filter (Text.isInfixOf "stale") (progressLog after) @?= ["infector: stale ignore directive at src/Layout.hs:1:1: Nothing<U+000A>here."]
+    filter (Text.isInfixOf "selected") (progressLog after) @?= ["infector: 4 mutants selected: 3 to measure, 1 not-reached"]
+    (_, sameSource) <- campaign (withInterface (unattested layoutSource)) arguments
+    reportOf sameSource @?= reportOf after
+    (_, original) <- campaign world arguments
+    (_, otherFile) <- campaign (withInterface (unattested otherSource)) arguments
+    reportOf otherFile @?= reportOf original
+    assertBool "an unknown source or a copy of Layout prevents the exclusion" (reportOf otherFile /= reportOf after)
+
+-- | An ignored representative stands for no duplicate, so its peer runs itself.
+groupedIgnored :: Assertion
+groupedIgnored = do
+    values <- either assertFailure pure fixture
+    (first, second, third) <- case sort (fixtureIds values) of
+        [a, b, c, _] -> pure (a, b, c)
+        _ -> assertFailure "expected four mutants"
+    ignored <- directiveAt 1 "Either order." [first]
+    let acts = (Nothing, SuiteAct (map digits [first, second, third]) (Just (ExitedWith 0))) : [(Just (digits mutant), SuiteAct [digits mutant] (Just (ExitedWith 1))) | mutant <- [first, second, third]]
+    world <- withDirectives "build/layout-0/build/Layout.hi.infector.json" [ignored] (groupedWorld values (projectWorld values [("layout-test", suiteExecutable, acts)]))
+    (outcome, after) <- campaign world (arguments <> ["--group-duplicates"])
+    (snd (outcomeExit outcome), summaryLine outcome, mutantRuns after) @?= (UndetectedMutants, ["infector: 2 killed, 1 not-reached, 1 ignored"], [(suiteId, digits second), (suiteId, digits third)])
+    case reportOf after of
+        Just (RegularFile bytes) -> ("duplicate-of" `ByteString.isInfixOf` bytes, "\"ignore-reason\": \"Either order.\"" `ByteString.isInfixOf` bytes) @?= (False, True)
+        _ -> assertFailure "expected the report"
 
 -- | The outcome of the program in the world, which fails the test when the world refuses a request.
 campaign :: World -> [String] -> IO (RunOutcome, World)

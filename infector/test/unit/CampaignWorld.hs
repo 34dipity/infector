@@ -48,7 +48,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CampaignProgram (
-    InterfaceEvidence (UnknownInterface, UsesManifest),
+    InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
     Program (Finish, Perform),
     ProjectCompiler (ProjectCompiler),
     ScheduledRun (ScheduledRun),
@@ -580,17 +580,20 @@ A path below the package becomes the package's directory, @/./@, and the rest, a
 cabalSpelling :: FilePath -> FilePath -> FilePath
 cabalSpelling package executable = maybe executable (\rest -> package <> "/./" <> rest) (stripPrefix (package <> "/") executable)
 
--- | The compiler's response for an interface with the given dependencies and no source fingerprint.
-interfaceResponse :: [(FilePath, ByteString)] -> ByteString
-interfaceResponse witnesses = Char8.pack (show (Nothing :: Maybe String, [(path, show (fingerprintOf bytes)) | (path, bytes) <- witnesses]))
+-- | The compiler's response for the given source and file dependencies.
+interfaceResponse :: Maybe ByteString -> [(FilePath, ByteString)] -> ByteString
+interfaceResponse source witnesses = Char8.pack (show (show . fingerprintOf <$> source, [(path, show (fingerprintOf bytes)) | (path, bytes) <- witnesses]))
 
--- | Only a matching path and fingerprint in one file record supply the witness.
+{- | Only a matching path and fingerprint in one file record supply the witness.
+The source digest identifies a module whose compilation lacks the witness.
+-}
 interfaceEvidence :: World -> FilePath -> Maybe (FilePath, ByteString) -> InterfaceEvidence
-interfaceEvidence world interface witness = case (Map.lookup (resolved world interface) (worldEntries world), witness) of
-    (Just (RegularFile response), Just (path, bytes))
-        | Just (InterfaceUsage _ files) <- readInterfaceUsage (Char8.unpack response)
-        , Set.member (resolved world path, fingerprintOf bytes) files ->
-            UsesManifest
+interfaceEvidence world interface witness = case Map.lookup (resolved world interface) (worldEntries world) of
+    Just (RegularFile response)
+        | Just (InterfaceUsage source files) <- readInterfaceUsage (Char8.unpack response) ->
+            case witness of
+                Just (path, bytes) | Set.member (resolved world path, fingerprintOf bytes) files -> UsesManifest
+                _ -> maybe UnknownInterface UnattestedSource source
     _ -> UnknownInterface
 
 -- | The directory that holds a path.

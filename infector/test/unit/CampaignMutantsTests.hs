@@ -21,7 +21,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Hedgehog (PropertyT, cover, evalEither, evalMaybe, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
-import Infector.Core.Campaign (CampaignInventory (certifiedMutants, certifiedPairs), campaignCandidates, campaignInventory, campaignMutants)
+import Infector.Core.Campaign (CampaignInventory (certifiedMutants, certifiedPairs, runnableMutants), campaignCandidates, campaignInventory, campaignInventoryWithDirectives, campaignMutants)
 import Infector.Core.CampaignFailure (
     CampaignFailure (ConflictingMutantId, DisagreeingManifests, MissingManifests, MixedPluginBuilds, ModuleInternalError),
  )
@@ -29,6 +29,7 @@ import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, PeerProof, ProofInput))
 import Infector.Protocol.Digest (Digest, digestOf)
 import Infector.Protocol.Manifest (
+    IgnoreDirective (IgnoreDirective, directiveMutants, directiveReason, directiveSpan),
     Instrumentation (Instrumentation),
     Manifest (Manifest, manifestModule, manifestOutcome, manifestPlugin, manifestSession, manifestSource, manifestUnit),
     ModuleOutcome (Instrumented, InternalError),
@@ -39,9 +40,10 @@ import Infector.Protocol.Manifest (
     SourceFile (SourceFile),
     encodeManifest,
     mutantRecordId,
+    withIgnoreDirectives,
     withProofInputs,
  )
-import Infector.Protocol.MutantIdentity (MutantId, SourcePath, parseOperatorId, parseSourcePath, sourceSpan)
+import Infector.Protocol.MutantIdentity (MutantId, SourcePath, SourceSpan, parseOperatorId, parseSourcePath, sourceSpan)
 import Infector.Protocol.Path (parseAbsolutePath)
 import Infector.Protocol.Session (Session, SessionDigest, encodeSession, session, sessionDigest)
 import Test.Tasty (TestTree, testGroup)
@@ -174,6 +176,52 @@ campaignMutantsTests =
             check []
             check [refusal SpanTextMismatch "preprocessed"]
         , testProperty "merges the current manifests of generated files and ignores the manifests that aren't current" (property merging)
+        , testCase "keeps a directive's edits only where every unit agrees on its span and reason" $ do
+            fixture <- campaign
+            (above, below) <- (,) <$> lineSpan 2 <*> lineSpan 6
+            let path = fixtureLayout fixture
+                firstId = mutantRecordId path (fixtureFirst fixture)
+                secondId = mutantRecordId path (fixtureSecond fixture)
+                directive site reason ids = IgnoreDirective site reason (Set.fromList ids)
+                annotated unit outcome found = (layoutManifest fixture){manifestUnit = unit, manifestOutcome = withIgnoreDirectives found outcome}
+                full = manifestOutcome (layoutManifest fixture)
+                ties = directive above "Callers rule out ties."
+                entries :: [(FilePath, Maybe Manifest)]
+                entries =
+                    [ ("a.json", Just (annotated "a" full [ties [firstId], ties [firstId], directive below "Either order." [secondId], directive below " \t" [secondId], directive below "Partial." [secondId]]))
+                    , ("b.json", Just (annotated "b" (instrumented [fixtureFirst fixture]) [ties [firstId, secondId], directive below "Either order." [], directive below "Partial." [secondId]]))
+                    , ("stale.json", Just (annotated "a" full [directive below "Elsewhere." [secondId]]){manifestSession = foreignSession})
+                    , ("other.json", Just (otherManifest fixture))
+                    ]
+                reconciled = campaignInventoryWithDirectives (fixtureSession fixture) (fixtureHashes fixture) entries
+            fmap snd reconciled @?= Right (Map.singleton path [ties [firstId], directive below " \t" [], directive below "Either order." [], directive below "Partial." []])
+            fmap (Map.lookup path . runnableMutants . fst) reconciled @?= Right (Just (Map.singleton firstId (fixtureFirst fixture)))
+            fmap snd (campaignInventoryWithDirectives (fixtureSession fixture) (fixtureHashes fixture) (complete fixture)) @?= Right Map.empty
+        , testCase "leaves an installed edit active when a compiling unit omits or changes the matching directive" $ do
+            fixture <- campaign
+            above <- lineSpan 2
+            below <- lineSpan 6
+            let path = fixtureLayout fixture
+                full = layoutManifest fixture
+                key = mutantRecordId path (fixtureFirst fixture)
+                agree = IgnoreDirective above "Either order." (Set.singleton key)
+                blank = IgnoreDirective below " \t" (Set.singleton key)
+                unit name entries = full{manifestUnit = name, manifestOutcome = withIgnoreDirectives entries (manifestOutcome full)}
+                matches right =
+                    let files :: [(FilePath, Maybe Manifest)]
+                        files = [("a", Just (unit "a" [agree, blank])), ("b", Just (unit "b" right)), ("other", Just (otherManifest fixture))]
+                     in fmap (foldMap (foldMap directiveMutants) . snd) (campaignInventoryWithDirectives (fixtureSession fixture) (fixtureHashes fixture) files)
+            matches [agree, blank] @?= Right (Set.singleton key)
+            matches [blank] @?= Right Set.empty
+            matches [agree{directiveMutants = Set.empty}] @?= Right Set.empty
+            matches [agree{directiveReason = "Another reason."}] @?= Right Set.empty
+            matches [agree{directiveSpan = below}] @?= Right Set.empty
+        , testCase "refuses one unit's manifests that disagree only on their directives" $ do
+            fixture <- campaign
+            site <- lineSpan 2
+            let annotated = (layoutManifest fixture){manifestOutcome = withIgnoreDirectives [IgnoreDirective site "Either order." Set.empty] (manifestOutcome (layoutManifest fixture))}
+            mutants fixture [("/work/build/b/layout.infector.json", Just (layoutManifest fixture)), ("/work/build/a/layout.infector.json", Just annotated), ("/work/build/other.infector.json", Just (otherManifest fixture))]
+                @?= Left (DisagreeingManifests (fixtureLayout fixture) ["/work/build/a/layout.infector.json", "/work/build/b/layout.infector.json"])
         ]
   where
     ignoredBeside :: String -> (Fixture -> Manifest) -> TestTree
@@ -279,6 +327,10 @@ displacedAt mutant =
         , candidateReason = SpanTextMismatch
         , candidateDetail = "displaced"
         }
+
+-- | The span of a whole-line comment on this line.
+lineSpan :: Int -> IO SourceSpan
+lineSpan line = either (assertFailure . show) pure (sourceSpan line 1 line 40)
 
 -- | A mutant of the operator @+@ on this line with this count of occurrences.
 record :: Int -> Int -> IO MutantRecord

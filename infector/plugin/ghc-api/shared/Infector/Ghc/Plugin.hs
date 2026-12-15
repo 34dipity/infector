@@ -104,6 +104,7 @@ import Infector.Ghc.CandidateDecision (
     rejectedSwitch,
  )
 import Infector.Ghc.Catalog (Catalog (catalogOperator, catalogVariants), CatalogName (catalogModule, catalogOccurrence), CatalogVariant (variantId, variantOriginal, variantReplacement))
+import Infector.Ghc.IgnoreDirectives (ignoreDirectives)
 import Infector.Ghc.MethodDeclarations (methodDeclarations)
 import Infector.Ghc.ModuleAction (
     InspectionFailure (InvalidOperator, TypecheckerErrors, UnexpectedException, UnreadableSource, UnrepresentableSpan),
@@ -138,6 +139,7 @@ import Infector.Protocol.Manifest (
     SourceFile (sourceFilePath),
     encodeManifest,
     mutantRecordId,
+    withIgnoreDirectives,
     withProofInputs,
  )
 import Infector.Protocol.MutantIdentity (MutantId, MutantKey (MutantKey, keyOperator, keyOriginal, keyReplacement, keySpan, keyVariant), OperatorId, SourceSpan, SpanRejection, mutantIdOf, parseOperatorId, renderOperatorId, sourceSpan, spanEndColumn, spanEndLine, spanStartColumn, spanStartLine)
@@ -326,7 +328,9 @@ inspect catalog target summary env = do
         counts = Map.fromList [(mutantRecordId file record, mutantOccurrences record) | record <- instrumentationMutants records]
         complete key terms = [w | w@(PeerProof peer _ _ _ _) <- terms, Just left <- [Map.lookup key counts], Just right <- [Map.lookup peer counts], certifiesPair peer left right terms]
         proofs = Map.unionWith (<>) originalProofs (Map.filter (not . null) (Map.mapWithKey complete peers))
-    manifest <- liftIO (evaluate (encodeManifest (mutableManifest target (withProofInputs records proofs))))
+        buffer = inspectionLexedSource inspection
+    directives <- ignoreDirectives (\path line -> inOwnFile inspection (Text.unpack (sourceFileAt buffer path line))) summary buffer text (tcg_rn_decls env) file (instrumentationMutants records)
+    manifest <- liftIO (evaluate (encodeManifest (mutableManifest target (withIgnoreDirectives directives (withProofInputs records proofs)))))
     pure (result, manifest)
 
 -- | What the visit of each use of an identifier needs and collects while the plugin inspects a module.

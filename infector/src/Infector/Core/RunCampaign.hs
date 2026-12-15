@@ -30,7 +30,7 @@ import Infector.Core.Campaign (
     CanonicalSuite (CanonicalSuite),
     baselineReach,
     buildOutcome,
-    campaignInventory,
+    campaignInventoryWithDirectives,
     campaignReport,
     canonicalSuiteSetups,
     currentManifest,
@@ -112,8 +112,8 @@ import Infector.Core.Pipeline (
     usableManifest,
     writtenFile,
  )
-import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, RunningBaselines, RunsAlone, SuitesChanged), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithDuplicates, encodeStrykerWithDuplicates, progressLine, terminalReportForRun)
-import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Killed, NotReached, Pending, Survived), RunEnding (Passed), RunObservation (runEnding), observationStatus, summarize)
+import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportWithReasons)
+import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotReached, Pending, Survived), RunEnding (Passed), RunObservation (runEnding), observationStatus, summarize)
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding, runEndingOf)
 import Infector.Core.Workspace (
     BaselineOutputPaths (baselineOutputStandardError, baselineOutputStandardOutput),
@@ -155,7 +155,7 @@ import Infector.Core.Workspace (
 import Infector.Protocol.BooleanKernel qualified as Proof
 import Infector.Protocol.BooleanProof (RuleScope (RuleScope), readRuleScope)
 import Infector.Protocol.Digest (Digest, digestOf)
-import Infector.Protocol.Manifest (Manifest (manifestPlugin, manifestSource), MutantRecord (mutantSpan), RejectedCandidate (candidateDetail, candidateReason, candidateSpan), SourceFile (sourceFilePath), rejectedCandidateId, renderRejectionReason)
+import Infector.Protocol.Manifest (IgnoreDirective (directiveMutants, directiveReason, directiveSpan), Manifest (manifestPlugin, manifestSource), MutantRecord (mutantSpan), RejectedCandidate (candidateDetail, candidateReason, candidateSpan), SourceFile (sourceFilePath), rejectedCandidateId, renderRejectionReason)
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath, SourceSpan, spanEndColumn, spanEndLine, spanStartLine)
 import Infector.Protocol.Session (SessionDigest, encodeSession, mutableSourcePath, sessionDigest)
 import Infector.Protocol.SourceText (sourceText)
@@ -367,7 +367,9 @@ campaign (RunSettings grouping journal jobs) root targets wrapper separator opti
     contents <- traverse readBytes files
     let hashes = currentHashes projectSession (fmap digestOf contents)
     (manifests, verified) <- unzip <$> traverse (manifestOf compiler (currentManifest digest hashes)) (Set.toAscList (Set.fromList (filter isManifestFile paths)))
-    CampaignInventory mutants rejected traceable certifiedForBuild pairsForBuild <- decided (campaignInventory projectSession hashes manifests)
+    (CampaignInventory mutants rejected traceable certifiedForBuild pairsForBuild, directives) <- decided (campaignInventoryWithDirectives projectSession hashes manifests)
+    let staleDirectives = Map.filter (not . null) (filter (Set.null . directiveMutants) <$> directives)
+    unless (Map.null staleDirectives) (progress [StaleDirective path (directiveSpan directive) (directiveReason directive) | (path, found) <- Map.toAscList staleDirectives, directive <- found])
     let requested = optionMutant options
         requestedRejected path = filter (\candidate -> maybe True (\identifier -> rejectedCandidateId path candidate == Just identifier) requested)
         byId = maybe mutants (\identifier -> fmap (`Map.restrictKeys` Set.singleton identifier) mutants) requested
@@ -378,9 +380,10 @@ campaign (RunSettings grouping journal jobs) root targets wrapper separator opti
     let selected = maybe byId (\ranges -> Map.intersectionWith (\lines' -> Map.filter (overlaps lines' . mutantSpan)) ranges byId) changes
         refusals = maybe refusedById (\ranges -> Map.intersectionWith (\lines' -> filter (overlaps lines' . candidateSpan)) ranges refusedById) changes
         sources = Map.fromList [(file, source) | (path, bytes) <- Map.toList contents, Just file <- [mutableSourcePath projectSession path], Just source <- [sourceText bytes]]
-        writeReports duplicates baselineStatus failure verdicts report = do
-            let native = encodeReportWithDuplicates duplicates baselineStatus sources failure refusals verdicts report
-                stryker = either (Left . InvalidReportSource) Right (encodeStrykerWithDuplicates duplicates sources report)
+        writeReports duplicates reasons baselineStatus failure verdicts report = do
+            let annotations = ReportAnnotations duplicates reasons staleDirectives
+                native = encodeReportWithAnnotations annotations baselineStatus sources failure refusals verdicts report
+                stryker = either (Left . InvalidReportSource) Right (encodeStrykerWithAnnotations annotations sources report)
                 write target = do
                     let path = reportDestination target
                     bytes <- decided (case target of JsonReport _ -> Right native; StrykerReport _ -> stryker)
@@ -390,7 +393,7 @@ campaign (RunSettings grouping journal jobs) root targets wrapper separator opti
     case (requested, concat (Map.elems refusals)) of
         (Just identifier, reason : _) | all Map.null selected -> do
             let failure = RejectedRequestedMutant identifier (renderRejectionReason (candidateReason reason)) (candidateDetail reason)
-            writeReports Map.empty BaselineNotRun (Just (campaignExitStatus failure)) Map.empty (campaignReport setups ([] <$ selected))
+            writeReports Map.empty Map.empty BaselineNotRun (Just (campaignExitStatus failure)) Map.empty (campaignReport setups ([] <$ selected))
             decided (Left failure)
         _ -> pure ()
     let numbered = numberedSuites setups
@@ -399,26 +402,35 @@ campaign (RunSettings grouping journal jobs) root targets wrapper separator opti
             reached <- decided (baselineReach traceable runsBySuite)
             pure (Map.map snd runsBySuite, reached)
         selectedIds = foldMap Map.keysSet selected
-        candidates = certifiedForBuild bundledPluginBuild selectedIds
+        matched = foldMap (foldMap directiveMutants) directives
+        -- A missing manifest rules out both the directive and a proof for its edits.
+        unmatched = selectedIds `Set.difference` matched
+        candidates = certifiedForBuild bundledPluginBuild unmatched
         pairs = case grouping of
             MeasureIndividually -> Set.empty
-            GroupDuplicates -> pairsForBuild bundledPluginBuild selectedIds
+            GroupDuplicates -> pairsForBuild bundledPluginBuild unmatched
+        proving = not (Set.null candidates && Set.null pairs)
+    missing <-
+        if proving || not (Set.disjoint matched selectedIds)
+            then unattestedInterfaceSources compiler (Map.fromList (catMaybes verified)) paths
+            else pure Nothing
+    let attested = maybe Set.empty (\excluded -> Map.keysSet (Map.filter (`Set.notMember` excluded) hashes)) missing
+        reasons = Map.restrictKeys (ignoreReasons (Map.restrictKeys directives attested)) selectedIds
+        ignoredIds = Map.keysSet reasons
     eligibleIds <-
-        if Set.null candidates && Set.null pairs
-            then pure Set.empty
-            else do
-                missing <- unattestedInterfaceSources compiler (Map.fromList (catMaybes verified)) paths
-                let eligible excluded = Map.keysSet (Map.filter (`Set.notMember` excluded) hashes)
+        if proving
+            then do
                 let units = Set.fromList [name | unit <- testBuildUnits plan, let UnitId name = unitId unit]
                 closed <- rulesPermitProof compiler digest units paths
-                pure (if closed then foldMap Map.keysSet (Map.restrictKeys selected (maybe Set.empty eligible missing)) else Set.empty)
+                pure (if closed then foldMap Map.keysSet (Map.restrictKeys selected attested) else Set.empty)
+            else pure Set.empty
     let certified = Set.intersection candidates eligibleIds
         eligiblePairs = Set.filter (\(l, r) -> Set.member l eligibleIds && Set.member r eligibleIds) pairs
         sites = Map.unions [fmap ((path,) . mutantSpan) records | (path, records) <- Map.toList selected]
         -- The selected mutants that a suite reached, which the campaign measures and counts in its lines.
         sitesMeasured :: Map MutantId (Map Text value) -> Map MutantId (SourcePath, SourceSpan)
         sitesMeasured = Map.intersection sites . Map.filter (not . Map.null)
-    (baselineStatus, proven, reach, measuring) <- case Proof.schedule (`Set.member` certified) (Set.toAscList selectedIds) of
+    (baselineStatus, proven, reach, measuring) <- case Proof.schedule (`Set.member` certified) (Set.toAscList (selectedIds `Set.difference` ignoredIds)) of
         Proof.SkipSuites ids -> pure (BaselineNotRun, ids, Map.empty, pure (Measurement Map.empty Map.empty Map.empty Nothing))
         Proof.RunBaselines ids firstMutant rest -> do
             progress [RunningBaselines (Map.size numbered)]
@@ -468,7 +480,10 @@ campaign (RunSettings grouping journal jobs) root targets wrapper separator opti
                 journaling = Journaling root (runIdOf salt) inputs executables (journalReused reuse) (Map.keysSet decidedByJournal)
             progress
                 ( [BaselineMeasured suite elapsed (deadlineMicroseconds elapsed) | (suite, elapsed) <- Map.toAscList longest]
-                    <> [MutantsSelected measuredCount (Map.size (Map.filter Map.null reaching)) (length ids)]
+                    <> [ if Set.null ignoredIds
+                            then MutantsSelected measuredCount (Map.size (Map.filter Map.null reaching)) (length ids)
+                            else MutantsSelectedWithIgnored measuredCount (Map.size (Map.filter Map.null reaching)) (length ids) (Set.size ignoredIds)
+                       ]
                     <> [JournalDecided (Map.size decidedByJournal) measuredCount | not (Map.null decidedByJournal)]
                     <> [InputsChanged (journalChangedInputs reuse) | not (null (journalChangedInputs reuse))]
                     <> [SuitesChanged (journalChangedSuites reuse) unreadable | not (null (journalChangedSuites reuse) && null unreadable)]
@@ -503,14 +518,14 @@ campaign (RunSettings grouping journal jobs) root targets wrapper separator opti
                             pure (Measurement results (carriedExecutions after) duplicates Nothing)
             pure (BaselinePassed, ids, reaching, compacted)
     Measurement observed executions duplicates cut <- measuring
-    let decidedStatuses = Map.union (Map.fromDistinctAscList [(key, Equivalent) | key <- proven]) observed
+    let decidedStatuses = Map.unions [Map.fromDistinctAscList [(key, Equivalent) | key <- proven], Map.fromSet (const Ignored) ignoredIds, observed]
         -- A cut leaves every selected mutant without a decided status pending.
         statuses = maybe decidedStatuses (const (Map.union decidedStatuses (Map.fromSet (const Pending) selectedIds))) cut
     reported <- decided (reportedFiles selected statuses)
     let finished = campaignReport setups reported
         verdicts = fmap (fmap (\(SuiteExecution observation _) -> observationStatus observation)) executions
-        terminal = terminalReportForRun options executions sources reach finished
-    writeReports duplicates baselineStatus (Interrupted . fst <$> cut) verdicts finished
+        terminal = terminalReportWithReasons reasons options executions sources reach finished
+    writeReports duplicates reasons baselineStatus (Interrupted . fst <$> cut) verdicts finished
     pure (maybe (Completed statuses terminal) (\(signal, measuredCount) -> CutAmongRuns signal statuses measuredCount) cut)
 
 {- | What the measurement of the mutants gives: the statuses that it decided, the runs, and the duplicates.
@@ -649,6 +664,12 @@ interferingSuites directory jobs = check Set.empty Map.empty . zip [1 ..]
                 (index, suite, executable, started) <- await (AwaitRun runs)
                 ending <- decided (startedSuite suite executable started)
                 check (if ending == RunEndedAs Passed then failing else Set.insert suite failing) (Map.delete index flights) queue
+
+-- | The distinct reasons of the directives that ignore each mutant, in source order.
+ignoreReasons :: Map SourcePath [IgnoreDirective] -> Map MutantId Text
+ignoreReasons directives =
+    Text.intercalate (Text.pack " | ")
+        <$> Map.fromListWith (\later earlier -> earlier <> filter (`notElem` earlier) later) [(mutant, [directiveReason directive]) | directive <- concat (Map.elems directives), mutant <- Set.toList (directiveMutants directive)]
 
 -- | GHC's end column is exclusive, including at the start of the next line.
 overlaps :: [(Int, Int)] -> SourceSpan -> Bool

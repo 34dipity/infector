@@ -1,7 +1,7 @@
 # Reproduce mutation reports
 
 Run `infector run` in the directory containing your Cabal project or standalone package.
-The command builds the project and checks selected mutations for equivalence before starting any test executable.
+The command builds the project, applies ignore directives, and checks the remaining selected mutations for equivalence before starting any test executable.
 Status 0 covers an empty selection or a report containing only `killed`, `equivalent`, `duplicate`, and `ignored` results.
 Exit status 1 means at least one mutation survived or no suite reached it.
 Exit status 2 means a result was inconclusive and the run found no undetected mutation.
@@ -24,10 +24,40 @@ Infector loads the registered shared library and leaves package resolution to th
 A custom plugin receives `--require-module-option` and the session path as its external plugin options.
 It must honor the module's `Infector.Plugin` session option so that Cabal configurations can turn off instrumentation.
 
+## Ignore a mutation with a reason
+
+Use a whole-line comment to exclude an edit when the specification lets both behaviors stand.
+For example, when callers always pass unequal arguments, `>=` and `>` give the same result.
+
+```haskell
+eligible :: Int -> Int -> Bool
+-- infector:ignore-next [comparison-boundary] Callers rule out ties.
+eligible age minimumAge = age >= minimumAge
+```
+
+`ignore-next` covers edits that start on the next line of code.
+Place it after any type signature.
+The filter leaves other operators on the line active, including the replacement of `>=` with `<`.
+List `operator` IDs from the native report in brackets, for example `[comparison-boundary, comparison-negation]`.
+Omit the list to cover every operator.
+
+Use `-- infector:ignore-binding The order of ties can vary.` before a binding or its single-name type signature to cover all its equations and local definitions.
+If a signature names two or more functions, put the comment immediately before the intended definition.
+Either directive requires a reason.
+A trailing comment, a blank reason, or a malformed or unknown operator list excludes nothing.
+Each compilation of the file must agree on the edit and the directive.
+
+The report keeps the ID, the status `ignored`, and the reason.
+An ignored mutation contributes nothing to the score.
+`--mutant ID` shows the reason without running a test.
+The CLI flags a directive as stale when it matches no eligible edit in the file.
+Selection by ID or changed lines has no effect on the check.
+Remove stale directives to avoid excluding a future edit by accident.
+
 ## Skip tests for equivalent mutations
 
 Run `infector run --report json=report.json` to record which mutants are equivalent.
-If the selection is empty or the checker certifies every selected mutant, the command exits with status 0 and starts no test executable.
+An empty selection or a selection of ignored and equivalent mutants alone gives status 0 without starting a test executable.
 If any mutant needs measurement, each suite runs twice with tracing and then tests the unproven mutants it reached.
 A failed baseline stops the campaign with status 3.
 While a campaign runs, standard error shows its phase, each suite's longer baseline time with its deadline, and the number of mutants to measure.
@@ -99,7 +129,7 @@ If a busy machine slowed a run, a shorter deadline on the next invocation can ca
 The selection isn't an input, so `--mutant` and `--since` keep the journal.
 `--mutate-package` decides which packages the build instruments, so in a project of more than one package, another package selection reuses nothing.
 Standard error names how many measured mutants the journal decides, which inputs or suite executables changed since the journal, and each suite executable that `infector` can't read.
-`--mutant ID` always runs its mutant again.
+`--mutant ID` bypasses the journal for a mutant that needs measurement.
 Use `--fresh` to reuse nothing and start another journal after a change to a file that a suite reads at run time or to a variable that it inherits.
 
 `SIGINT`, `SIGQUIT`, `SIGTERM`, and `SIGHUP` stop every active suite, and `infector` then reports what it decided.
@@ -138,7 +168,9 @@ Each format includes the source used to check the manifest and the same mutant I
 The native report records each suite's outcome under the mutant's `runs` field.
 Stryker reports use schema version `"2"` and display thresholds of 60 and 80.
 The campaign exit code depends on the native results.
-When an interruption leaves undecided mutants, the native report uses format 4 and counts them as `pending` in its `summary`.
+The native report uses format 5 for an `ignore-reason` on a mutant or `stale-directives` on a file.
+Stryker shows the reason in `statusReason` for each ignored mutant.
+An interruption with undecided mutants uses native format 4 or 5 and counts them as `pending` in the `summary`.
 The Stryker report shows each undecided mutant as `Pending`.
 The native report of an interrupted campaign records 128 plus the signal number as its `exit-code`.
 
