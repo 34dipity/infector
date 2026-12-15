@@ -126,6 +126,7 @@ library
 
   other-modules:
     Infector.Adapter.GitDiff
+    Infector.Adapter.InterfaceQuery
     Infector.Adapter.PluginBuild
     Infector.Adapter.PluginSources
     Infector.BundledPlugin

@@ -19,6 +19,7 @@ Four requests read the state of the process itself: @CanonicalWorkingDirectory@,
 Cabal gets a standard input at its end from the start, and both of its output streams go to the process's standard error.
 An exception that interrupts the wait for cabal ends cabal first.
 The contract suite performs these four only through whole runs of the executable, never inside its own process.
+A request that inspects an interface also passes the process's environment to the compiler, with one variable that names the interface.
 -}
 module Infector.Adapter.CampaignInterpreter (
     perform,
@@ -40,8 +41,6 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Data.Text.Lazy qualified as LazyText
-import Data.Text.Lazy.IO qualified as LazyTextIO
 import Distribution.InstalledPackageInfo (importDirs, installedUnitId, libraryDirs, parseInstalledPackageInfo)
 import Distribution.Types.UnitId (unUnitId)
 import Foreign.C.Error (Errno (Errno), eLOOP, eNOTDIR, throwErrnoIfMinus1Retry_)
@@ -51,6 +50,7 @@ import GHC.Fingerprint (Fingerprint, getFileHash)
 import GHC.IO.Exception (IOException (ioe_errno))
 import GHC.IO.Handle (hDuplicate)
 import Infector.Adapter.GitDiff (changedLines, resolveCommit)
+import Infector.Adapter.InterfaceQuery (interfaceCommand)
 import Infector.Adapter.PluginBuild (provisionPlugin, readProjectCompiler, registeredPluginLibrary)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
@@ -106,7 +106,7 @@ import System.Posix.IO (FdOption (CloseOnExec), OpenMode (ReadOnly), closeFd, de
 import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Posix.Temp (mkdtemp)
 import System.Posix.Types (Fd (Fd))
-import System.Process (CreateProcess (close_fds, create_group, cwd, env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, NoStream, UseHandle), createProcess, getPid, getProcessExitCode, proc, terminateProcess, waitForProcess, withCreateProcess)
+import System.Process (CreateProcess (close_fds, create_group, cwd, env, std_err, std_in, std_out), ProcessHandle, StdStream (UseHandle), createProcess, getPid, getProcessExitCode, proc, readCreateProcessWithExitCode, terminateProcess, waitForProcess)
 
 {- | The answer to one request, or the request's fixed line when the interpreter can't answer it.
 Each request's own handling gives the answers that its documentation names, and one wrapper turns any other @IOException@ into the fixed line.
@@ -213,21 +213,21 @@ cachedInterface cache compiler interface = do
 readInterfaceEvidence :: (FilePath -> FilePath -> IO InterfaceUsage) -> FilePath -> FilePath -> Maybe (FilePath, ByteString) -> IO InterfaceEvidence
 readInterfaceEvidence inspect compiler interface witness = do
     expected <- traverse dependency witness
-    InterfaceUsage source entries <- inspect compiler interface
-    pure $ if maybe False (`Set.member` entries) expected then UsesManifest else maybe UnknownInterface UnattestedSource source
+    InterfaceUsage source files <- inspect compiler interface
+    pure $ if maybe False (`Set.member` files) expected then UsesManifest else maybe UnknownInterface UnattestedSource source
   where
     dependency (path, bytes) = do
         absolute <- canonicalizePath path
-        pure (Text.pack ("addDependentFile \"" <> absolute <> "\" " <> show (fingerprintOf bytes)))
+        pure (absolute, fingerprintOf bytes)
 
+-- | A failed compiler or a malformed response gives no evidence.
 inspectInterface :: FilePath -> FilePath -> IO InterfaceUsage
-inspectInterface compiler interface =
-    withCreateProcess command $ \_ output _ _ -> maybe (pure (InterfaceUsage Nothing Set.empty)) scan output
-  where
-    command = (proc compiler ["--show-iface", interface]){std_out = CreatePipe, std_err = NoStream, close_fds = True}
-    scan handle = do
-        rendered <- LazyTextIO.hGetContents handle
-        evaluate (readInterfaceUsage (map LazyText.toStrict (LazyText.lines rendered)))
+inspectInterface compiler interface = do
+    command <- interfaceCommand compiler interface
+    (status, response, _) <- readCreateProcessWithExitCode command ""
+    evaluate $ case (status, readInterfaceUsage response) of
+        (ExitSuccess, Just usage) -> usage
+        _ -> InterfaceUsage Nothing Set.empty
 
 {- | The candidates, relative to this directory, that lead to regular files after their symbolic links, each as given.
 The directory must exist, so a missing directory or another entry in its place reaches the caller as a failure.
