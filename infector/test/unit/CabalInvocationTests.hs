@@ -56,9 +56,9 @@ cabalInvocationTests =
                     , "--enable-coverage"
                     , "--test-option=--hide-successes"
                     ]
-        , testProperty "prebuilds the same instrumented suites without starting a test wrapper" $ property $ do
+        , testProperty "prebuilds the same instrumented suites with the test command's wrapper flag and without its output flag" $ property $ do
             request <- genRequest
-            cabalBuildTestsArguments request === ["build", "all:tests"] <> take 6 (drop 2 (cabalTestArguments request)) <> requestExtraArguments request
+            cabalBuildTestsArguments request === ["build", "all:tests"] <> take 7 (drop 2 (cabalTestArguments request)) <> requestExtraArguments request
         , testProperty "holds each plugin option and the wrapper option exactly once when the extra arguments hold none of them" pluginOptionsOnce
         , testProperty "keeps each path with spaces and characters beyond ASCII inside one argument, and adds one element per extra argument" pathsStayWhole
         ]

@@ -180,6 +180,7 @@ campaignScenarioTests =
             , testCase "ends a baseline and a mutant's run that didn't start with the status 5, naming the suite and its executable" suitesThatDidNotStart
             , testCase "takes a missing working directory and an output file that can't be created as a suite that didn't start" failuresBeforeTheProcess
             , testCase "ends a campaign whose .gitignore or session file can't be written with the status 5 before cabal starts" unwritableWorkspace
+            , testCase "runs cabal twice after the dry run for a package with an internal library, both times with the same wrapper flag, and completes the campaign" internalLibraryRuns
             ]
         ]
 
@@ -857,6 +858,44 @@ unwritableWorkspace = do
     let paths = [root </> "dist-infector/.gitignore", sessionFile values]
     results <- traverse (\path -> campaign ((layoutWorld values){worldUnwritable = Set.singleton path}) arguments) paths
     [(outcome, ranCabal world) | (outcome, world) <- results] @?= [(stopped (UnwritableFile path), False) | path <- paths]
+
+{- | A package whose one library is the internal library @helper@, which makes the campaign build the suites before it captures them.
+The wrapper flag belongs to each unit's configuration, so the build run carries the test run's flag, and cabal configures each unit once.
+The campaign completes with the report of the default project.
+-}
+internalLibraryRuns :: Assertion
+internalLibraryRuns = do
+    values <- either assertFailure pure fixture
+    let description =
+            encodeUtf8 . Text.unlines $
+                [ "cabal-version: 3.0"
+                , "name: layout"
+                , "version: 0"
+                , "library helper"
+                , "  exposed-modules: Layout Other"
+                , "  hs-source-dirs: src"
+                , "  build-depends: base"
+                , "  default-language: Haskell2010"
+                , "test-suite layout-test"
+                , "  type: exitcode-stdio-1.0"
+                , "  main-is: Main.hs"
+                , "  hs-source-dirs: test"
+                , "  build-depends: base, helper"
+                , "  default-language: Haskell2010"
+                ]
+        (beforeLibrary, fromLibrary) = ByteString.breakSubstring "\"lib\"" (planWith [("layout-test", suiteExecutable)])
+        plan = beforeLibrary <> "\"lib:helper\"" <> ByteString.drop 5 fromLibrary
+        world =
+            withOutput "cache/plan.json" (Just (RegularFile plan))
+                . withEntry (root </> "layout.cabal") (Just (RegularFile description))
+                $ layoutWorld values
+        wrapper :: String
+        wrapper = "--test-wrapper=/work/bin/infector"
+    (outcome, after) <- campaign world arguments
+    snd (outcomeExit outcome) @?= UndetectedMutants
+    Map.lookup "/work/report.json" (worldEntries after) @?= Just (RegularFile (expectedReport values))
+    [take 2 run <> filter ("--test-wrapper=" `isPrefixOf`) run | RanCabal run _ _ <- reverse (worldLog after)]
+        @?= [["test", "all:tests"], ["build", "all:tests", wrapper], ["test", "all", wrapper]]
 
 {- | A plan that doesn't decode, a mutable source whose canonical path holds a carriage return, and an environment of infector's names alone.
 The plan fails after the build, and the session and the environment fail before cabal starts.
