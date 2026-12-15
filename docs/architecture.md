@@ -1406,22 +1406,22 @@ The run-specific paths override the values inherited from Cabal.
 The adapter removes every inherited variable whose name starts with `INFECTOR_` and then sets the run's own values.
 A run's record reaches the journal, and `fsync` returns for it, before the next run starts.
 A `SIGKILL` of infector thus loses at most the run in flight, and after a power loss the newest records can be missing.
-That run's process group outlives infector as an orphan, and nothing enforces its deadline anymore, so a mutant that loops forever never ends.
-The project lock closes on exec, so the orphan holds none, and the next campaign can overlap it in the same build directory.
-Stop the orphan's process group before the next campaign.
-An interrupting signal ends the run's group instead, so only `SIGKILL` of infector leaves an orphan.
 The run's directory stays until a later campaign removes it.
 
-The proposed supervision state machine adds the states running, terminating, killing, sweeping, and reaped.
-A deadline or the output limit moves a run from running to terminating and sends `SIGTERM` to the group.
-After a grace period, the run moves to killing and the group receives `SIGKILL`.
-Sweeping signals the whole group, and only then does the adapter reap the leader.
-A leader that exits on its own also passes through sweeping, so no grandchild process outlives its run.
+The CLI starts [a guard for each command](adr/stop-command-groups-when-the-campaign-dies.md), including the compiler and package queries, Git, Cabal, and every suite.
+The guard runs from the same executable and starts the command in its own process group.
+Only the campaign and the guard hold the two ends of a private socket.
+If `SIGKILL` ends the campaign, the guard detects the closed socket and sends `SIGKILL` to the command's group.
+The campaign writes no report for that signal.
+The project lock closes on exec, so a restart can take the lock while the guard finishes cleanup.
+If the guard itself also dies or a process leaves the group, cleanup can't reach every process.
 
-The proposed C shim would observe the leader's exit without reaping it through `waitid` with `WEXITED` and `WNOWAIT`.
-As a result, the process group id stays reserved until the group has received its signals, and `getProcessStatus` reaps the leader afterward.
-A process that the adapter can't reap is an infrastructure error, and the error names the pending condition.
-A process id, which the system can reuse, never proves ownership of a process, and neither does a lock file.
+The guard checks the leader's exit with `waitid` and the flags `WEXITED`, `WNOHANG`, and `WNOWAIT`.
+Even on a normal exit, the guard ends any remaining members of the group before it reaps the leader.
+The group ID stays reserved until the guard sends its last signal.
+The guard distinguishes a failure to start from the command's exit status or signal.
+Library callers can pass `newGuardedSupervisor` an action that returns the matching CLI's absolute path.
+`newSupervisor` starts commands directly and leaves no guard to act after the caller dies.
 The executable links with `-threaded`.
 The record [run test suites as opaque processes](adr/run-test-suites-as-opaque-processes.md) explains why the engine treats each suite as an opaque process.
 
@@ -1448,7 +1448,8 @@ A process outside the child's group that still holds the output, such as a daemo
 A suite's group gets `SIGKILL` at once, as at its deadline, and so does the group of each helper that writes nothing into a build directory.
 Those helpers are Git, the compiler's `--info`, the package tool, and the two reads of an interface.
 Cabal's group, for the build, the plugin's provision, and `ReadProjectCompiler`, gets `SIGTERM` first, so cabal and GHC can remove the files that they wrote half.
-The supervisor then polls cabal for a grace of two seconds, sends the group `SIGKILL` only while cabal itself is still unreaped after the grace, and reaps cabal.
+Cabal has two seconds to exit.
+The guard sends the group `SIGKILL` when Cabal exits or the grace period ends, whichever comes first.
 In six interruptions of parsec's cold build, infector ended within a tenth of a second of the signal and left no process of cabal's group behind.
 The grace thus leaves room for a loaded machine and still bounds the delay of an interruption.
 A child that ended while the record held a signal counts as interrupted too, since the signal may have reached it as well.
@@ -1462,7 +1463,7 @@ A request that doesn't wait never looks at the record, so it completes, and the 
 A failed cleanup of the plugin's unfinished provision never replaces the interruption that ended it.
 A plugin library whose path holds a semicolon gets a link in a temporary directory, and the rest of the program runs below that link.
 A failed removal of that directory ends the program with the request's line, but not once the record holds a signal.
-The supervisor signals a group only before it reaps the group's leader, so the group's id can't belong to another group yet.
+The guard sends the group's last signal before it reaps the leader.
 Every child leads a group of its own, so a signal to infector's group reaches infector alone.
 Cabal leads a session of its own, so it has no controlling terminal, and a terminal's signals and job control never reach it or its compilers.
 Its writes to the terminal thus never stop under `stty tostop`.
@@ -1475,8 +1476,7 @@ One ran cabal in infector's own group and session, and the other in a session of
 Their output before infector's first line was identical byte for byte, apart from the clone's directory and the process ids in GHC's temporary paths.
 That output held GHC's coloured warnings with their links, 84 lines with escape sequences, and 42 lines of `[n of m] Compiling` and `Linking`.
 Both signals reach GHC and the linker in cabal's group together with cabal, and the next campaign builds again from what cabal left.
-Once cabal ended and the supervisor reaped it, the supervisor signals its group no more.
-A member that ignored `SIGTERM` and outlived cabal would thus stay, and no test pins that case.
+The final group signal reaches even a process that ignored `SIGTERM` and outlived Cabal.
 
 The core decides the rest.
 An interruption before the first mutant's run gives one line, such as `infector: interrupted by SIGTERM before the first mutant ran`, and writes no report.
@@ -1508,7 +1508,8 @@ A `SIGHUP` or `SIGTERM` that infector started with ignored stays ignored, and th
 GHC's runtime already replaced the dispositions of `SIGINT` and `SIGQUIT` that infector started with, so both always reach the handler.
 `SIGTSTP` stops infector alone, since every child leads a group of its own, so the running suite or cabal goes on until infector continues.
 While another campaign holds the project's lock, the interpreter writes `infector: waiting for another campaign in this project to end` once and polls the lock.
-`SIGKILL` of infector, a grace period for a suite to release its resources, and parallel runs stay outside this design.
+The CLI handles a forced stop through [process supervision](#process-supervision).
+Suites get no grace period.
 
 ### Scheduler
 
@@ -1604,7 +1605,8 @@ A property gives the world a journal of an earlier campaign with the same inputs
 It stops a campaign and then another after any number of requests each.
 At each stop, every record names a run whose entry is a directory, and the first stopped campaign drops an earlier record only after its last run.
 A third campaign ends with the lines, the status, the reports, and the records of a campaign that nothing stopped, and it runs exactly the runs that the journal lacks.
-A whole run kills infector and its suite's process group with `SIGKILL` while the suite runs the second mutant, and the next run measures only that mutant.
+A test sends `SIGKILL` to infector alone during the second mutant's run.
+The suite's group ends on its own, the next campaign measures only the second mutant, and a third measures neither.
 
 ## Result model
 
@@ -2156,9 +2158,9 @@ The suite stand-ins act by `INFECTOR_ACTIVE`, record each value that they get, a
 Each suite stand-in first checks that its own name is exactly cabal's spelling, and it fails with its own status otherwise.
 The runs pin the report of three statuses, two suites with a not-activated mutant, and no leak of a marker with a positive control.
 Others pin seven failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
-One kills infector with `SIGKILL` in a suite's run and pins the two runs after it.
-That suite stand-in writes its parent's process id and its own into a named pipe of the test.
-The test thus kills at a known run without a clock.
+Tests send `SIGKILL` to infector alone during a Git query, a build, a baseline, and a mutant's run.
+A stand-in announces its start through a named pipe, so the test can send the signal without relying on a clock.
+The test waits for the stand-in's group to end before it releases the stand-in.
 Others start infector as the leader of a process group and send each interrupting signal to infector alone and to that group.
 They interrupt the wait for the project's lock, cabal's build, a baseline, a mutant's run, and the time between two runs of mutants.
 A held stand-in and two children of its own keep a liveness pipe open, so the pipe's end shows that the stand-in's whole group ended.
@@ -2728,7 +2730,7 @@ Cabal's spelling of a suite in a package below the project root, or in a project
 The second container run of commit `14f55dc` ran the contract suite and the acceptance test on `linux/amd64` under emulation and a UTF-8 locale, and both passed.
 Testing on native Linux under a non-UTF-8 locale remains part of the platform work.
 A check of the dependency closure in cabal's plan would close what `ghc-free-components` leaves open, a dependency on `ghc` through another package.
-The `warnings` gate checks GHC diagnostics and misses C compiler diagnostics for `infector/cbits/signal_arrival.c`.
+The `warnings` gate checks GHC diagnostics and misses C compiler diagnostics for the sources under `infector/cbits`.
 It also misses a diagnostic header that the output of another job splits across lines, which a later change of the decision may close.
 It misses a header whose file touches text with a colon and no space between, such as `details):src/A.hs:3:5: error:` or the text of an operating system command without a terminator.
 Reading the location from the right end of the word would close that case.

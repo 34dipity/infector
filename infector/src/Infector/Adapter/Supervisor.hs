@@ -10,13 +10,24 @@ The supervisor signals a group only before it reaps the group's leader, so the g
 A wait polls the child, and a poll that finds the record set ends the child's group as the child's 'Ending' says, reaps the child, and throws 'Interruption'.
 A child that ended while the record held a signal counts as interrupted too, since the signal may have reached it as well.
 A child that an interrupting signal ended counts as interrupted as well when the record gets a signal within a twentieth of a second after the child's reap.
-A building child's group gets @SIGTERM@ first and @SIGKILL@ only after a grace, and every other child's group gets @SIGKILL@ at once.
+A building child gets @SIGTERM@ and a grace period before @SIGKILL@.
+Every other child gets @SIGKILL@ at once.
+
+A guarded supervisor starts each command through a guard, a process of infector's own executable that 'commandGuard' runs.
+The supervisor reaps the guard.
+The guard signals the group on request and when the supervisor's end of the socket closes.
+The guard learns of the command's end without reaping it, sends the group @SIGKILL@, reaps the command, and reports its exit code.
+The end of the campaign closes the socket, even by @SIGKILL@, so the guard then ends the command's group as well.
+A guard that ends without its report fails the wait with 'GuardFailure', which is no 'IOException', so no request takes it for the command's own outcome.
 -}
 module Infector.Adapter.Supervisor (
     Supervisor,
     newSupervisor,
     newSupervisorWithGrace,
     newSupervisorWith,
+    newGuardedSupervisor,
+    GuardFailure (GuardFailure),
+    commandGuard,
     recordSignal,
     endChildren,
     Interruption (Interruption),
@@ -37,43 +48,72 @@ module Infector.Adapter.Supervisor (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (MVar, modifyMVarMasked, modifyMVarMasked_, newEmptyMVar, newMVar, putMVar, tryTakeMVar, withMVarMasked)
-import Control.Exception (Exception, IOException, evaluate, finally, mask, onException, throwIO, try, tryJust)
+import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay, threadWaitRead)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVarMasked, modifyMVarMasked_, modifyMVar_, newEmptyMVar, newMVar, putMVar, tryTakeMVar, withMVar, withMVarMasked)
+import Control.Exception (Exception, IOException, SomeException, evaluate, finally, handle, mask, onException, throwIO, try, tryJust)
 import Control.Monad (guard, unless, void, when)
 import Data.Bool (bool)
+import Data.ByteString (ByteString)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Kind (Type)
 import Data.List (find)
-import Data.Maybe (isJust, isNothing)
-import Data.Set (Set)
-import Data.Set qualified as Set
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Unique (Unique, newUnique)
 import Data.Word (Word64)
-import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.Error (errnoToIOError, throwErrnoIfMinus1_)
 import Foreign.C.Types (CInt (CInt))
 import Foreign.Ptr (FunPtr)
 import GHC.Clock (getMonotonicTimeNSec)
+import GHC.IO.Exception (IOException (ioe_errno))
+import Infector.Adapter.GuardProtocol (
+    GuardedCommand (GuardedCommand, guardedArguments, guardedDirectory, guardedExecutable, guardedSession),
+    StartReply (FailedToStart, NoReply, Started),
+    closeQuietly,
+    controlPair,
+    exitReport,
+    failedStartReply,
+    guardArguments,
+    guardedCommandOf,
+    isControlSocket,
+    killRequest,
+    leaderEnded,
+    readExitReport,
+    readStartReply,
+    receiveBytes,
+    sendBytes,
+    startRequest,
+    startedReply,
+    terminateRequest,
+ )
 import Infector.Core.ExitStatus (ExitStatus (Interrupted), ProcessEnd (EndBySignal, ExitWithStatus), ProcessPlace, processEnd, processPlace)
 import Infector.Core.Interruption (Delivery (SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), RecordedSignal (recordedSignal), recordDelivery)
 import Infector.Core.ProcessEnding (endingOfCode, interruptingSignalOf)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitSuccess, exitWith)
-import System.IO (Handle, IOMode (ReadWriteMode), hClose, hGetContents, withBinaryFile)
+import System.IO (Handle, IOMode (ReadMode, ReadWriteMode), hClose, hGetContents, withBinaryFile)
 import System.IO.Error (isDoesNotExistError, isPermissionError)
+import System.Posix.IO (FdOption (NonBlockingRead), fdToHandle, setFdOption)
 import System.Posix.Process (exitImmediately, getProcessID)
 import System.Posix.Signals (Handler (Catch, Default), Signal, installHandler, sigCHLD, sigHUP, sigINT, sigKILL, sigQUIT, sigTERM, signalProcessGroup)
-import System.Posix.Types (ProcessID)
-import System.Process (CreateProcess (close_fds, create_group, new_session, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, UseHandle), createProcess, getPid, getProcessExitCode, waitForProcess)
+import System.Posix.Types (Fd (Fd), ProcessID)
+import System.Process (CmdSpec (RawCommand, ShellCommand), CreateProcess (close_fds, cmdspec, create_group, cwd, env, new_session, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, UseHandle), createProcess, getPid, getProcessExitCode, proc, waitForProcess)
+import System.Timeout (timeout)
 
--- | The record of the first interrupting signal, the process groups of the children that the supervisor hasn't reaped, the grace of a building child, and the clock.
+{- | The first interrupting signal, the active commands, the grace period for builds, the clock, and the guard.
+Each start has a unique key so repeated cleanup can't affect a later child with the same process ID.
+-}
 type Supervisor :: Type
 data Supervisor = Supervisor
     { supervisorRecord :: IORef (Maybe RecordedSignal)
-    , supervisorGroups :: MVar (Set ProcessID)
+    , supervisorGroups :: MVar (Map Unique (Signal -> IO ()))
     , supervisorGrace :: Int
     -- ^ The microseconds that a building child gets after @SIGTERM@ before its group gets @SIGKILL@.
     , supervisorClock :: IO MonotonicTime
     -- ^ The monotonic clock, which the record, the grace, and the wait for a late record read.
+    , supervisorGuard :: Maybe (IO FilePath)
+    -- ^ How to locate the guard executable, or nothing for a supervisor that starts commands directly.
     }
 
 -- | A supervisor with an empty record, no child, a grace of two seconds for a building child, and the system's monotonic clock.
@@ -86,7 +126,14 @@ newSupervisorWithGrace grace = newSupervisorWith grace (MonotonicTime <$> getMon
 
 -- | A supervisor with an empty record, no child, this grace in microseconds for a building child, and this monotonic clock.
 newSupervisorWith :: Int -> IO MonotonicTime -> IO Supervisor
-newSupervisorWith grace clock = Supervisor <$> newIORef Nothing <*> newMVar Set.empty <*> pure grace <*> pure clock
+newSupervisorWith grace clock = Supervisor <$> newIORef Nothing <*> newMVar Map.empty <*> pure grace <*> pure clock <*> pure Nothing
+
+{- | A supervisor that starts each command through a guard.
+The action supplies the absolute path of a matching infector executable when a command needs to start.
+Help and usage errors need no executable lookup.
+-}
+newGuardedSupervisor :: IO FilePath -> IO Supervisor
+newGuardedSupervisor infector = (\supervisor -> supervisor{supervisorGuard = Just infector}) <$> newSupervisor
 
 {- | Two seconds, which a building child gets to end by @SIGTERM@.
 In interruptions of parsec's cold build, cabal ended within a tenth of a second of @SIGTERM@ and left no compiler behind.
@@ -113,7 +160,7 @@ recordSignal supervisor signal = do
 A building child's group in its grace gets @SIGKILL@ too.
 -}
 endChildren :: Supervisor -> IO ()
-endChildren supervisor = withMVarMasked (supervisorGroups supervisor) (traverse_ killGroup)
+endChildren supervisor = withMVarMasked (supervisorGroups supervisor) (traverse_ ($ sigKILL))
 
 {- | The end of a supervised wait by the recorded signal.
 The interpreter turns it into the interrupted answer of the request that waited, so it never leaves the request.
@@ -128,24 +175,113 @@ instance Exception Interruption
 interruptIfRecorded :: Supervisor -> IO ()
 interruptIfRecorded supervisor = readIORef (supervisorRecord supervisor) >>= traverse_ (throwIO . Interruption . recordedSignal)
 
--- | A child that the supervisor started, which leads a process group of its own, with the way that its group ends.
+{- | A child that the supervisor started, which leads a process group of its own, with the way that its group ends.
+The handle refers to the process the supervisor reaps, either the command or its guard.
+-}
 type Child :: Type
-data Child = Child Ending ProcessHandle ProcessID
+data Child = Child Ending ProcessHandle Unique Control
+
+-- | How the supervisor controls a command's group, which it does only under its lock and only while it keeps the child.
+type Control :: Type
+data Control = Control
+    { controlSignal :: Signal -> IO ()
+    -- ^ Sends the command's group the signal, or asks the guard to.
+    , controlOutcome :: ExitCode -> IO (Maybe ExitCode)
+    -- ^ The command's exit code from the exit code of the reaped process, or nothing when its guard failed.
+    , controlRelease :: IO ()
+    -- ^ Closes the supervisor's end of the control socket, after which the guard ends the command's group.
+    }
+
+-- | The control of a command that the supervisor started itself, whose process ID is also its group's.
+directControl :: ProcessID -> Control
+directControl group = Control (`signalGroup` group) (pure . Just) (pure ())
+
+{- | The control of a guarded command through the supervisor's end of its control socket.
+The end closes once, after which no request reaches the descriptor, so no request can reach a descriptor that the process opened again later.
+-}
+guardedControl :: Fd -> IO Control
+guardedControl socket = do
+    state <- newMVar (Left socket)
+    pure
+        Control
+            { controlSignal = \signal -> withMVar state (either (\open -> void (sendBytes open (if signal == sigTERM then terminateRequest else killRequest))) (const (pure ())))
+            , controlOutcome = \exit -> modifyMVar state $ \current -> case current of
+                Left open -> do
+                    report <- readExitReport open
+                    closeQuietly open
+                    let outcome = report <* guard (exit == ExitSuccess)
+                    pure (Right outcome, outcome)
+                Right outcome -> pure (current, outcome)
+            , controlRelease = modifyMVar_ state (either (\open -> Right Nothing <$ closeQuietly open) (pure . Right))
+            }
+
+{- | A failure of a command's guard, which gave no valid answer or no report of the command's end.
+It's no 'IOException', since no request may take it for the command's own outcome.
+-}
+type GuardFailure :: Type
+data GuardFailure = GuardFailure
+    deriving stock (Show)
+
+instance Exception GuardFailure
 
 {- | Starts the child in a process group of its own and gives its standard output's handle when the command asks for a pipe.
 A command that asks for a session of its own gets one, which is also a group of its own.
 The child inherits only its three standard streams.
+A guarded supervisor starts the command through its guard as 'startGuarded' says.
 The start throws 'Interruption' instead when the record holds a signal, and the check and the start hold the lock that 'endChildren' takes.
 A failure to start reaches the caller as the start's own exception.
 -}
 startChild :: Supervisor -> Ending -> CreateProcess -> IO (Maybe Handle, Child)
 startChild supervisor ending command = modifyMVarMasked (supervisorGroups supervisor) $ \live -> do
     interruptIfRecorded supervisor
-    (_, output, _, process) <- createProcess command{create_group = not (new_session command), close_fds = True}
+    (output, process, socket) <- case supervisorGuard supervisor of
+        Nothing -> (\(_, output, _, process) -> (output, process, Nothing)) <$> createProcess command{create_group = not (new_session command), close_fds = True}
+        Just locate -> do
+            infector <- either (const (throwIO GuardFailure)) pure =<< try @IOException locate
+            (output, process, socket) <- startGuarded infector command
+            pure (output, process, Just socket)
     leader <- getPid process
     case leader of
-        Just group -> pure (Set.insert group live, (output, Child ending process group))
-        Nothing -> waitForProcess process >> ioError (userError "the started child has no process id")
+        Just group -> do
+            key <- newUnique
+            control <- maybe (pure (directControl group)) guardedControl socket
+            pure (Map.insert key (controlSignal control) live, (output, Child ending process key control))
+        Nothing -> traverse_ closeQuietly socket >> waitForProcess process >> ioError (userError "the started child has no process id")
+
+{- | Starts the guard and waits for it to start the command.
+Returns the output handle, the guard's process handle, and the supervisor's end of the socket.
+The guard gets the command's environment, standard output, and standard error, and the control socket as its standard input.
+The command gets @\/dev\/null@ as its standard input.
+A failure of the command's start reaches the caller as an 'IOException' with the failure's errno, and a failure of the guard as 'GuardFailure'.
+-}
+startGuarded :: FilePath -> CreateProcess -> IO (Maybe Handle, ProcessHandle, Fd)
+startGuarded infector command = do
+    (executable, arguments) <- case cmdspec command of
+        RawCommand executable arguments -> pure (executable, arguments)
+        ShellCommand _ -> throwIO GuardFailure
+    (socket, guardEnd) <- controlPair
+    let guarded :: GuardedCommand
+        guarded = GuardedCommand{guardedSession = new_session command, guardedDirectory = cwd command, guardedExecutable = executable, guardedArguments = arguments}
+        startGuard :: IO (Maybe Handle, ProcessHandle)
+        startGuard = do
+            control <- fdToHandle guardEnd `onException` closeQuietly guardEnd
+            flip finally (hClose control) $
+                (\(_, output, _, process) -> (output, process))
+                    <$> createProcess (proc infector (guardArguments guarded)){env = env command, std_in = UseHandle control, std_out = std_out command, std_err = std_err command, close_fds = True, create_group = True}
+    started <- try @IOException startGuard
+    case started of
+        Left _ -> closeQuietly socket >> throwIO GuardFailure
+        Right (output, process) -> do
+            reply <- sendBytes socket startRequest >>= bool (pure NoReply) (readStartReply socket)
+            case reply of
+                Started -> pure (output, process, socket)
+                _ -> do
+                    closeQuietly socket
+                    traverse_ hClose output
+                    _ <- waitForProcess process
+                    case reply of
+                        FailedToStart errno -> ioError (errnoToIOError "createProcess" errno Nothing (Just executable))
+                        _ -> throwIO GuardFailure
 
 {- | Waits for the child and gives its exit code, or this action's value once a poll finds the child still running and the action gives one.
 The action may end the child with 'endChild' before it gives its value.
@@ -184,11 +320,19 @@ watchChild supervisor child expired ended = mask $ \restore -> poll restore 100 
 lateRecordWindow :: Word64
 lateRecordWindow = 50000000
 
--- | The child's exit code once it ended, which reaps it and takes its group out of the supervisor's groups.
+{- | The child's exit code once it ended, which reaps it and takes it out of the supervisor's children.
+A guard that ended without its report fails with 'GuardFailure'.
+-}
 reapChild :: Supervisor -> Child -> IO (Maybe ExitCode)
-reapChild supervisor (Child _ process group) = modifyMVarMasked (supervisorGroups supervisor) $ \live -> do
+reapChild supervisor child = reapOutcome supervisor child >>= traverse (maybe (throwIO GuardFailure) pure)
+
+-- | The child's outcome once it ended, as 'reapChild' gives it, where a guard's failure gives nothing.
+reapOutcome :: Supervisor -> Child -> IO (Maybe (Maybe ExitCode))
+reapOutcome supervisor (Child _ process key control) = modifyMVarMasked (supervisorGroups supervisor) $ \live -> do
     code <- getProcessExitCode process
-    pure (maybe live (const (Set.delete group live)) code, code)
+    case code of
+        Nothing -> pure (live, Nothing)
+        Just exit -> (Map.delete key live,) . Just <$> controlOutcome control exit
 
 -- | Waits for the child without a deadline and gives its exit code.
 awaitChild :: Supervisor -> Child -> IO ExitCode
@@ -198,27 +342,30 @@ awaitChild supervisor child = watchChild supervisor child (pure Nothing) id
 A building child's group gets @SIGTERM@, and the supervisor polls the child as a wait does until the child ended or the grace passed.
 Only a child still unreaped after the grace gets @SIGKILL@ for its group, so the supervisor never signals a group after its leader's reap.
 Any exception during the grace still ends the group with @SIGKILL@ before it goes on.
+The supervisor closes its end of the socket after the last request.
+Even a guard that missed the request then ends the group.
+A guard that failed meanwhile changes nothing here, so the end never replaces the exception that ended a wait.
 -}
 endChild :: Supervisor -> Child -> IO ()
-endChild supervisor child@(Child ending process group) = graceful `finally` (killUnreaped >> void (waitForProcess process))
+endChild supervisor child@(Child ending process key control) = graceful `finally` (killUnreaped >> void (waitForProcess process))
   where
     graceful :: IO ()
     graceful = case ending of
         KilledAtOnce -> pure ()
         TerminatedFirst -> do
-            withMVarMasked (supervisorGroups supervisor) $ \live -> when (Set.member group live) (signalGroup sigTERM group)
+            withMVarMasked (supervisorGroups supervisor) $ \live -> when (Map.member key live) (controlSignal control sigTERM)
             MonotonicTime start <- supervisorClock supervisor
             awaitUntil (start + 1000 * fromIntegral (supervisorGrace supervisor)) 100
 
     awaitUntil :: Word64 -> Int -> IO ()
     awaitUntil deadline pause = do
-        code <- reapChild supervisor child
+        outcome <- reapOutcome supervisor child
         MonotonicTime now <- supervisorClock supervisor
-        when (isNothing code && now < deadline) (threadDelay pause >> awaitUntil deadline (min 10000 (2 * pause)))
+        when (isNothing outcome && now < deadline) (threadDelay pause >> awaitUntil deadline (min 10000 (2 * pause)))
 
     killUnreaped :: IO ()
     killUnreaped = modifyMVarMasked_ (supervisorGroups supervisor) $ \live ->
-        if Set.member group live then Set.delete group live <$ killGroup group else pure live
+        if Map.member key live then Map.delete key live <$ (controlSignal control sigKILL >> controlRelease control) else pure live
 
 -- | The number of an exit code as the operating system gives it, where a signal that ended the process is the signal's number negated.
 exitCodeNumber :: ExitCode -> Int
@@ -299,14 +446,9 @@ GHC's runtime has already replaced the dispositions of @SIGINT@ and @SIGQUIT@ th
 The check of an inherited disposition ignores the signal until the handler takes its place, so the check loses a signal that arrives in that instant.
 -}
 installInterruptHandlers :: Supervisor -> IO ()
-installInterruptHandlers supervisor = for_ [minBound .. maxBound] $ \signal -> do
-    kept <- case signal of
-        Interrupt -> pure False
-        Quit -> pure False
-        _ -> (== ignoredDisposition) <$> setDisposition (platformSignal signal) ignoredDisposition
-    unless kept $ do
-        void (installHandler (platformSignal signal) (Catch (onSignal signal)) Nothing)
-        throwErrnoIfMinus1_ "sigaction" (noteArrivals (platformSignal signal))
+installInterruptHandlers supervisor = forUnignoredInterruptions $ \signal -> do
+    void (installHandler (platformSignal signal) (Catch (onSignal signal)) Nothing)
+    throwErrnoIfMinus1_ "sigaction" (noteArrivals (platformSignal signal))
   where
     onSignal :: InterruptingSignal -> IO ()
     onSignal signal = do
@@ -319,6 +461,17 @@ installInterruptHandlers supervisor = for_ [minBound .. maxBound] $ \signal -> d
                 ExitWithStatus code -> exitImmediately (ExitFailure code)
                 EndBySignal ending -> endBySignal ending
 
+{- | Runs the action for each interrupting signal, except @SIGHUP@ and @SIGTERM@ when the process started with them ignored, as 'installInterruptHandlers' says.
+The check of an ignored signal leaves the signal ignored.
+-}
+forUnignoredInterruptions :: (InterruptingSignal -> IO ()) -> IO ()
+forUnignoredInterruptions action = for_ [minBound .. maxBound] $ \signal -> do
+    kept <- case signal of
+        Interrupt -> pure False
+        Quit -> pure False
+        _ -> (== ignoredDisposition) <$> setDisposition (platformSignal signal) ignoredDisposition
+    unless kept (action signal)
+
 foreign import capi unsafe "signal.h value SIG_IGN" ignoredDisposition :: FunPtr (CInt -> IO ())
 
 foreign import capi unsafe "signal.h signal" setDisposition :: CInt -> FunPtr (CInt -> IO ()) -> IO (FunPtr (CInt -> IO ()))
@@ -329,6 +482,81 @@ It runs before the process starts any child.
 -}
 resetChildSignal :: IO ()
 resetChildSignal = void (installHandler sigCHLD Default Nothing)
+
+{- | The guard for private arguments from 'startGuarded' with an @AF_UNIX@ stream socket on standard input, and nothing otherwise.
+The guard ends the process itself and never writes to its standard output or its standard error.
+
+It gives @SIGCHLD@ its default action, and an interrupting signal changes nothing for it, so only the campaign and the socket end the command.
+It starts the command only after the campaign's request, and answers whether the command started or the errno of its failed start.
+The command starts in a process group of its own, or in a session of its own when the arguments say so, with @\/dev\/null@ as its standard input.
+It inherits the guard's environment, standard output, and standard error, and no other descriptor, the control socket included.
+
+The guard then checks for the command's end without reaping it, first a tenth of a millisecond apart and then up to ten milliseconds apart.
+Between checks, the guard sends the group @SIGTERM@ or @SIGKILL@ on request.
+If the socket closes, the guard sends @SIGKILL@.
+Once the command ended or the socket closed, the guard sends the group @SIGKILL@, which ends every member that the command left, and only then reaps the command.
+It reports the command's exit code only after the command's own end.
+Any failure of the guard ends the command's group too, and the guard ends without a report.
+-}
+commandGuard :: [String] -> IO (Maybe (IO ()))
+commandGuard arguments = case guardedCommandOf arguments of
+    Nothing -> pure Nothing
+    Just command -> bool Nothing (Just (guardCommand command)) <$> isControlSocket controlEnd
+
+-- | The guard's end of the control socket, its standard input.
+controlEnd :: Fd
+controlEnd = Fd 0
+
+-- | Runs the guard of the command, as 'commandGuard' says, and ends the process.
+guardCommand :: GuardedCommand -> IO ()
+guardCommand command = handle (\(_ :: SomeException) -> exitImmediately (ExitFailure 1)) $ do
+    resetChildSignal
+    forUnignoredInterruptions (\signal -> void (installHandler (platformSignal signal) (Catch (pure ())) Nothing))
+    setFdOption controlEnd NonBlockingRead False
+    request <- receiveBytes controlEnd 1
+    unless (request == startRequest) (exitImmediately (ExitFailure 1))
+    started <- try @IOException $ withBinaryFile "/dev/null" ReadMode $ \empty ->
+        createProcess
+            (proc (guardedExecutable command) (guardedArguments command))
+                { cwd = guardedDirectory command
+                , std_in = UseHandle empty
+                , close_fds = True
+                , create_group = not (guardedSession command)
+                , new_session = guardedSession command
+                }
+    case started of
+        Left failure -> void (sendBytes controlEnd (failedStartReply (fromMaybe 0 (ioe_errno failure)))) >> exitImmediately ExitSuccess
+        Right (_, _, _, process) -> getPid process >>= maybe (exitImmediately (ExitFailure 1)) (guardLeader process)
+
+{- | Watches the started command, which leads its group, and ends the process after the command's reap, as 'commandGuard' says.
+The group's ID stays reserved for every signal, since the guard reaps the command only after its last signal.
+-}
+guardLeader :: ProcessHandle -> ProcessID -> IO ()
+guardLeader process group = do
+    watched <- try @SomeException (sendBytes controlEnd startedReply >>= bool (pure False) (watch 100))
+    void (try @SomeException (killGroup group))
+    code <- try @SomeException (waitForProcess process)
+    case (watched, code) of
+        (Right True, Right exit) -> sendBytes controlEnd (exitReport exit) >> exitImmediately ExitSuccess
+        _ -> exitImmediately (ExitFailure 1)
+  where
+    -- Answers whether the command ended, or 'False' once the socket closed.
+    watch :: Int -> IO Bool
+    watch pause = do
+        ended <- leaderEnded group
+        if ended
+            then pure True
+            else do
+                ready <- timeout pause (threadWaitRead controlEnd)
+                case ready of
+                    Nothing -> watch (min 10000 (2 * pause))
+                    Just () -> receiveBytes controlEnd 1 >>= requested
+
+    requested :: ByteString -> IO Bool
+    requested request
+        | request == terminateRequest = signalGroup sigTERM group >> watch 100
+        | request == killRequest = killGroup group >> watch 100
+        | otherwise = pure False
 
 {- | Ends the process with the status, or by the signal that the record holds, as 'processEnd' decides.
 A signal recorded after the campaign's last wait thus ends the process after the lines and the reports of the campaign's own status.

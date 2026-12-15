@@ -102,7 +102,11 @@ A second signal a second or more after the first ends `infector` and every child
 A `SIGHUP` or `SIGTERM` that `infector` started with ignored, as under `nohup`, stays ignored.
 `SIGTSTP` stops `infector` alone, and the running suite or cabal goes on until `infector` continues.
 While another campaign holds the project, `infector` prints `infector: waiting for another campaign in this project to end` and waits.
-`SIGKILL` gives `infector` no chance to end the suite of its last run, and nothing ends a mutant that loops forever, so stop that suite before the next campaign.
+
+If `SIGKILL` ends the CLI during a command, a separate process stops the command and its process group.
+The CLI can't write an interruption report.
+Run the same command again to continue from the journal.
+Cleanup can't reach a process that left the group or a command whose guard also died.
 
 ## Export reports
 
