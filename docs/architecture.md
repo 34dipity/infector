@@ -658,7 +658,9 @@ A file entry counts only from the start of its line, so neither a continuation l
 In GHC 9.10.3 and 9.12.4, `pprModIface` prints the usages between the dependencies and the annotations, fixities, and declarations.
 Each part after the usages starts with a line that no entry starts with, such as a fingerprint, `fixities`, `instance`, or the quote of a rule's name.
 A rule's name can hold a line feed, so it can print a line like an entry, but only after the entries, where that line doesn't count.
-A dependent file's path can hold a line feed too, and in every layout it can print such a line among the entries.
+GHC prints a dependent file's path verbatim, so a line feed in the path can put text that resembles another entry inside the usage section.
+In both layouts, the reader requires each quoted file entry to end on its first line with the closing quote and a fingerprint of 32 lowercase hexadecimal digits.
+If any entry fails that check, the reader keeps the source hash but accepts no file as evidence for a manifest or a rewrite rule.
 
 The reader learns the layout from the header of the text, which holds the field `usages:` or the field `src_hash:`.
 The compiler that prints the entries prints that header too, so the layout and its sign can't disagree.

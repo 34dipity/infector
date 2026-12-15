@@ -25,6 +25,7 @@ interfaceUsageTests =
         [ testCase "reads the same file entry and source hash from the interfaces of one module that GHC 9.10.3, 9.12.4, and 9.14.2 printed" sameUsage
         , testCase "takes the layout from the field of the usage entries or the spelling of the source hash, and nothing from a header with both" layouts
         , testCase "counts no rule name that prints a file entry after the usage entries, from the start of a line or indented" forgedEntries
+        , testCase "accepts spaces in a path and requires the complete file entry on one line" fileBoundaries
         , testCase "counts each file entry from the dependencies to the first line that neither starts nor continues an entry in the layout of GHC 9.12" olderSection
         , testCase "counts no file entry after the dependencies in the layout of GHC 9.14" newerSection
         ]
@@ -77,6 +78,19 @@ forgedEntries = do
     [length (filter ((== witnessEntry) . Text.strip) lines') | lines' <- shown] @?= [2 | _ <- compilers]
     map readInterfaceUsage shown @?= [InterfaceUsage (Just source) Set.empty | _ <- compilers]
 
+fileBoundaries :: Assertion
+fileBoundaries = do
+    source <- sourceDigest "05e26617245b8b14"
+    shown <- traverse (fmap Text.unlines . shownInterface "registered") compilers
+    let spaced = fileEntry "other file" "other\n"
+        split = fileEntry ("other\n" <> witnessEntry <> "\nfile") "other\n"
+        edited field = map (readInterfaceUsage . Text.lines . Text.replace witnessEntry field) shown
+        rejected = [InterfaceUsage (Just source) Set.empty | _ <- compilers]
+    edited spaced @?= [InterfaceUsage (Just source) (Set.singleton spaced) | _ <- compilers]
+    edited split @?= rejected
+    edited (Text.dropEnd 16 spaced) @?= rejected
+    edited (Text.dropEnd 1 spaced <> "x") @?= rejected
+
 -- | Edits of the interface that GHC 9.12.4 printed for @Registered@, where the witness file's entry follows the import of @Helper@ and its two continuation lines.
 olderSection :: Assertion
 olderSection = do
@@ -90,12 +104,14 @@ olderSection = do
         readInterfaceUsage
         [ first
         , around [] [other]
+        , around [] [Text.dropEnd 1 other]
         , around [] ["Warnings:", other]
         , around ["fixities infixl 9 helper"] []
         , map (\line -> if line == witnessEntry then "  " <> line else line) shown
         ]
         @?= [ InterfaceUsage (Just source) (Set.fromList [witnessEntry, other])
             , InterfaceUsage (Just source) (Set.fromList [witnessEntry, other])
+            , InterfaceUsage (Just source) Set.empty
             , InterfaceUsage (Just source) (Set.singleton witnessEntry)
             , InterfaceUsage (Just source) Set.empty
             , InterfaceUsage (Just source) Set.empty

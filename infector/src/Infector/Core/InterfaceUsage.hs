@@ -12,7 +12,7 @@ module Infector.Core.InterfaceUsage (
 ) where
 
 import Data.Kind (Type)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -48,16 +48,17 @@ usageLayout header = case (holds "  usages:", holds "  src_hash:") of
     holds field = any (Text.isPrefixOf field) header
 
 {- | The usage that these lines of @ghc --show-iface@ record in the layout of their header, and nothing for a header without a layout.
-In the header of GHC 9.14, each entry of the field @usages:@ that starts with @addDependentFile@ counts.
+In the header of GHC 9.14, the field @usages:@ holds the entries.
 After the dependencies of GHC 9.10 and 9.12, the entries end at the first line that neither starts an entry nor continues one with a space.
 An entry there starts with @import@, @addDependentFile@, @merged@, or @implementation@, and only the import of a module of the same unit continues.
 A file entry there counts only from the start of its line, so a continuation line never counts.
+In either layout, an incomplete file entry invalidates all file entries because a path can span lines.
 The source hash is the one field of the layout's spelling in the header, of 32 hexadecimal digits, of which the first 16 make the digest.
 -}
 readInterfaceUsage :: [Text] -> InterfaceUsage
 readInterfaceUsage text = case usageLayout header of
-    Just UsagesInHeader -> InterfaceUsage (sourceHash "  src hash: ") (Set.fromList [field | line <- headerEntries, let field = entry line, "addDependentFile " `Text.isPrefixOf` field])
-    Just UsagesAfterDependencies -> InterfaceUsage (sourceHash "  src_hash: ") (Set.fromList (filter (Text.isPrefixOf "addDependentFile \"") trailingEntries))
+    Just UsagesInHeader -> InterfaceUsage (sourceHash "  src hash: ") (fileEntries (map entry headerEntries))
+    Just UsagesAfterDependencies -> InterfaceUsage (sourceHash "  src_hash: ") (fileEntries trailingEntries)
     Nothing -> InterfaceUsage Nothing Set.empty
   where
     header, afterHeader :: [Text]
@@ -77,5 +78,22 @@ readInterfaceUsage text = case usageLayout header of
 
     sourceHash :: Text -> Maybe Digest
     sourceHash field = case [hash | line <- header, Just hash <- [Text.stripPrefix field line]] of
-        [hash] | (high, low) <- Text.splitAt 16 hash, Right digest <- parseDigest high, Right _ <- parseDigest low -> Just digest
+        [hash] -> readFingerprint hash
         _ -> Nothing
+
+-- | GHC prints a path verbatim, so only a closing quote and a full fingerprint on the same line establish the end of a file entry.
+fileEntries :: [Text] -> Set Text
+fileEntries entries
+    | all (complete . snd) files = Set.fromList (map fst files)
+    | otherwise = Set.empty
+  where
+    files = [(line, rest) | line <- entries, Just rest <- [Text.stripPrefix "addDependentFile \"" line]]
+    complete rest = not (Text.null quoted) && isJust (readFingerprint hash)
+      where
+        (quoted, hash) = Text.breakOnEnd "\" " rest
+
+-- | The first word of a fingerprint with two complete hexadecimal words.
+readFingerprint :: Text -> Maybe Digest
+readFingerprint hash
+    | (high, low) <- Text.splitAt 16 hash, Right digest <- parseDigest high, Right _ <- parseDigest low = Just digest
+    | otherwise = Nothing
