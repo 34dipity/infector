@@ -46,7 +46,7 @@ import GHC.Driver.DynFlags (DynFlags (pluginModNameOpts), getDynFlags, initSDocC
 import GHC.Driver.Env (HscEnv (hsc_dflags, hsc_plugins))
 import GHC.Driver.Plugins (CommandLineOption, ExternalPlugin (epModule, epPlugin), Plugin (driverPlugin, installCoreToDos, pluginRecompile, renamedResultAction, typeCheckResultAction), PluginRecompile (MaybeRecompile), PluginWithArgs (paArguments, paPlugin), Plugins (externalPlugins), defaultPlugin, keepRenamedSource, purePlugin)
 import GHC.Driver.Session (GeneralFlag (Opt_Pp), gopt, xopt)
-import GHC.Hs (GhcRn, GhcTc, HsGroup, LHsBind, LHsExpr, Match (Match))
+import GHC.Hs (GhcRn, GhcTc, HsGroup, LHsBind, LHsExpr, LMatch)
 import GHC.Hs.Utils (CollectFlag (CollNoDictBinders), collectPatsBinders)
 import GHC.HsToCore.Expr (dsLExpr)
 import GHC.HsToCore.Monad (initDsTc)
@@ -64,7 +64,7 @@ import GHC.Types.GREInfo (GREInfo)
 import GHC.Types.Name (Name, getOccName, isInternalName, isVarName, nameModule_maybe)
 import GHC.Types.Name.Occurrence (isDataOcc, mkVarOcc, occNameString)
 import GHC.Types.Name.Reader (FieldsOrSelectors (WantNormal), LookupGRE (LookupRdrName), RdrName (Qual), WhichGREs (RelevantGREs, SameNameSpace, includeFieldSelectors, lookupTyConsAsWell, lookupVariablesForFields), greName, greRdrNames, lookupGRE, lookupGRE_Name, mkRdrQual, mkRdrUnqual)
-import GHC.Types.SrcLoc (BufPos (bufPos), BufSpan (bufSpanEnd, bufSpanStart), GenLocated (L), RealSrcSpan, SrcSpan (RealSrcSpan), getLoc, srcSpanEndCol, srcSpanEndLine, srcSpanFile, srcSpanStartCol, srcSpanStartLine, unLoc)
+import GHC.Types.SrcLoc (BufPos (bufPos), BufSpan (bufSpanEnd, bufSpanStart), GenLocated (L), RealSrcSpan, SrcSpan (RealSrcSpan), getLoc, srcSpanEndCol, srcSpanEndLine, srcSpanFile, srcSpanStartCol, srcSpanStartLine)
 import GHC.Types.Var (Id, varName)
 import GHC.Unit.Module (ModuleName)
 import GHC.Unit.Module.Location (ml_hs_file)
@@ -124,6 +124,7 @@ import Infector.Ghc.ModuleAction (
 import Infector.Ghc.MutationOffsets (installMutationOffsets)
 import Infector.Ghc.Preprocessed (SourceBuffer, confirmsReplacement, positionFailure, sourceBuffer, sourceFileAt)
 import Infector.Ghc.Switch (guardBindings, negateCondition, newGuard, replacementUse, switchCondition, switchOccurrence)
+import Infector.Ghc.Syntax (equationPatterns, moduleBindings)
 import Infector.Ghc.WrittenName (opensLayout)
 import Infector.Protocol.BooleanProof (ProofInput (PeerProof), certifiesPair, certifiesPositions, encodeRuleScope, provesRegion)
 import Infector.Protocol.Digest (fingerprintDigest)
@@ -313,7 +314,7 @@ inspect catalog target summary env = do
     result <-
         if null switched
             then pure env
-            else (\added -> env{tcg_binds = rewritten <> added}) <$!> guardBindings (tcg_mod env) switched
+            else (\added -> env{tcg_binds = rewritten <> moduleBindings added}) <$!> guardBindings (tcg_mod env) switched
     decided <- reverse <$> readTcRef decisions
     evidence <- readTcRef proofInputs
     peers <- readTcRef pairInputs
@@ -590,17 +591,15 @@ lexedSource bytes summary = sourceBuffer (ml_hs_file (ms_location summary)) (xop
 type PatternBindings :: Type
 type PatternBindings = Map (RealSrcSpan, Strict.Maybe BufSpan) [String]
 
--- | GHC erases required type patterns but retains the location of the equation's pattern list.
+-- | GHC erases required type patterns, so the span that identifies an equation's patterns in both modules keys their binders.
 renamedPatternBindings :: HsGroup GhcRn -> PatternBindings
 renamedPatternBindings = Map.fromListWith (<>) . collect
   where
     collect :: (Data node) => node -> [((RealSrcSpan, Strict.Maybe BufSpan), [String])]
     collect node = bindings <> concat (gmapQ collect node)
       where
-        bindings = case cast node :: Maybe (Match GhcRn (LHsExpr GhcRn)) of
-            Just (Match _ _ patterns _)
-                | RealSrcSpan site buffer <- getLocA patterns ->
-                    [((site, buffer), concatMap localTermName (collectPatsBinders CollNoDictBinders (unLoc patterns)))]
+        bindings = case equationPatterns <$> (cast node :: Maybe (LMatch GhcRn (LHsExpr GhcRn))) of
+            Just (RealSrcSpan site buffer, patterns) -> [((site, buffer), concatMap localTermName (collectPatsBinders CollNoDictBinders patterns))]
             _ -> []
 
 localTermName :: Name -> [String]
@@ -620,8 +619,8 @@ declarationSpellings renamed = Set.fromList . spellingsIn
         Just variable -> localTermName (varName variable)
         Nothing -> patternNames <> concat (gmapQ spellingsIn node)
       where
-        patternNames = case cast node :: Maybe (Match GhcTc (LHsExpr GhcTc)) of
-            Just (Match _ _ patterns _) | RealSrcSpan site buffer <- getLocA patterns -> Map.findWithDefault [] (site, buffer) renamed
+        patternNames = case equationPatterns <$> (cast node :: Maybe (LMatch GhcTc (LHsExpr GhcTc))) of
+            Just (RealSrcSpan site buffer, _) -> Map.findWithDefault [] (site, buffer) renamed
             _ -> []
 
 {- | Resolve the written replacement in its expression namespace.

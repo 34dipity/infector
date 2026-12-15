@@ -23,6 +23,7 @@ module Infector.Core.CampaignFailure (
 import Data.Foldable (toList)
 import Data.Kind (Type)
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.List.NonEmpty qualified as NonEmpty
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.BuildPlan (BuildPlanDecodeFailure)
@@ -284,7 +285,12 @@ renderCampaignFailure failure = case failure of
     served (ServedToolchains ghc cabal) = "GHC " <> alternatives ghc <> " with cabal-install " <> alternatives cabal
       where
         alternatives :: NonEmpty Release -> Text
-        alternatives = Text.intercalate " or " . map earliest . toList
+        alternatives releases = case (NonEmpty.init names, NonEmpty.last names) of
+            (leading@(_ : _ : _), final) -> Text.intercalate ", " leading <> ", or " <> final
+            (leading, final) -> Text.intercalate " or " (leading <> [final])
+          where
+            names :: NonEmpty Text
+            names = fmap earliest releases
 
         earliest :: Release -> Text
         earliest (Release series []) = renderRelease (Release series [])

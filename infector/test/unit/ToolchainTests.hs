@@ -70,8 +70,17 @@ toolchainTests =
             map renderRelease [Release (Series 3 16) [1, 0], Release (Series 9 12) [4], Release (Series 3 18) [], Release (Series 10 0) []]
                 @?= ["3.16.1.0", "9.12.4", "3.18", "10.0"]
         , testProperty
-            "serves GHC 9.12 or 9.14 at any release with cabal-install 3.16 from 3.16.1.0 or 3.18 at any release, in every combination, and nothing else"
+            "serves GHC 9.10, 9.12, or 9.14 at any release with cabal-install 3.16 from 3.16.1.0 or 3.18 at any release, in every combination, and nothing else"
             (withTests 1000 (property servedRule))
+        , testCase "serves every release of GHC 9.10 and refuses every release of GHC 9.8, the series before it" $
+            map
+                (servesToolchain servedToolchains)
+                [ Toolchain "ghc-9.10.1" "3.16.1.0"
+                , Toolchain "ghc-9.10.3" "3.18.2.0"
+                , Toolchain "ghc-9.8.1" "3.16.1.0"
+                , Toolchain "ghc-9.8.4" "3.18.2.0"
+                ]
+                @?= [True, True, False, False]
         , testCase "refuses a toolchain whose compiler id or cabal-install version doesn't parse, even beside a served one" $
             map
                 (servesToolchain servedToolchains)
@@ -88,14 +97,15 @@ toolchainTests =
         ]
 
 {- | The plugin serves a toolchain of generated versions exactly when both its releases belong to served series.
-The served series are GHC 9.12 and 9.14 and cabal-install 3.16 and 3.18, and cabal-install 3.16 serves from 3.16.1.0.
+The served series are GHC 9.10, 9.12, and 9.14 and cabal-install 3.16 and 3.18.
+Cabal-install 3.16 serves from 3.16.1.0.
 The generators favour the components near the served series, so both outcomes occur often.
 -}
 servedRule :: PropertyT IO ()
 servedRule = do
-    (major, minor, patch) <- forAll ((,,) <$> component [9] <*> component [12, 14, 13] <*> component [1, 4, 0])
+    (major, minor, patch) <- forAll ((,,) <$> component [9] <*> component [10, 12, 14, 8, 13] <*> component [1, 4, 0])
     (cabalMajor, cabalMinor, cabalPatch, cabalRevision) <- forAll ((,,,) <$> component [3] <*> component [16, 18, 17] <*> component [0, 1, 2] <*> component [0])
-    let servedGhc = (major, minor) `elem` [(9, 12), (9, 14)] && patch >= 1
+    let servedGhc = (major, minor) `elem` [(9, 10), (9, 12), (9, 14)] && patch >= 1
         servedCabal = (cabalMajor, cabalMinor) == (3, 18) || ((cabalMajor, cabalMinor) == (3, 16) && (cabalPatch, cabalRevision) >= (1, 0))
         served = servedGhc && servedCabal
     cover 10 "served" served

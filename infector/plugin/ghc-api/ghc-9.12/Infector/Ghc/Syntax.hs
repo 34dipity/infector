@@ -1,24 +1,33 @@
-{- | The syntax that GHC 9.12 spells differently from GHC 9.14, read into the forms and values that the shared modules match on.
-Each case over an expression names every constructor, so a constructor that a later GHC adds stops the compilation until this module decides about it.
+{- | The syntax that GHC 9.12 spells differently from GHC 9.10 or GHC 9.14, read into the forms and values that the shared modules match on.
+Each case over an expression or a statement names every constructor, so a constructor that a later GHC adds stops the compilation until this module decides about it.
 -}
 module Infector.Ghc.Syntax (
     typedForm,
     renamedForm,
+    statementForm,
+    wrapExpression,
     multiWayIf,
+    parallelStatement,
     rewriteGuardedAlternatives,
     constructorArm,
     integerLiteral,
     writtenName,
+    mkFixity,
+    importedModules,
+    moduleBindings,
+    equationPatterns,
 ) where
 
 import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty, nonEmpty)
+import Data.Map.Strict qualified as Map
 import GHC.Core.ConLike (ConLike (RealDataCon))
 import GHC.Core.DataCon (DataCon)
 import GHC.Core.TyCo.Rep (Type)
 import GHC.Hs (
     GRHS (GRHS),
     GRHSs (GRHSs),
+    GhcPass,
     GhcRn,
     GhcTc,
     HsConDetails (PrefixCon),
@@ -67,19 +76,32 @@ import GHC.Hs (
     HsLit (HsInteger),
     HsLocalBindsLR (EmptyLocalBinds),
     LGRHS,
+    LHsBind,
+    LHsBinds,
     LHsExpr,
     LMatch,
+    LPat,
     Match (Match),
+    ParStmtBlock,
     Pat (ConPat),
+    StmtLR (BindStmt, BodyStmt, LastStmt, LetStmt, ParStmt, RecStmt, TransStmt, XStmtLR, trS_by, trS_stmts, trS_using),
+    SyntaxExpr,
     XXExprGhcRn (ExpandedThingRn, HsRecSelRn, PopErrCtxt),
+    XXExprGhcTc (ConLikeTc, ExpandedThingTc, HsBinTick, HsRecSelTc, HsTick, WrapExpr),
  )
+import GHC.Parser.Annotation (getLocA)
+import GHC.Tc.Types.Evidence (HsWrapper)
+import GHC.Types.Fixity (Fixity (Fixity), FixityDirection)
 import GHC.Types.Name (Name)
-import GHC.Types.SrcLoc (GenLocated (L))
+import GHC.Types.SrcLoc (GenLocated (L), SrcSpan, unLoc)
+import GHC.Unit.Module.Imported (ImportedMods)
+import GHC.Unit.Types (Module)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
-    TypedForm (Application, Case, Conditional, Do, Extension, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable),
+    StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, OpaqueStatement, ParallelStatement, TransformStatement),
+    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
  )
-import Language.Haskell.Syntax.Extension (XMultiIf, dataConCantHappen)
+import Language.Haskell.Syntax.Extension (XMultiIf, XParStmt, dataConCantHappen)
 
 typedForm :: HsExpr GhcTc -> TypedForm
 typedForm expression = case expression of
@@ -122,7 +144,13 @@ typedForm expression = case expression of
     HsForAll impossible _ _ -> dataConCantHappen impossible
     HsQual impossible _ _ -> dataConCantHappen impossible
     HsFunArr impossible _ _ _ -> dataConCantHappen impossible
-    XExpr extension -> Extension extension
+    XExpr extension -> case extension of
+        WrapExpr wrapper inner -> Wrapped wrapper inner
+        ExpandedThingTc original expanded -> Expansion original expanded
+        ConLikeTc constructor variables arguments -> ConstructorUse constructor variables arguments
+        HsTick{} -> Inert
+        HsBinTick{} -> Inert
+        HsRecSelTc{} -> Inert
 
 renamedForm :: HsExpr GhcRn -> RenamedForm
 renamedForm expression = case expression of
@@ -170,8 +198,27 @@ renamedForm expression = case expression of
         PopErrCtxt{} -> NotInfix
         HsRecSelRn{} -> NotInfix
 
+statementForm :: StmtLR GhcTc GhcTc (LHsExpr GhcTc) -> StatementForm
+statementForm statement = case statement of
+    LastStmt extension result stripped ret -> LastStatement extension result stripped ret
+    BindStmt extension pattern_ value -> BindStatement extension pattern_ value
+    BodyStmt extension condition sequencing guarding -> BodyStatement extension condition sequencing guarding
+    LetStmt extension binds -> LetStatement extension binds
+    ParStmt extension blocks mzip bind -> maybe OpaqueStatement (\present -> ParallelStatement extension present mzip bind) (nonEmpty blocks)
+    TransStmt{trS_stmts = qualifiers, trS_using = using, trS_by = key} -> TransformStatement qualifiers using key (\rewrittenQualifiers rewrittenUsing rewrittenKey -> statement{trS_stmts = rewrittenQualifiers, trS_using = rewrittenUsing, trS_by = rewrittenKey})
+    RecStmt{} -> OpaqueStatement
+    XStmtLR{} -> OpaqueStatement
+
+-- | The expression under the wrapper, which GHC 9.12 holds in two fields of its constructor.
+wrapExpression :: HsWrapper -> HsExpr GhcTc -> HsExpr GhcTc
+wrapExpression wrapper = XExpr . WrapExpr wrapper
+
 multiWayIf :: XMultiIf GhcTc -> NonEmpty (LGRHS GhcTc (LHsExpr GhcTc)) -> HsExpr GhcTc
 multiWayIf extension = HsMultiIf extension . toList
+
+-- | A parallel statement with these branches, which GHC 9.12 holds as a list that its parser never leaves empty.
+parallelStatement :: XParStmt GhcTc GhcTc (LHsExpr GhcTc) -> NonEmpty (ParStmtBlock GhcTc GhcTc) -> HsExpr GhcTc -> SyntaxExpr GhcTc -> StmtLR GhcTc GhcTc (LHsExpr GhcTc)
+parallelStatement extension blocks = ParStmt extension (toList blocks)
 
 -- | Rewrite the guarded alternatives of a right-hand side, which GHC 9.12 holds as a list that its parser never leaves empty.
 rewriteGuardedAlternatives :: (Applicative f) => (NonEmpty alternative -> f (NonEmpty alternative)) -> [alternative] -> f [alternative]
@@ -190,3 +237,21 @@ integerLiteral _ = Nothing
 -- | The name that a renamed occurrence refers to, which GHC 9.12 keeps alone.
 writtenName :: Name -> Name
 writtenName name = name
+
+-- | The fixity of this precedence and direction, which GHC 9.12 holds without source text.
+mkFixity :: Int -> FixityDirection -> Fixity
+mkFixity = Fixity
+
+-- | The modules that a module imports, which GHC 9.12 keys in a map.
+importedModules :: ImportedMods -> [Module]
+importedModules = Map.keys
+
+-- | Bindings in the list that GHC 9.12 holds a module's bindings in.
+moduleBindings :: [LHsBind GhcTc] -> LHsBinds GhcTc
+moduleBindings bindings = bindings
+
+{- | The patterns of an equation, with the span that identifies them in the renamed and in the typechecked module.
+GHC 9.12 keeps the location of the pattern list when it erases required type patterns.
+-}
+equationPatterns :: LMatch (GhcPass pass) (LHsExpr (GhcPass pass)) -> (SrcSpan, [LPat (GhcPass pass)])
+equationPatterns (L _ (Match _ _ patterns _)) = (getLocA patterns, unLoc patterns)

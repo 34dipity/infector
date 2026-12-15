@@ -20,7 +20,7 @@ license-files:
   LICENSE-MIT
 
 build-type: Simple
-tested-with: ghc ==9.12.1 || ==9.12.4 || ==9.14.1 || ==9.14.2
+tested-with: ghc ==9.10.1 || ==9.10.3 || ==9.12.1 || ==9.12.4 || ==9.14.1 || ==9.14.2
 extra-doc-files:
   CHANGELOG.md
   docs/README.md
@@ -54,7 +54,7 @@ source-repository this
 
 common language
   default-language: GHC2021
-  build-depends: base ^>=4.21 || ^>=4.22
+  build-depends: base ^>=4.20 || ^>=4.21 || ^>=4.22
 
 library
   import: language
@@ -66,13 +66,13 @@ library
 
   autogen-modules: PackageInfo_infector_plugin
   build-depends:
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
-    directory ^>=1.3.9,
-    filepath ^>=1.5.4,
+    directory ^>=1.3.8.3,
+    filepath ^>=1.5.2,
     infector-plugin:ghc-api,
     infector-plugin:protocol,
-    template-haskell ^>=2.23 || ^>=2.24,
+    template-haskell ^>=2.22 || ^>=2.23 || ^>=2.24,
     text ^>=2.1,
 
 library ghc-api
@@ -81,8 +81,10 @@ library ghc-api
 
   if impl(ghc >=9.14)
     hs-source-dirs: ghc-api/ghc-9.14
-  else
+  elif impl(ghc >=9.12)
     hs-source-dirs: ghc-api/ghc-9.12
+  else
+    hs-source-dirs: ghc-api/ghc-9.10
 
   exposed-modules:
     Infector.Ghc.BooleanRegion
@@ -102,12 +104,12 @@ library ghc-api
     Infector.Ghc.WrittenName
 
   build-depends:
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
-    directory ^>=1.3.9,
-    filepath ^>=1.5.4,
-    ghc ^>=9.12 || ^>=9.14,
-    ghc-boot ^>=9.12 || ^>=9.14,
+    directory ^>=1.3.8.3,
+    filepath ^>=1.5.2,
+    ghc ^>=9.10 || ^>=9.12 || ^>=9.14,
+    ghc-boot ^>=9.10 || ^>=9.12 || ^>=9.14,
     infector-plugin:protocol,
     text ^>=2.1,
 
@@ -131,7 +133,7 @@ library protocol
     Infector.Protocol.Netstring
 
   build-depends:
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
     text ^>=2.1,
 
@@ -163,7 +165,7 @@ test-suite infector-plugin-test
 
   build-depends:
     aeson ^>=2.3.3,
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
     hedgehog ^>=1.7,
     infector-plugin:protocol,
@@ -180,9 +182,17 @@ test-suite infector-plugin-compile-test
     test/common
 
   if impl(ghc >=9.14)
-    hs-source-dirs: test/compile-ghc-9.14
+    hs-source-dirs:
+      test/compile-ghc-9.12-to-9.14
+      test/compile-ghc-9.14
+  elif impl(ghc >=9.12)
+    hs-source-dirs:
+      test/compile-ghc-9.10-to-9.12
+      test/compile-ghc-9.12-to-9.14
   else
-    hs-source-dirs: test/compile-ghc-9.12
+    hs-source-dirs:
+      test/compile-ghc-9.10
+      test/compile-ghc-9.10-to-9.12
 
   main-is: Main.hs
   other-modules:
@@ -202,6 +212,7 @@ test-suite infector-plugin-compile-test
     Harness.Refusal
     Harness.Session
     Harness.SourceChange
+    Harness.StaticPlugins
     Harness.Workspace
     HarnessTests
     LazinessTests
@@ -228,12 +239,12 @@ test-suite infector-plugin-compile-test
 
   ghc-options: -threaded
   build-depends:
-    bytestring ^>=0.12.2,
+    bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
-    directory ^>=1.3.10,
-    exceptions ^>=0.10.11,
-    filepath ^>=1.5.4,
-    ghc ^>=9.12 || ^>=9.14,
+    directory ^>=1.3.8.3,
+    exceptions ^>=0.10.9,
+    filepath ^>=1.5.2,
+    ghc ^>=9.10 || ^>=9.12 || ^>=9.14,
     hedgehog ^>=1.7,
     hpc ^>=0.7.0.2,
     infector-plugin,
@@ -243,6 +254,6 @@ test-suite infector-plugin-compile-test
     tasty ^>=1.5.5,
     tasty-hedgehog ^>=1.4.0.2,
     tasty-hunit ^>=0.10.2,
-    template-haskell ^>=2.23 || ^>=2.24,
+    template-haskell ^>=2.22 || ^>=2.23 || ^>=2.24,
     temporary ^>=1.3,
     text ^>=2.1,

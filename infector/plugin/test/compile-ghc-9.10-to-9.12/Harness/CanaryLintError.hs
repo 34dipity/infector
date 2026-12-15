@@ -1,4 +1,4 @@
--- | The text of Core Lint's error about the canary's rewrite, as GHC 9.12 words it.
+-- | The text of Core Lint's error about the canary's rewrite, as GHC 9.10 and 9.12 word it.
 module Harness.CanaryLintError (canaryLintErrorFragments) where
 
 -- | Texts that the error holds: the @Fractional@ dictionary that @/@ expects at @Int@, and the @Num@ dictionary that it gets.
