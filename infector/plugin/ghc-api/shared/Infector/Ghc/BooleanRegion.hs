@@ -18,7 +18,7 @@ import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
-import GHC.Builtin.Names (fromIntegerName, gHC_CLASSES, gHC_INTERNAL_BASE, gHC_INTERNAL_NUM, negateName)
+import GHC.Builtin.Names (fromIntegerName, gHC_CLASSES, gHC_INTERNAL_BASE, gHC_INTERNAL_NUM, gHC_INTERNAL_NUM_INTEGER, negateName)
 import GHC.Builtin.Types (boolTy, charTy, falseDataCon, falseDataConId, intTy, integerTy, ordEQDataCon, ordGTDataCon, ordLTDataCon, trueDataCon, trueDataConId, wordTy)
 import GHC.Core (Expr (Var))
 import GHC.Core.ConLike (ConLike (RealDataCon))
@@ -45,13 +45,12 @@ import GHC.Types.Var (varName)
 import GHC.Unit.Info (PackageName (PackageName))
 import GHC.Unit.Module.Deps (ImportAvails (imp_mods, imp_orphs))
 import GHC.Unit.State (lookupPackageName)
-import GHC.Unit.Types (Module, ghcInternalUnit, mkModule, moduleUnit, toUnitId, unitIdString)
+import GHC.Unit.Types (Module, ghcInternalUnit, moduleUnit, toUnitId, unitIdString)
 import Infector.Ghc.Switch (switchPosition)
 import Infector.Ghc.Syntax (constructorArm, integerLiteral)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, PeerProof), RuleScope (RuleScope), provesPair)
 import Infector.Protocol.MutantIdentity (MutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
-import Language.Haskell.Syntax.Module.Name (mkModuleName)
 
 -- | Exclude compiler observers and modules that can supply nonstandard rewrite rules.
 proofEnvironment :: DynFlags -> HscEnv -> TcGblEnv -> Bool
@@ -255,14 +254,13 @@ projectInteger aliases guards active = argument
         , let name = varName (unLoc binder)
         , Just dictionary <- resolve Set.empty (varName evidence)
         , (nameModule_maybe name == Just gHC_INTERNAL_NUM && standard gHC_INTERNAL_NUM "$fNumInteger" dictionary)
-            || (nameModule_maybe name == Just gHC_CLASSES && standard integerModule "$fOrdInteger" dictionary) =
+            || (nameModule_maybe name == Just gHC_CLASSES && standard gHC_INTERNAL_NUM_INTEGER "$fOrdInteger" dictionary) =
             Just name
     method _ = Nothing
     resolve visited name
         | name `Set.member` visited = Nothing
         | Just next <- Map.lookup name aliases = resolve (Set.insert name visited) next
         | otherwise = Just name
-    integerModule = mkModule ghcInternalUnit (mkModuleName "GHC.Internal.Bignum.Integer")
     operators :: [((Module, String), Char)]
     operators = [((gHC_INTERNAL_NUM, "+"), '+'), ((gHC_INTERNAL_NUM, "-"), '-'), ((gHC_CLASSES, "<"), '<'), ((gHC_CLASSES, "<="), 'l'), ((gHC_CLASSES, ">"), '>'), ((gHC_CLASSES, ">="), 'g')]
 
@@ -427,9 +425,9 @@ projectTyped (ScalarEvidence aliases modulus) guards active = argument
     method (XExpr (WrapExpr (WpCompose (WpEvApp (EvExpr (Var ev))) (WpTyApp ty)) (HsVar _ binder))) = do
         let name = varName (unLoc binder)
             string = occNameString (getOccName name)
-            integerModule = mkModule ghcInternalUnit (mkModuleName "GHC.Internal.Bignum.Integer")
         (cls, symbol) <- lookup string [("<", ("Ord", '<')), ("<=", ("Ord", 'l')), (">", ("Ord", '>')), (">=", ("Ord", 'g')), ("==", ("Eq", '=')), ("/=", ("Eq", '/')), ("compare", ("Ord", 'c')), ("+", ("Num", '+')), ("-", ("Num", '-'))]
-        (instanceType, defining) <- lookup True [(eqType ty t, (n, m)) | (t, n, m) <- [(integerTy, "Integer", integerModule), (intTy, "Int", gHC_CLASSES), (wordTy, "Word", gHC_CLASSES), (charTy, "Char", gHC_CLASSES)]]
+        -- GHC names the module that defines the instances of Integer, which GHC 9.12 compiles in ghc-bignum and GHC 9.14 in ghc-internal.
+        (instanceType, defining) <- lookup True [(eqType ty t, (n, m)) | (t, n, m) <- [(integerTy, "Integer", gHC_INTERNAL_NUM_INTEGER), (intTy, "Int", gHC_CLASSES), (wordTy, "Word", gHC_CLASSES), (charTy, "Char", gHC_CLASSES)]]
         let arithmetic = cls == "Num"
         guard (not arithmetic || eqType ty integerTy)
         guard (standard (if arithmetic then gHC_INTERNAL_NUM else gHC_CLASSES) string name)

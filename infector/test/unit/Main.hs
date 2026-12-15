@@ -38,11 +38,12 @@ import SourceTextTests (sourceTextTests)
 import SuiteRunTests (suiteRunTests)
 import SuiteSetupTests (suiteSetupTests)
 import Test.Tasty (adjustOption, defaultMain, testGroup)
+import ToolchainTests (toolchainTests)
 import WorkspaceTests (workspaceTests)
 
 main :: IO ()
 main =
     defaultMain . adjustOption fixedSeed $
-        testGroup "infector" [publicProtocol, manifestFileTests, buildPlanTests, mutableSourcesTests, cabalInvocationTests, resultTests, exitStatusTests, reportTests, reportProperties, captureProtocolTests, environmentCaptureTests, environmentCaptureProperties, captureFileTests, captureWrapperTests, commandLineTests, suiteRunTests, campaignFailureTests, campaignTests, suiteSetupTests, campaignMutantsTests, baselineReachTests, campaignReportTests, workspaceTests, mutantPhaseTests, pipelineTests, inertTextTests, campaignProgramTests, campaignScenarioTests, campaignProperties]
+        testGroup "infector" [publicProtocol, manifestFileTests, buildPlanTests, mutableSourcesTests, cabalInvocationTests, resultTests, exitStatusTests, reportTests, reportProperties, captureProtocolTests, environmentCaptureTests, environmentCaptureProperties, captureFileTests, captureWrapperTests, commandLineTests, suiteRunTests, campaignFailureTests, campaignTests, suiteSetupTests, campaignMutantsTests, baselineReachTests, campaignReportTests, workspaceTests, mutantPhaseTests, pipelineTests, inertTextTests, campaignProgramTests, campaignScenarioTests, campaignProperties, toolchainTests]
   where
     publicProtocol = testGroup "public protocol" [digestTests, fingerprintDigestTests, mutantIdentityTests, relativeSourcePathTests, sessionTests, manifestTests, reasonCodeTests, sourceTextTests]

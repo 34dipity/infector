@@ -622,13 +622,13 @@ cabalFailures = do
     results <- traverse (\(change, _) -> campaign (change (layoutWorld values)) arguments) cases
     map fst results @?= [stopped failure | (_, failure) <- cases]
 
--- | The model world's cabal reports GHC 9.12.4 with cabal-install 3.18.2.0, which only an explicit plugin can serve.
+-- | The model world's cabal reports GHC 9.10.3 with cabal-install 3.18.2.0, which only an explicit plugin can serve.
 unservedToolchain :: Assertion
 unservedToolchain = do
     values <- either assertFailure pure fixture
     (outcome, world) <- campaign (layoutWorld values) ["run", "--report", "json=/work/report.json"]
     (outcomeExit outcome, ranCabal world)
-        @?= ( (["infector: can't load the compiler plugin: the bundled plugin requires ghc-9.14.1 with cabal-install 3.16.1.0 or ghc-9.14.2 with cabal-install 3.18.2.0, but the campaign found ghc-9.12.4 with cabal-install 3.18.2.0"], BuildFailed)
+        @?= ( (["infector: can't load the compiler plugin: the bundled plugin requires GHC 9.12 or 9.14 with cabal-install 3.16 (3.16.1.0 or later) or 3.18, but the campaign found ghc-9.10.3 with cabal-install 3.18.2.0"], BuildFailed)
             , False
             )
 

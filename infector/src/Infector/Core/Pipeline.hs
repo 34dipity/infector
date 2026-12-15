@@ -76,10 +76,8 @@ import Infector.Core.CampaignFailure (
         UnusableRandomBytes,
         UnwritableFile
     ),
-    Toolchain (toolchainCompiler),
     campaignExitStatus,
     renderCampaignFailure,
-    servedToolchains,
  )
 import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
 import Infector.Core.CaptureProtocol (CabalEnvironmentFailure (SnapshotWithoutVariables), Salt, Snapshot, cabalEnvironment, saltFromBytes)
@@ -90,6 +88,7 @@ import Infector.Core.ExitStatus (ExitStatus (GatePassed, InfrastructureError, Us
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Result (MutantStatus, Summary)
+import Infector.Core.Toolchain (Toolchain (toolchainCompiler), servedToolchains, servesToolchain)
 import Infector.Core.Workspace (buildDirectory, projectPath, reportPath, sessionFilePath)
 import Infector.Protocol.Digest (Digest, parseDigest)
 import Infector.Protocol.Manifest (Manifest, MutantRecord)
@@ -238,7 +237,7 @@ A served toolchain without a tag fails with @PluginProvisionFailed@, since the t
 -}
 bundledPluginAbi :: ProjectCompiler -> Either CampaignFailure Text
 bundledPluginAbi (ProjectCompiler _ toolchain abi)
-    | toolchain `notElem` servedToolchains = Left (UnservedToolchain toolchain)
+    | not (servesToolchain servedToolchains toolchain) = Left (UnservedToolchain toolchain)
     | otherwise = maybe (Left (PluginProvisionFailed ("cabal path reported no binary interface tag for " <> toolchainCompiler toolchain))) Right abi
 
 {- | The bytes of the file at this path, as the request for them answered.
