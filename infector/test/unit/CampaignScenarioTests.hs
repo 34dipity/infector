@@ -7,25 +7,31 @@ module CampaignScenarioTests (campaignScenarioTests) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink, Unreadable),
-    Event (DrewRandom, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, RemovedRuns, ResolvedPath, Wrote, WroteProgress),
+    Event (Appended, DrewRandom, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, RemovedRuns, RemovedTemporary, ResolvedPath, Wrote, WroteDurably, WroteProgress),
     RunView (viewEnvironment, viewExecutable),
     SuiteAct (SuiteAct),
-    World (worldCabal, worldClock, worldDeadlines, worldEntries, worldEnvironment, worldLog, worldRandom, worldRoot, worldSuites, worldUnwritable),
-    WorldCabal (cabalCaptureExtras, cabalEnding, cabalOutputs, cabalRemoved, cabalSession, cabalSuites),
+    World (worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldEntries, worldEnvironment, worldLog, worldRandom, worldRoot, worldSuites, worldUnwritable),
+    WorldCabal (cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalRemoved, cabalSession, cabalSuites),
     cabalSpelling,
     interpret,
+    interruptAfter,
+    requestCount,
     (</>),
  )
+import Control.Exception (ErrorCall (ErrorCall), evaluate, try)
 import Control.Monad (void)
 import Data.ByteString qualified as ByteString
 import Data.Either (fromLeft, fromRight)
+import Data.Foldable (for_)
 import Data.List (isInfixOf, isPrefixOf, sort, sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
+import Data.Word (Word8)
 import Infector.Core.BuildPlan (UnitId (UnitId), decodeBuildPlan)
 import Infector.Core.CabalInvocation (CabalTestRequest (CabalTestRequest), cabalTestArguments, cabalTestCommands)
 import Infector.Core.Campaign (packageShape)
@@ -61,7 +67,7 @@ import Infector.Core.CampaignFailure (
         UnwritableFile
     ),
  )
-import Infector.Core.CampaignProgram (Program, Step (DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request)
+import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (UsageError (EmptyValue, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
@@ -69,12 +75,22 @@ import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, UndetectedMutants))
 import Infector.Core.Pipeline (RunOutcome (CampaignCompleted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
-import Infector.Core.Result (MutantStatus (Killed, NotActivated, Survived))
+import Infector.Core.Result (MutantStatus (Killed, NotActivated, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
 import Infector.Core.RunCampaign (runCampaign)
 import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
-import Infector.Core.Workspace (BaselineOutputPaths (BaselineOutputPaths), baselineOutputPaths, gitignoreContent, runsDirectory)
-import Infector.Protocol.Digest (renderDigest)
-import Infector.Protocol.Manifest (Manifest (manifestOutcome, manifestSession), ModuleOutcome (InternalError), encodeManifest)
+import Infector.Core.Workspace (
+    BaselineOutputPaths (BaselineOutputPaths),
+    JournalLine (JournalEntry),
+    JournalRecord (recordExecutable, recordMutant, recordNumber, recordObservation, recordRun, recordSuite),
+    baselineOutputPaths,
+    decodeJournal,
+    gitignoreContent,
+    journalPath,
+    runDirectory,
+    runsDirectory,
+ )
+import Infector.Protocol.Digest (digestOf, renderDigest)
+import Infector.Protocol.Manifest (Manifest (manifestOutcome, manifestPlugin, manifestSession), ModuleOutcome (InternalError), PluginIdentity (PluginIdentity), encodeManifest)
 import Infector.Protocol.MutantIdentity (MutantId, parseSourcePath, renderMutantId)
 import Infector.Protocol.Path (parseAbsolutePath)
 import Infector.Protocol.Session (
@@ -123,6 +139,8 @@ campaignScenarioTests =
             , testCase "refuses a suite run with other arguments or another working directory than its capture" mismatchedRun
             , testCase "removes no entry for a run without one, and refuses a runs directory that doesn't exist" removalWithoutEntry
             , testCase "walks a link to a directory through its target and follows no link below it" linkedWalk
+            , testCase "appends to a file and creates a missing one, answers false for a directory and an unwritable path, and refuses a missing parent" worldAppends
+            , testCase "stops a program after this many requests with the world at that point, and finishes one that makes fewer" worldInterruption
             ]
         , testGroup
             "completed campaigns"
@@ -132,7 +150,7 @@ campaignScenarioTests =
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
             , testCase "completes an empty selection without any suite launches" noMutant
             , testCase "replays cabal's prepended segment and removed variable in every suite run" replay
-            , testCase "removes the earlier run and keeps the session file's path in a second campaign" secondCampaign
+            , testCase "empties the journal, removes the earlier run, measures every mutant again, and keeps the session file's path in a second campaign with --fresh" freshCampaign
             , testCase "removes an earlier run that is a regular file or a symbolic link, and leaves the link's target" earlierRunsOfAnyKind
             , testCase "writes a report with a relative path below the project root, the working directory" relativeReport
             , testCase "takes the sources of the directories ., ./src, and ../shared by their canonical paths" sourceDirectorySpellings
@@ -152,6 +170,26 @@ campaignScenarioTests =
                     _ -> assertFailure (show outcome)
                 [viewExecutable view | RanSuite view _ _ <- worldLog after] @?= [cabalSpelling root doctestsExecutable]
             , testCase "decides not-activated from a witness in one suite and none in the other, and runs no suite after a kill or outside the reach" twoSuites
+            ]
+        , testGroup
+            "the journal"
+            [ testCase "journals each run of a mutant as one record after its run and before the next run" journalsEachRun
+            , testCase "reuses every record of an unchanged project, runs only the baselines, and keeps the run that the records name" resumedCampaign
+            , testCase "names the inputs that changed, reuses no record, and removes the run that no record names anymore" changedInputs
+            , testCase "names the suite whose executable changed and runs a mutant only in that suite" changedSuite
+            , testCase "measures the requested mutant whatever the journal holds, journals its run, and lets a later campaign take that record" requestedMutant
+            , testCase "takes every record in a campaign that selects the project's only package, since the selection is no input" selectedPackage
+            , testCase "takes a torn last line as absent, skips a line it can't decode, and rewrites the journal with the records it keeps" damagedJournal
+            , testCase "starts another journal after a line when the journal can't be read" unreadableJournal
+            , testCase "ends a campaign whose journal can't be written with the status 5 and the journal's path" unwritableJournal
+            , testCase "runs a mutant again whose record timed out under a shorter deadline than the campaign's" timedOutUnderLongerDeadline
+            , testCase "runs a mutant again whose record took longer than the campaign's deadline" finishedUnderShorterDeadline
+            , testCase "names a suite whose executable can't be read, journals none of its runs, and keeps its records for a later campaign" unreadableSuiteExecutable
+            , testCase "takes no record whose run's entry is a regular file or a symbolic link, and removes the entry at the end" runEntryOfOtherKind
+            , testCase "keeps every record of earlier inputs at any stop of a campaign under other inputs until that campaign has journaled all its runs" stoppedUnderOtherInputs
+            , testCase "digests each executable before it reads the next" digestsOneAtATime
+            , testCase "names exactly the inputs that one change reaches, and reuses no record after it" eachInputAlone
+            , testCase "ends a campaign whose journal fills up with the status 5, and the next campaign cuts off the incomplete line and takes the complete record" fullDisk
             ]
         , testGroup
             "progress"
@@ -227,6 +265,7 @@ changedNothing world = null [() | event <- worldLog world, changes event]
         MadeNewDirectory _ _ -> True
         RemovedRuns _ _ -> True
         Wrote{} -> True
+        Appended{} -> True
         RanCabal{} -> True
         RanSuite{} -> True
         _ -> False
@@ -302,6 +341,36 @@ linkedWalk = do
         world = foldr (\(path, entry) -> withEntry path (Just entry)) (layoutWorld values) entries
     walked <- either assertFailure (pure . fst) (interpret world (request (RegularFilesBelow "/work/link" id)))
     sort walked @?= ["/work/link/a.json", "/work/link/sub/b.json"]
+
+-- | Two appends to a missing file, one to a directory, and one to an unwritable path, and then one below a missing directory.
+worldAppends :: Assertion
+worldAppends = do
+    values <- either assertFailure pure fixture
+    let journal = root </> "journal.jsonl"
+        appends :: [(FilePath, ByteString.ByteString)]
+        appends = [(journal, "first\n"), (journal, "second\n"), (root </> "src", "third\n"), ("/work/unwritable", "fourth\n")]
+        world = (layoutWorld values){worldUnwritable = Set.singleton "/work/unwritable"}
+    (answers, after) <- either assertFailure pure (interpret world (traverse (\(path, bytes) -> request (AppendDurably path bytes id)) appends))
+    (answers, [Map.lookup path (worldEntries after) | path <- [journal, root </> "src", "/work/unwritable"]])
+        @?= ([True, True, False, False], [Just (RegularFile "first\nsecond\n"), Just Directory, Nothing])
+    reverse (worldLog after) @?= zipWith (\(path, bytes) answered -> Appended path bytes answered) appends answers
+    assertRefused "append to" (interpret world (void (request (AppendDurably (root </> "missing" </> "journal.jsonl") "first\n" id))))
+
+-- | A program of three appends, stopped after none, two, and three of them, and one of four that finishes.
+worldInterruption :: Assertion
+worldInterruption = do
+    values <- either assertFailure pure fixture
+    let journal = root </> "journal.jsonl"
+        program :: Program [Bool]
+        program = traverse (\bytes -> request (AppendDurably journal bytes id)) ["first\n", "second\n", "third\n"]
+        stopped' count = either assertFailure pure (interruptAfter count (layoutWorld values) program)
+        bytesAt world = Map.lookup journal (worldEntries world)
+    (none, afterNone) <- stopped' 0
+    (two, afterTwo) <- stopped' 2
+    (three, afterThree) <- stopped' 3
+    (four, afterFour) <- stopped' 4
+    [(fmap length none, bytesAt afterNone), (fmap length two, bytesAt afterTwo), (fmap length three, bytesAt afterThree), (fmap length four, bytesAt afterFour)]
+        @?= [(Nothing, Nothing), (Nothing, Just (RegularFile "first\nsecond\n")), (Just 3, Just (RegularFile "first\nsecond\nthird\n")), (Just 3, Just (RegularFile "first\nsecond\nthird\n"))]
 
 unknownRead :: Assertion
 unknownRead = do
@@ -399,20 +468,467 @@ replay = do
       ]
         @?= replicate 5 (True, Nothing, Just (root </> "dist-infector/build/layout-0"))
 
-secondCampaign :: Assertion
-secondCampaign = do
+{- | A second campaign with @--fresh@, which reuses no record of the first.
+It removes the journal's temporary file and empties the journal before anything else changes.
+It then removes the first run, measures every mutant again, and journals each run in its own run.
+-}
+freshCampaign :: Assertion
+freshCampaign = do
     values <- either assertFailure pure fixture
     (first, afterFirst) <- campaign (layoutWorld values) arguments
-    (second, afterSecond) <- campaign afterFirst{worldLog = []} arguments
-    case (first, [path | MadeNewDirectory path True <- worldLog afterSecond]) of
+    (second, afterSecond) <- campaign afterFirst{worldLog = []} (arguments <> ["--fresh"])
+    directory <- case (first, [path | MadeNewDirectory path True <- worldLog afterSecond]) of
         (CampaignCompleted counts messages, [directory]) -> do
             assertBool "the second campaign has its own directory" (directory /= runDirectoryOf values)
             second @?= CampaignCompleted counts (map (Text.replace (Text.pack (runDirectoryOf values)) (Text.pack directory)) messages)
+            pure directory
         _ -> assertFailure "expected a completed campaign and one new run directory"
     let RunId firstRun = fixtureRun values
-    [removal | removal@RemovedRuns{} <- worldLog afterSecond] @?= [RemovedRuns (runsDirectory root) [Text.unpack (renderDigest firstRun)]]
+    journalEvents afterSecond
+        @?= [RemovedTemporary (journalPath root), WroteDurably (journalPath root) "" True, RemovedRuns (runsDirectory root) [Text.unpack (renderDigest firstRun)]]
+            <> [Appended (journalPath root) line True | line <- appendedLines afterSecond]
     [path | Wrote path _ _ <- worldLog afterSecond, path == sessionFile values] @?= [sessionFile values]
     Map.member (runDirectoryOf values) (worldEntries afterSecond) @?= False
+    length [() | RanSuite{} <- worldLog afterSecond] @?= 5
+    [runDirectory root (recordRun record) | JournalEntry record <- journalOf afterSecond] @?= replicate 3 directory
+
+-- | The requests that change the journal, its temporary file, or the runs directory, in their order.
+journalEvents :: World -> [Event]
+journalEvents world = reverse (filter changesJournal (worldLog world))
+  where
+    changesJournal :: Event -> Bool
+    changesJournal event = case event of
+        WroteDurably{} -> True
+        RemovedTemporary{} -> True
+        Appended{} -> True
+        RemovedRuns{} -> True
+        _ -> False
+
+-- | The bytes of the appends that worked, in their order.
+appendedLines :: World -> [ByteString.ByteString]
+appendedLines world = [bytes | Appended _ bytes True <- reverse (worldLog world)]
+
+-- | The lines of the world's journal, or none without a journal.
+journalOf :: World -> [JournalLine]
+journalOf world = case Map.lookup (journalPath root) (worldEntries world) of
+    Just (RegularFile bytes) -> decodeJournal bytes
+    _ -> []
+
+-- | The world after a campaign, with its log emptied and one salt of 16 bytes from this byte on for the next campaign.
+nextCampaign :: Word8 -> World -> World
+nextCampaign first world = world{worldLog = [], worldRandom = [ByteString.pack [first .. first + 15]]}
+
+-- | The paths after @Test stdout: @ and @Test stderr: @ in a campaign's lines.
+namedOutputs :: RunOutcome -> [FilePath]
+namedOutputs outcome = [Text.unpack path | line <- fst (outcomeExit outcome), prefix <- ["Test stdout: ", "Test stderr: "], Just path <- [Text.stripPrefix prefix line]]
+
+-- | The mutants that a campaign ran, by the order of the runs, each with its suite.
+mutantRuns :: World -> [(Text, String)]
+mutantRuns world = [(suiteOf (viewExecutable view), active) | RanSuite view _ _ <- reverse (worldLog world), Just active <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
+
+{- | The first campaign of the default project journals each run of a mutant as one record, appended after the run's observation and before the next run.
+Each record names its mutant, its suite, the digest of the suite's executable, the campaign's run, the suite's number, and the observation.
+-}
+journalsEachRun :: Assertion
+journalsEachRun = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    (_, world) <- campaign (layoutWorld values) arguments
+    let measured = sortOn fst [(killed, RunObservation Failed Witnessed), (survived, RunObservation Passed Witnessed), (notActivated, RunObservation Passed Unwitnessed)]
+        records = [record | JournalEntry record <- journalOf world]
+    concatMap shown (reverse (worldLog world)) @?= ["baseline", "baseline"] <> concat [[digits mutant, journalPath root] | (mutant, _) <- measured]
+    length records @?= length (journalOf world)
+    [(recordMutant record, recordSuite record, recordExecutable record, recordRun record, recordNumber record, recordObservation record) | record <- records]
+        @?= [(mutant, suiteId, digestOf "suite executable\n", fixtureRun values, 1, observation) | (mutant, observation) <- measured]
+    Map.lookup (journalPath root) (worldEntries world) @?= Just (RegularFile (ByteString.concat [bytes | Appended _ bytes True <- reverse (worldLog world)]))
+  where
+    shown :: Event -> [String]
+    shown event = case event of
+        RanSuite view _ _ -> [fromMaybe "baseline" (lookup "INFECTOR_ACTIVE" (viewEnvironment view))]
+        Appended path _ _ -> [path]
+        _ -> []
+
+{- | A second campaign of the unchanged project, which runs both baselines and reuses every record of the first.
+It runs no mutant, removes only an earlier run that no record names, leaves the journal's bytes unchanged, and ends exactly as the first, its lines included.
+Every output file that its lines name still exists.
+-}
+resumedCampaign :: Assertion
+resumedCampaign = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    (second, afterSecond) <- campaign (withEntry (runsDirectory root </> "aaaaaaaaaaaaaaaa") (Just Directory) (nextCampaign 17 afterFirst)) arguments
+    second @?= first
+    assertBool "expected the not-activated mutant's output files among the lines" (not (null (namedOutputs second)))
+    [path | path <- namedOutputs second, not (Map.member path (worldEntries afterSecond))] @?= []
+    (mutantRuns afterSecond, length [() | RanSuite{} <- worldLog afterSecond]) @?= ([], 2)
+    [names | RemovedRuns _ names <- worldLog afterSecond] @?= [["aaaaaaaaaaaaaaaa"]]
+    [path | Wrote path _ _ <- worldLog afterSecond, path == journalPath root] @?= []
+    [() | Appended{} <- worldLog afterSecond] @?= []
+    Map.lookup "/work/report.json" (worldEntries afterSecond) @?= Just (expectedReportEntry values)
+    -- The plan of the first campaign makes the second one ask cabal for its dry run first.
+    progressLog afterSecond
+        @?= [ "cabal"
+            , "cabal"
+            , "infector: checking the build's mutants"
+            , "infector: running 1 suite twice without a mutation"
+            , "run layout:test:layout-test"
+            , "run layout:test:layout-test"
+            , "infector: baseline layout:test:layout-test 0.0 s, deadline 5.0 s"
+            , "infector: 4 mutants selected: 3 to measure, 1 not-reached"
+            , "infector: the journal decides 3 of the 3 mutants to measure"
+            ]
+  where
+    expectedReportEntry :: Fixture -> Entry
+    expectedReportEntry values = RegularFile (expectedReport values)
+
+{- | A second campaign after another tool and another value that cabal adds, which reuses no record.
+One line names both inputs, and the journal keeps the first campaign's records until the second has appended its own.
+After its last run, the campaign writes the journal with only its own records, and then it removes the first run, which no record names anymore.
+-}
+changedInputs :: Assertion
+changedInputs = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    let changed = withCabal (\cabal -> cabal{cabalAdded = ("HASKELL_DIST_DIR", root </> "dist-infector/build/layout-1")}) (withEntry "/work/bin/infector" (Just (RegularFile "another infector\n")) (nextCampaign 17 afterFirst))
+    (second, afterSecond) <- campaign changed arguments
+    summaryLine second @?= summaryLine first
+    [Text.take 15 line | line <- progressLog afterSecond, any (`Text.isPrefixOf` line) ["infector: these", "infector: the journal", "infector: ["]]
+        @?= ["infector: these", "infector: [1/3]", "infector: [2/3]", "infector: [3/3]"]
+    [line | line <- progressLog afterSecond, "infector: these" `Text.isPrefixOf` line] @?= ["infector: these inputs changed since the journal: tool, environment"]
+    length (mutantRuns afterSecond) @?= 3
+    let RunId firstRun = fixtureRun values
+        appended = appendedLines afterSecond
+    length appended @?= 3
+    journalEvents afterSecond
+        @?= [RemovedTemporary (journalPath root)]
+            <> [Appended (journalPath root) line True | line <- appended]
+            <> [WroteDurably (journalPath root) (ByteString.concat appended) True, RemovedRuns (runsDirectory root) [Text.unpack (renderDigest firstRun)]]
+    let directories = [directory | MadeNewDirectory directory True <- worldLog afterSecond]
+    [runDirectory root (recordRun record) | JournalEntry record <- journalOf afterSecond] @?= concat (replicate 3 directories)
+
+{- | Each second campaign changes the executable, the compiler's @abi-tag@, a variable that cabal adds, a mutable source without mutants, or the plugin build.
+The compiler cases change or remove only the tag while the project uses an explicit plugin registration.
+Each reuses no record, runs every mutant again, and ends as the first, and its one line names the inputs that the change reaches.
+A manifest records its source's hash and the plugin that wrote it, so the lines of the edit and of the plugin name the manifests too.
+-}
+eachInputAlone :: Assertion
+eachInputAlone = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    let edited = otherSource <> "-- edited\n"
+        otherPlugin manifest = encodeManifest manifest{manifestPlugin = PluginIdentity "0" (digestOf "another plugin build")}
+        changes :: [(World -> World, Text)]
+        changes =
+            [ (withEntry "/work/bin/infector" (Just (RegularFile "another infector\n")), "tool")
+            , (withCabal (\cabal -> cabal{cabalAbiTag = Just "ghc-9.8.4-9d84"}), "compiler")
+            , (withCabal (\cabal -> cabal{cabalAbiTag = Nothing}), "compiler")
+            , (withCabal (\cabal -> cabal{cabalAdded = ("HASKELL_DIST_DIR", root </> "dist-infector/build/layout-1")}), "environment")
+            , (withEntry (root </> "src/Other.hs") (Just (RegularFile edited)) . withOutput "build/layout-0/build/Other.infector.json" (Just (RegularFile (encodeManifest (manifestOf values (fixtureOther values) "Other" edited [])))), "manifests, sources")
+            ,
+                ( withOutput "build/layout-0/build/Other.infector.json" (Just (RegularFile (otherPlugin (manifestOf values (fixtureOther values) "Other" otherSource []))))
+                    . withOutput "build/layout-0/build/Layout.infector.json" (Just (RegularFile (otherPlugin (manifestOf values (fixtureLayout values) "Layout" layoutSource (map fst (fixtureRecords values))))))
+                , "plugin, manifests"
+                )
+            ]
+    for_ changes $ \(change, named) -> do
+        (second, afterSecond) <- campaign (change (nextCampaign 17 afterFirst)) arguments
+        (named, snd (outcomeExit second), summaryLine second, length (mutantRuns afterSecond)) @?= (named, snd (outcomeExit first), summaryLine first, 3)
+        [line | line <- progressLog afterSecond, any (`Text.isPrefixOf` line) ["infector: the ", "infector: these"]] @?= ["infector: these inputs changed since the journal: " <> named]
+
+-- | The last line of a campaign, which holds its counts.
+summaryLine :: RunOutcome -> [Text]
+summaryLine outcome = take 1 (reverse (fst (outcomeExit outcome)))
+
+{- | A second campaign of the project of two suites after the executable of @layout:test:layout-doctests@ changed.
+The survived mutant ran only in the other suite, so the journal decides it, and the killed and the not-activated mutant run again in the changed suite alone.
+The records of the unchanged suite still name the first run, which stays.
+-}
+changedSuite :: Assertion
+changedSuite = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    (first, afterFirst) <- campaign (twoSuiteScenario values) arguments
+    (second, afterSecond) <- campaign (withOutput "build/layout-doctests/layout-doctests" (Just (RegularFile "another suite executable\n")) (nextCampaign 17 afterFirst)) arguments
+    snd (outcomeExit second) @?= snd (outcomeExit first)
+    summaryLine second @?= summaryLine first
+    Map.lookup "/work/report.json" (worldEntries afterSecond) @?= Map.lookup "/work/report.json" (worldEntries afterFirst)
+    mutantRuns afterSecond @?= [(doctestsId, digits mutant) | mutant <- sort [killed, notActivated]]
+    [line | line <- progressLog afterSecond, any (`Text.isPrefixOf` line) ["infector: the ", "infector: ["]]
+        @?= ["infector: the journal decides 1 of the 3 mutants to measure", "infector: the executable of 1 suite changed since the journal: layout:test:layout-doctests"]
+            <> ["infector: [" <> position <> "/3] " <> status <> " src/Layout.hs:" <> line <> ":9 " <> renderMutantId mutant <> " " <> time | (position, (mutant, status, line, time)) <- zip ["2", "3"] (sortOn (\(mutant, _, _, _) -> mutant) [(killed, "killed", "3", "0.0 s"), (notActivated, "not-activated", "9", "0.0 s")])]
+    [() | RemovedRuns{} <- worldLog afterSecond] @?= []
+    [path | path <- namedOutputs second, not (Map.member path (worldEntries afterSecond))] @?= []
+    let records = [record | JournalEntry record <- journalOf afterSecond]
+        secondRun = [directory | MadeNewDirectory directory True <- worldLog afterSecond]
+    sort [(recordMutant record, recordSuite record, [runDirectory root (recordRun record)]) | record <- records]
+        @?= sort ([(survived, suiteId, [runDirectoryOf values]), (notActivated, suiteId, [runDirectoryOf values])] <> [(mutant, doctestsId, secondRun) | mutant <- [killed, notActivated]])
+
+{- | A campaign of the survived mutant alone after a full campaign, and then another full campaign.
+The requested mutant runs although the journal holds its record, and the third campaign takes the newer record and runs nothing.
+-}
+requestedMutant :: Assertion
+requestedMutant = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    (_, afterSecond) <- campaign (nextCampaign 17 afterFirst) (arguments <> ["--mutant", digits survived])
+    mutantRuns afterSecond @?= [(suiteId, digits survived)]
+    [line | line <- progressLog afterSecond, "infector: the journal" `Text.isPrefixOf` line] @?= []
+    (third, afterThird) <- campaign (nextCampaign 33 afterSecond) arguments
+    snd (outcomeExit third) @?= snd (outcomeExit first)
+    summaryLine third @?= summaryLine first
+    mutantRuns afterThird @?= []
+    [line | line <- progressLog afterThird, "infector: the journal" `Text.isPrefixOf` line] @?= ["infector: the journal decides 3 of the 3 mutants to measure"]
+    [path | path <- namedOutputs third, not (Map.member path (worldEntries afterThird))] @?= []
+    [() | RemovedRuns{} <- worldLog afterSecond <> worldLog afterThird] @?= []
+    let secondRun = [directory | MadeNewDirectory directory True <- worldLog afterSecond]
+    sort [(recordMutant record, [runDirectory root (recordRun record)]) | JournalEntry record <- journalOf afterThird]
+        @?= sort [(killed, [runDirectoryOf values]), (survived, secondRun), (notActivated, [runDirectoryOf values])]
+
+{- | A campaign with @--mutate-package@ for the project's only package after a full campaign.
+The selection builds the same session, so the journal decides every measured mutant, no line names a changed input, and the campaign runs no mutant.
+-}
+selectedPackage :: Assertion
+selectedPackage = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    (second, afterSecond) <- campaign (nextCampaign 17 afterFirst) (arguments <> ["--mutate-package", "layout"])
+    snd (outcomeExit second) @?= snd (outcomeExit first)
+    summaryLine second @?= summaryLine first
+    mutantRuns afterSecond @?= []
+    [line | line <- progressLog afterSecond, any (`Text.isPrefixOf` line) ["infector: the ", "infector: these", "infector: ["]] @?= ["infector: the journal decides 3 of the 3 mutants to measure"]
+    [() | RemovedRuns{} <- worldLog afterSecond] @?= []
+
+{- | A journal with a line that isn't JSON, a record of another format, and a last line without its line feed, among the first campaign's records.
+Before anything else changes, the campaign cuts off the incomplete last line and keeps every byte before it.
+It reuses every record, and after its measurement it writes the journal again with exactly those records.
+-}
+damagedJournal :: Assertion
+damagedJournal = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    recorded <- case Map.lookup (journalPath root) (worldEntries afterFirst) of
+        Just (RegularFile bytes) -> pure bytes
+        _ -> assertFailure "expected the first campaign's journal"
+    let (firstLine, rest) = ByteString.breakSubstring "\n" recorded
+        complete = firstLine <> "\nnot a record\n{\"format\":2}\n" <> ByteString.drop 1 rest
+    (second, afterSecond) <- campaign (withEntry (journalPath root) (Just (RegularFile (complete <> "{\"format\":1,\"mut"))) (nextCampaign 17 afterFirst)) arguments
+    second @?= first
+    mutantRuns afterSecond @?= []
+    journalEvents afterSecond @?= [RemovedTemporary (journalPath root), WroteDurably (journalPath root) complete True, WroteDurably (journalPath root) recorded True]
+
+{- | A second campaign that can't read its journal, which writes a line, takes none of the journal's records, and leaves the journal and the first run in place.
+The journal refuses the append of the first run's record, so the campaign ends with the status 5 and the journal's path.
+A third campaign with @--fresh@ empties the journal, removes the first run, and measures every mutant again.
+-}
+unreadableJournal :: Assertion
+unreadableJournal = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    (second, afterSecond) <- campaign (withEntry (journalPath root) (Just Unreadable) (nextCampaign 17 afterFirst)) arguments
+    second @?= stopped (UnwritableFile (journalPath root))
+    take 3 (progressLog afterSecond) @?= ["cabal", "infector: can't read the journal " <> Text.pack (journalPath root) <> ", so this campaign takes none of its records", "cabal"]
+    length (mutantRuns afterSecond) @?= 1
+    map withoutBytes (journalEvents afterSecond) @?= [RemovedTemporary (journalPath root), Appended (journalPath root) "" False]
+    (Map.lookup (journalPath root) (worldEntries afterSecond), Map.lookup (runDirectoryOf values) (worldEntries afterSecond)) @?= (Just Unreadable, Just Directory)
+    (third, afterThird) <- campaign (nextCampaign 33 afterSecond) (arguments <> ["--fresh"])
+    summaryLine third @?= summaryLine first
+    let earlier = runDirectoryOf values : [directory | MadeNewDirectory directory True <- worldLog afterSecond]
+    [map (runsDirectory root </>) names | RemovedRuns _ names <- worldLog afterThird] @?= [sort earlier]
+    length (journalRecords afterThird) @?= 3
+  where
+    withoutBytes :: Event -> Event
+    withoutBytes event = case event of
+        Appended path _ appended -> Appended path "" appended
+        _ -> event
+
+{- | A first campaign that can't write its journal, which ends after its first run of a mutant, and a campaign with @--fresh@, which ends before cabal.
+Neither leaves a journal.
+-}
+unwritableJournal :: Assertion
+unwritableJournal = do
+    values <- either assertFailure pure fixture
+    let world = (layoutWorld values){worldUnwritable = Set.singleton (journalPath root)}
+    results <- traverse (campaign world) [arguments, arguments <> ["--fresh"]]
+    [(outcome, length (mutantRuns after), ranCabal after, Map.lookup (journalPath root) (worldEntries after)) | (outcome, after) <- results]
+        @?= [(stopped (UnwritableFile (journalPath root)), 1, True, Nothing), (stopped (UnwritableFile (journalPath root)), 0, False, Nothing)]
+    fst (outcomeExit (stopped (UnwritableFile (journalPath root)))) @?= ["infector: can't write " <> Text.pack (journalPath root)]
+
+{- | A first campaign whose journal can take its first record and half of the second, as a disk that fills up does.
+The second append puts what fits and answers false, so the campaign ends with the status 5 and the journal's path.
+The next campaign cuts off the incomplete line before anything else changes, takes the first record, and runs only the other two mutants.
+-}
+fullDisk :: Assertion
+fullDisk = do
+    values <- either assertFailure pure fixture
+    (first, reference) <- campaign (layoutWorld values) arguments
+    (recorded, torn) <- case appendedLines reference of
+        recorded : torn : _ -> pure (recorded, ByteString.take (ByteString.length torn `div` 2) torn)
+        _ -> assertFailure "expected the records of three runs"
+    (full, afterFull) <- campaign (layoutWorld values){worldCapacity = Map.singleton (journalPath root) (ByteString.length (recorded <> torn))} arguments
+    (full, length (mutantRuns afterFull), Map.lookup (journalPath root) (worldEntries afterFull)) @?= (stopped (UnwritableFile (journalPath root)), 2, Just (RegularFile (recorded <> torn)))
+    (second, afterSecond) <- campaign (nextCampaign 17 afterFull){worldCapacity = Map.empty} arguments
+    (snd (outcomeExit second), summaryLine second) @?= (snd (outcomeExit first), summaryLine first)
+    take 2 (journalEvents afterSecond) @?= [RemovedTemporary (journalPath root), WroteDurably (journalPath root) recorded True]
+    taken <- case decodeJournal recorded of
+        [JournalEntry record] -> pure (digits (recordMutant record))
+        _ -> assertFailure "expected one record in the first line"
+    (length (mutantRuns afterSecond), taken `elem` map snd (mutantRuns afterSecond)) @?= (2, False)
+
+-- | The records of the world's journal, in its order.
+journalRecords :: World -> [JournalRecord]
+journalRecords world = [record | JournalEntry record <- journalOf world]
+
+-- | The report at @/work/report.json@ after a campaign.
+reportOf :: World -> Maybe Entry
+reportOf world = Map.lookup "/work/report.json" (worldEntries world)
+
+-- | Baseline clock readings of 4 and 2 seconds, which give the deadline of 12 seconds.
+longBaselines :: World -> World
+longBaselines world = world{worldClock = map (* 1000000000) [40, 44, 80, 82]}
+
+{- | A first campaign whose baselines give the deadline of 5 seconds, in which the survived mutant's run takes 7 seconds and times out.
+A second campaign whose baselines give the deadline of 12 seconds runs that mutant again, since its record's deadline is shorter, and the run ends before the deadline.
+The second campaign ends as one that measured every mutant under that deadline.
+-}
+timedOutUnderLongerDeadline :: Assertion
+timedOutUnderLongerDeadline = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let slow = (layoutWorld values){worldDurations = Map.singleton (digits survived) 7000000000}
+    (_, afterFirst) <- campaign slow arguments
+    (reference, afterReference) <- campaign (longBaselines slow) arguments
+    assertBool "expected the first campaign's report to differ from that of the longer deadline" (reportOf afterFirst /= reportOf afterReference)
+    (second, afterSecond) <- campaign (longBaselines (nextCampaign 17 afterFirst)) arguments
+    mutantRuns afterSecond @?= [(suiteId, digits survived)]
+    (snd (outcomeExit second), summaryLine second, reportOf afterSecond) @?= (snd (outcomeExit reference), summaryLine reference, reportOf afterReference)
+
+{- | A first campaign whose baselines give the deadline of 12 seconds, in which the survived mutant's run takes 7 seconds and ends before the deadline.
+A second campaign whose baselines give the deadline of 5 seconds runs that mutant again, since its record's time exceeds that deadline, and the run times out.
+The second campaign ends as one that measured every mutant under that deadline.
+-}
+finishedUnderShorterDeadline :: Assertion
+finishedUnderShorterDeadline = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let slow = (layoutWorld values){worldDurations = Map.singleton (digits survived) 7000000000}
+    (_, afterFirst) <- campaign (longBaselines slow) arguments
+    (reference, afterReference) <- campaign slow arguments
+    assertBool "expected the first campaign's report to differ from that of the shorter deadline" (reportOf afterFirst /= reportOf afterReference)
+    (second, afterSecond) <- campaign (nextCampaign 17 afterFirst) arguments
+    mutantRuns afterSecond @?= [(suiteId, digits survived)]
+    (snd (outcomeExit second), summaryLine second, reportOf afterSecond) @?= (snd (outcomeExit reference), summaryLine reference, reportOf afterReference)
+
+{- | Three campaigns of the project of two suites, where the second can't read the executable of @layout:test:layout-doctests@.
+The second campaign's line names that suite as one whose executable the campaign can't read.
+That campaign runs the suite's mutants again without a record of their runs.
+It keeps the first campaign's records of that suite.
+The third campaign reads the executable again, so it takes every record and runs no mutant.
+-}
+unreadableSuiteExecutable :: Assertion
+unreadableSuiteExecutable = do
+    values <- either assertFailure pure fixture
+    (killed, _, _, notActivated) <- mutantIds values
+    let doctests :: FilePath
+        doctests = "build/layout-doctests/layout-doctests"
+    (first, afterFirst) <- campaign (twoSuiteScenario values) arguments
+    (second, afterSecond) <- campaign (withOutput doctests (Just Unreadable) (nextCampaign 17 afterFirst)) arguments
+    [line | line <- progressLog afterSecond, "infector: the " `Text.isPrefixOf` line]
+        @?= ["infector: the journal decides 1 of the 3 mutants to measure", "infector: the executable of 1 suite changed since the journal or can't be read: layout:test:layout-doctests (can't be read)"]
+    mutantRuns afterSecond @?= [(doctestsId, digits mutant) | mutant <- sort [killed, notActivated]]
+    [() | Appended{} <- worldLog afterSecond] @?= []
+    (snd (outcomeExit second), summaryLine second, reportOf afterSecond) @?= (snd (outcomeExit first), summaryLine first, reportOf afterFirst)
+    (third, afterThird) <- campaign (withOutput doctests (Just (RegularFile "suite executable\n")) (nextCampaign 33 afterSecond)) arguments
+    mutantRuns afterThird @?= []
+    [line | line <- progressLog afterThird, "infector: the " `Text.isPrefixOf` line] @?= ["infector: the journal decides 3 of the 3 mutants to measure"]
+    (snd (outcomeExit third), summaryLine third, reportOf afterThird) @?= (snd (outcomeExit first), summaryLine first, reportOf afterFirst)
+
+{- | A second campaign after the first run's entry in the runs directory became a regular file.
+Another second campaign after the entry became a symbolic link to a directory with the run's files.
+Neither entry counts as the run, so each campaign takes no record, measures every mutant again, and every output file that its lines name exists.
+At its end, the campaign drops the records that name the entry and removes the entry, a link without its target.
+-}
+runEntryOfOtherKind :: Assertion
+runEntryOfOtherKind = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    let run = runDirectoryOf values
+        kept = "/work/kept" :: FilePath
+        below = [(path, entry) | (path, entry) <- Map.toList (worldEntries afterFirst), (run <> "/") `isPrefixOf` path]
+        withoutRun world = world{worldEntries = Map.filterWithKey (\path _ -> path /= run && not ((run <> "/") `isPrefixOf` path)) (worldEntries world)}
+        asFile = withEntry run (Just (RegularFile "run\n")) . withoutRun
+        asLink world = foldr (\(path, entry) -> withEntry (kept <> drop (length run) path) (Just entry)) (withEntry kept (Just Directory) (withEntry run (Just (SymbolicLink kept)) (withoutRun world))) below
+    for_ [("a regular file", asFile), ("a symbolic link", asLink)] $ \(kind, change) -> do
+        (second, afterSecond) <- campaign (change (nextCampaign 17 afterFirst)) arguments
+        let secondRun = [directory | MadeNewDirectory directory True <- worldLog afterSecond]
+        assertBool ("expected a named output file after " <> kind) (not (null (namedOutputs second)))
+        (kind, length (mutantRuns afterSecond), [path | path <- namedOutputs second, Map.notMember path (worldEntries afterSecond)]) @?= (kind, 3, [])
+        (summaryLine second, reportOf afterSecond) @?= (summaryLine first, reportOf afterFirst)
+        (kind, Map.lookup run (worldEntries afterSecond), [runDirectory root (recordRun record) | record <- journalRecords afterSecond]) @?= (kind, Nothing, concat (replicate 3 secondRun))
+    (_, afterLinked) <- campaign (asLink (nextCampaign 17 afterFirst)) arguments
+    [path | (path, _) <- below, Map.notMember (kept <> drop (length run) path) (worldEntries afterLinked)] @?= []
+
+{- | A first campaign, and then a campaign after a change of the infector executable, as a temporary edit makes, stopped after each of its requests.
+The stopped campaign starts once from the first campaign's journal and once from that journal with a torn last line, which it cuts off before its first run.
+At every stop, every record in the journal names a run that's a directory.
+Until the stopped campaign has journaled all its runs, every record of the first campaign stays, and a campaign with the first executable takes them all and runs no mutant.
+-}
+stoppedUnderOtherInputs :: Assertion
+stoppedUnderOtherInputs = do
+    values <- either assertFailure pure fixture
+    (first, afterFirst) <- campaign (layoutWorld values) arguments
+    recorded <- case Map.lookup (journalPath root) (worldEntries afterFirst) of
+        Just (RegularFile bytes) -> pure bytes
+        _ -> assertFailure "expected the first campaign's journal"
+    let earlier = journalRecords afterFirst
+        program = runCampaign ':' arguments
+        journals :: [(String, ByteString.ByteString)]
+        journals = [("whole", recorded), ("torn", recorded <> "{\"format\":1,\"mut")]
+    for_ journals $ \(journal, bytes) -> do
+        let edited = withEntry (journalPath root) (Just (RegularFile bytes)) (withEntry "/work/bin/infector" (Just (RegularFile "edited infector\n")) (nextCampaign 17 afterFirst))
+        total <- either assertFailure pure (requestCount edited program)
+        (_, unstopped) <- either assertFailure pure (interruptAfter total edited program)
+        (journal, take 2 (journalEvents unstopped)) @?= (journal, take 2 (RemovedTemporary (journalPath root) : [WroteDurably (journalPath root) recorded True | journal == "torn"] <> [event | event@Appended{} <- journalEvents unstopped]))
+        for_ [0 .. total] $ \stop -> do
+            (_, halted) <- either assertFailure pure (interruptAfter stop edited program)
+            let records = journalRecords halted
+                appended = length [() | Appended _ _ True <- worldLog halted]
+            (journal, stop, [runDirectory root (recordRun record) | record <- records, Map.lookup (runDirectory root (recordRun record)) (worldEntries halted) /= Just Directory]) @?= (journal, stop, [])
+            if all (`elem` records) earlier
+                then do
+                    (resumed, afterResumed) <- campaign (withEntry "/work/bin/infector" (Just (RegularFile "infector executable\n")) (nextCampaign 33 halted)) arguments
+                    (journal, stop, mutantRuns afterResumed, summaryLine resumed, reportOf afterResumed) @?= (journal, stop, [], summaryLine first, reportOf afterFirst)
+                else (journal, stop, appended) @?= (journal, stop, 3)
+
+{- | The project of two suites with poisoned bytes for the infector executable or for the first suite's executable.
+The program digests each executable at once after its read, so the poison ends the program before it asks for the next executable's bytes.
+A program that kept the bytes of every executable until it digested them all would ask for the second suite's executable first.
+-}
+digestsOneAtATime :: Assertion
+digestsOneAtATime = do
+    values <- either assertFailure pure fixture
+    let poisoned :: Entry
+        poisoned = RegularFile (error "digested")
+        cases :: [(String, World -> World, [FilePath])]
+        cases =
+            [ ("the infector executable", withEntry "/work/bin/infector" (Just poisoned), [cabalSpelling root doctestsExecutable, doctestsExecutable])
+            , ("the first suite's executable", withOutput "build/layout-doctests/layout-doctests" (Just poisoned), [cabalSpelling root suiteExecutable, suiteExecutable])
+            ]
+    for_ cases $ \(what, poison, nextReads) -> do
+        let world = poison (twoSuiteScenario values)
+            stepFrom :: Int -> IO ()
+            stepFrom stop = do
+                result <- try (evaluate (interruptAfter stop world (runCampaign ':' arguments)))
+                case result of
+                    Left (ErrorCall message)
+                        | message == "digested" -> pure ()
+                        | otherwise -> assertFailure message
+                    Right (Left refusal) -> assertFailure refusal
+                    Right (Right (finished, halted))
+                        | not (null [() | ReadBytes path <- worldLog halted, path `elem` nextReads]) -> assertFailure ("the program read the next executable before it digested " <> what)
+                        | isJust finished -> assertFailure ("the program finished without digesting " <> what)
+                        | otherwise -> stepFrom (stop + 1)
+        stepFrom 0
 
 {- | An earlier run that's a regular file, and one that's a symbolic link to a directory with a file below it.
 The campaign removes both entries and leaves the link's target with everything below it.
@@ -604,7 +1120,7 @@ progressLog world = concatMap shown (reverse (worldLog world))
         _ -> []
 
 {- | The default project with clock readings, whose baselines take 4 and 2 seconds.
-Each measured mutant reads the clock before its first run and at its decision.
+Each measured mutant reads the clock before and after its run and at its decision, and its time runs from the first reading to the last.
 Their times are thus 0.25, 1.04, and 15.05 seconds in the ascending order of their ids.
 -}
 measuredProgress :: Assertion
@@ -612,7 +1128,7 @@ measuredProgress = do
     values <- either assertFailure pure fixture
     (killed, survived, _, notActivated) <- mutantIds values
     let readings :: [Integer]
-        readings = map (* 1000000000) [40, 44, 80, 82] <> [100000000000, 100250000000, 200000000000, 201040000000, 300000000000, 315050000000]
+        readings = map (* 1000000000) [40, 44, 80, 82] <> [100000000000, 100200000000, 100250000000, 200000000000, 201000000000, 201040000000, 300000000000, 311000000000, 315050000000]
         measured :: [(MutantId, Text, Text)]
         measured = sortOn (\(mutant, _, _) -> mutant) [(killed, "killed", "3"), (survived, "survived", "5"), (notActivated, "not-activated", "9")]
     (outcome, world) <- campaign (layoutWorld values){worldClock = readings} arguments

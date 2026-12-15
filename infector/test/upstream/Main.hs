@@ -1,11 +1,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Exercise the built command against pinned public source trees.
+-- | Run the built command on pinned public source trees.
 module Main (main) where
 
 import Control.Exception (bracket, bracket_, mask, onException)
 import Control.Monad (forM_, unless, void, when)
 import Data.ByteString qualified as Bytes
+import Data.Kind (Type)
 import Data.List (elemIndex, intercalate, isInfixOf, isPrefixOf, sort)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -166,8 +167,8 @@ checkParsec root infector project = do
             tab = replay project infector [] path identifier 119 63 "`mod`" "`div`"
             wrong :: String
             wrong = "tab columns: [9,10,16,16]"
-        (_, before, baseline) <- tab NotReached Nothing
-        let suites = sort (map suiteId (reportSuites baseline))
+        (_, before, baseline@(RunReport _ report)) <- tab NotReached Nothing
+        let suites = sort (map suiteId (reportSuites report))
         unless (suites == sort ["parsec:test:" <> Text.pack name | name <- publicSuites]) (fail ("expected the four public Parsec suites, found " <> show suites))
         compareBaseline project baseline public [passing]
         comparePatch project path identifier before "all" ExitSuccess passedPublic
@@ -188,10 +189,10 @@ checkContainers root infector project = do
         rank = ["lookupIndex:", "expected: 1", "but got: -1"]
         checkCache stage = do
             putStrLn ("Checking the " <> stage <> " instrumented build")
-            (_, output, report) <- replay project infector ["--mutate-package", "containers"] path identifier 1523 25 "+" "-" Killed (Just suite)
+            (_, output, result@(RunReport _ report)) <- replay project infector ["--mutate-package", "containers"] path identifier 1523 25 "+" "-" Killed (Just suite)
             unless (length (reportSuites report) == 15 && all (isPrefixOf "containers/src/" . reportedPath) (reportFiles report)) (fail "unexpected suite or package scope")
             checkLibraryManifests project "Data/Set/Internal" identifier
-            compareBaseline project report suite ["lookupIndex: OK", "All 124 tests passed"]
+            compareBaseline project result suite ["lookupIndex: OK", "All 124 tests passed"]
             activeOutput output >>= \actual -> mapM_ (contains actual) rank
             pure output
     checkPlainSuites project 15
@@ -220,17 +221,13 @@ checkContainers root infector project = do
     checkGraphKeyComparisons root infector project
     withDisabledRules project $ do
         let file = project </> "guard-report.json"
-        _ <- run project infector ["run", "--mutate-package", "containers", "--mutant", "2ae77f6d9eda17cb", "--report", "json=" <> file] ExitSuccess
+        (_, directory) <- campaign project infector ["--mutate-package", "containers", "--mutant", "2ae77f6d9eda17cb", "--report", "json=" <> file] ExitSuccess
         guardReport <- readReport file >>= either fail pure
         bytes <- Bytes.readFile file
         let actual = [(mutantId m, mutantStatus m, mutantRuns m) | f <- reportFiles guardReport, m <- reportedMutants f]
         unless (length (reportSuites guardReport) == 15 && actual == [("2ae77f6d9eda17cb", Equivalent, Map.empty)] && "\"baseline\": \"not-run\"" `Bytes.isInfixOf` bytes) (fail "the ordered mergeTips guards started a test")
-        runs <- listDirectory (runsDirectory project)
-        case runs of
-            [current] -> do
-                phases <- listDirectory (runsDirectory project </> current)
-                when (any (`elem` phases) ["baseline", "repeat", "mutants"]) (fail "unexpected suite output for the proven guard")
-            _ -> fail "expected one run for the proven guard"
+        phases <- listDirectory directory
+        when (any (`elem` phases) ["baseline", "repeat", "mutants"]) (fail "unexpected suite output for the proven guard")
         checkLibraryManifests project "Data/IntMap/Internal" "2ae77f6d9eda17cb"
 
 withDisabledRules :: FilePath -> IO a -> IO a
@@ -434,8 +431,26 @@ checkPlainSuites project count = do
 cabalTest :: FilePath -> [String] -> ExitCode -> IO String
 cabalTest project targets = run project "cabal" (["test", "--jobs=1", "--test-show-details=direct"] <> targets)
 
+-- | The directory of a campaign and the report it wrote.
+type RunReport :: Type
+data RunReport = RunReport FilePath Report
+
+{- | A campaign keeps earlier directories when the journal still names their runs.
+Find the directory that the command adds, even when no suite runs.
+-}
+campaign :: FilePath -> FilePath -> [String] -> ExitCode -> IO (String, FilePath)
+campaign project infector arguments expected = do
+    let directory = runsDirectory project
+    exists <- doesDirectoryExist directory
+    earlier <- if exists then listDirectory directory else pure []
+    output <- run project infector ("run" : arguments) expected
+    entries <- listDirectory directory
+    case filter (`notElem` earlier) entries of
+        [current] -> pure (output, directory </> current)
+        added -> fail ("expected one new run directory, found " <> show added)
+
 -- | Check the reported edit and its verdict, including an empty run map when no suite reached it.
-replay :: FilePath -> FilePath -> [String] -> FilePath -> Text -> Int -> Int -> Text -> Text -> MutantStatus -> Maybe Text -> IO (Mutant, String, Report)
+replay :: FilePath -> FilePath -> [String] -> FilePath -> Text -> Int -> Int -> Text -> Text -> MutantStatus -> Maybe Text -> IO (Mutant, String, RunReport)
 replay project infector options path identifier line column original replacement status suite = do
     let reportFile = project </> "upstream-report.json"
         command = unwords (["infector", "run"] <> options <> ["--mutant", Text.unpack identifier])
@@ -449,7 +464,7 @@ replay project infector options path identifier line column original replacement
             NotActivated -> ExitFailure 2
             Timeout -> ExitFailure 2
             OutputLimit -> ExitFailure 2
-    output <- run project infector (["run", "--mutant", Text.unpack identifier, "--report", "json=" <> reportFile] <> options) expectedExit
+    (output, directory) <- campaign project infector (["--mutant", Text.unpack identifier, "--report", "json=" <> reportFile] <> options) expectedExit
     unless (command `elem` lines output) (fail ("missing replay command: " <> command <> "\n" <> tailOutput output))
     report <- readReport reportFile >>= either fail pure
     case [(reportedPath file, mutant) | file <- reportFiles report, mutant <- reportedMutants file] of
@@ -462,7 +477,7 @@ replay project infector options path identifier line column original replacement
             , mutantStatus mutant == status
             , maybe (Map.null (mutantRuns mutant)) (\name -> Map.lookup name (mutantRuns mutant) == Just status) suite -> do
                 putStrLn (path <> ":" <> show line <> " " <> Text.unpack identifier <> " " <> show status <> foldMap ((" " <>) . Text.unpack) suite)
-                pure (mutant, output, report)
+                pure (mutant, output, RunReport directory report)
         _ -> fail ("unexpected upstream report for " <> Text.unpack identifier <> "\n" <> tailOutput output)
 
 activeOutput :: String -> IO String
@@ -471,16 +486,14 @@ activeOutput terminal = case [path | line <- lines terminal, Just path <- [Text.
     _ -> fail ("missing detecting suite output\n" <> tailOutput terminal)
 
 -- | Compare the named suite's assertion in the plain build and the inactive switch build.
-compareBaseline :: FilePath -> Report -> Text -> [String] -> IO ()
-compareBaseline project report suite witnesses = do
+compareBaseline :: FilePath -> RunReport -> Text -> [String] -> IO ()
+compareBaseline project (RunReport directory report) suite witnesses = do
     plain <- cabalTest project [Text.unpack suite] ExitSuccess
-    let directory = runsDirectory project
-    runs <- listDirectory directory
-    case (runs, elemIndex suite (map suiteId (reportSuites report))) of
-        ([current], Just index) -> do
-            inactive <- readFile (baselineOutputStandardOutput (baselineOutputPaths (directory </> current) (index + 1)))
+    case elemIndex suite (map suiteId (reportSuites report)) of
+        Just index -> do
+            inactive <- readFile (baselineOutputStandardOutput (baselineOutputPaths directory (index + 1)))
             mapM_ (\witness -> mapM_ (`containsWords` witness) [plain, inactive]) witnesses
-        _ -> fail ("missing baseline for " <> Text.unpack suite)
+        Nothing -> fail ("missing baseline for " <> Text.unpack suite)
 
 -- | Apply the reported edit and compare the same assertion with the active build.
 comparePatch :: FilePath -> FilePath -> Text -> String -> Text -> ExitCode -> [String] -> IO ()

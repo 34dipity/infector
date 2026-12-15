@@ -14,6 +14,7 @@ module Infector.Core.CampaignProgram (
     ProjectCompiler (..),
     Step (..),
     request,
+    temporaryPath,
     abortLine,
 ) where
 
@@ -157,6 +158,29 @@ data Step next
       The written file has the permissions that a plain creation of the file gives under the process's umask, and never the narrower permissions of a temporary file.
       -}
       WriteFileAtomically FilePath ByteString (Bool -> next)
+    | {- | Write these bytes to the file at this path as @WriteFileAtomically@ does, through the temporary file that 'temporaryPath' names, and answer whether that worked.
+      The request first removes a temporary file that an earlier write left, and it never follows a symbolic link at the temporary file's path.
+      It syncs the temporary file before the rename and the directory after it.
+      The answer thus comes after the new bytes and the new entry reached the storage that @fsync@ reaches.
+      A failure before the rename leaves the path unchanged, and a sync of the directory that failed after it leaves the new bytes in place.
+      -}
+      WriteFileDurably FilePath ByteString (Bool -> next)
+    | {- | Remove the temporary file that a @WriteFileDurably@ of the file at this path left when its process died, whatever the entry's kind, and a link without its target.
+      A missing temporary file is no failure, but its directory must exist.
+      It has no answer, so any failure ends the run.
+      -}
+      RemoveTemporary FilePath next
+    | {- | Append these bytes at the end of the file at this path, sync the file, and answer whether both worked, which the program decides on.
+      A file that doesn't exist yet gets created with the permissions that a plain creation of the file gives under the process's umask.
+      The request then syncs the directory too.
+      The request opens the file for appending, so the bytes land after whatever any writer appended before.
+      It never follows a symbolic link at the path, so a link there, one that leads nowhere included, answers 'False'.
+      Every failure answers 'False', a missing parent and a path that names a directory included, and a sync that failed answers 'False' as well.
+      A failure before the write leaves the path unchanged, and a short write or a full disk can leave a prefix of the bytes at the file's end.
+      The answer comes after the syncs, so a process that dies after the answer leaves the bytes in the file.
+      @fsync@ alone doesn't make the storage keep the bytes through a loss of power on every system, so the newest bytes can be missing after one.
+      -}
+      AppendDurably FilePath ByteString (Bool -> next)
     | {- | Run the program @cabal@ that infector's own search path names, with exactly these arguments, exactly this environment, and this working directory.
       That program is the first executable file @cabal@ along infector's own @PATH@, and a directory of that name never counts.
       An empty entry names infector's own working directory, and a relative entry names a directory below it, never below the request's working directory.
@@ -175,6 +199,11 @@ data Step next
       A trace directory or the capture directory that vanished after the program made it thus ends the run, and never reads as a directory without entries.
       -}
       DirectoryEntries FilePath ([FilePath] -> next)
+    | {- | The names of the entries directly in this directory that are directories themselves, in any order.
+      The request takes each entry's own status, so a symbolic link never counts, whatever it leads to.
+      The directory must exist: a path that doesn't exist or isn't a directory is a failure that ends the run.
+      -}
+      DirectoriesIn FilePath ([FilePath] -> next)
     | {- | The paths of the regular files below this directory at any depth, each as this directory, a @/@, and the path below it, in any order.
       The request resolves the directory that it names like any path, so it walks a link to a directory through the link's target.
       The walk follows no symbolic link below that directory, so it never enters a link to a directory there and never lists a link to a file.
@@ -214,9 +243,14 @@ data Step next
 request :: Step a -> Program a
 request step = Perform (fmap Finish step)
 
+-- | The temporary file of a @WriteFileDurably@ of the file at this path: a full stop, the file's name, and @.tmp@, in the file's directory.
+temporaryPath :: FilePath -> FilePath
+temporaryPath path = case break (== '/') (reverse path) of
+    (name, directory) -> reverse directory <> "." <> reverse name <> ".tmp"
+
 {- | The line that the interpreter prints when this request fails in a way that its answer doesn't carry, and then ends the run with the status 5.
 Every request has one, also a request whose answer carries the failures that its documentation names.
-The interpreter never prints the lines of @ReadFileBytes@ and @WriteFileAtomically@, since every failure of input or output of those two is an answer.
+The interpreter never prints the lines of @ReadFileBytes@, @WriteFileAtomically@, @WriteFileDurably@, and @AppendDurably@, since every failure of input or output of those four is an answer.
 It never prints the line of @WriteProgress@ either, since that request drops its lines on every such failure.
 Each line starts with @infector: @, names the request's directory, path, or executable through @inertText@, and holds no value of the environment.
 -}
@@ -237,11 +271,15 @@ abortLine step = case step of
     MakeNewDirectory directory _ -> line ("can't make the directory " <> inert directory)
     RemoveRuns directory _ _ -> line ("can't remove the earlier runs in " <> inert directory)
     WriteFileAtomically path _ _ -> line ("can't write the file " <> inert path)
+    WriteFileDurably path _ _ -> line ("can't write the file " <> inert path)
+    RemoveTemporary path _ -> line ("can't remove the temporary file of " <> inert path)
+    AppendDurably path _ _ -> line ("can't append to the file " <> inert path)
     ProvisionPlugin{} -> line "can't provision the bundled plugin"
     ReadProjectCompiler{} -> line "can't find the compiler selected by Cabal"
     RegisteredPluginLibrary{} -> line "can't locate the registered plugin library"
     RunCabal{} -> line "can't run cabal"
     DirectoryEntries directory _ -> line ("can't list " <> inert directory)
+    DirectoriesIn directory _ -> line ("can't list the directories in " <> inert directory)
     RegularFilesBelow directory _ -> line ("can't walk " <> inert directory)
     RegularFilesInSubtrees directory _ _ -> line ("can't walk " <> inert directory)
     RefreshCabalRegistration _ _ _ directory _ -> line ("can't refresh the Cabal registration for " <> inert directory)

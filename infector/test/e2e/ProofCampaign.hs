@@ -87,6 +87,16 @@ proofCampaignTests =
                         Bytes.writeFile counter ""
                         exported <- Bytes.readFile stryker
                         assertBool (Bytes.unpack exported) (("\"statusReason\": \"Duplicate of " <> Bytes.pack (Text.unpack first) <> "\"") `Bytes.isInfixOf` exported)
+                        -- The journal decides the representative, which stands for its duplicate again without a run of either.
+                        (again, rerun) <- run ["--group-duplicates", "--report", "stryker=" <> stryker]
+                        assertEqual (describeRun again) ExitSuccess (runExitCode again)
+                        filter (\line -> any (`Text.isPrefixOf` line) ["infector: the ", "infector: these", "infector: ["]) (Text.lines (runStandardError again))
+                            @?= ["infector: the journal decides 1 of the 2 mutants to measure", "infector: [2/2] duplicate " <> site second <> " 0.0 s"]
+                        [(mutantId m, mutantStatus m, mutantRuns m) | m <- rerun] @?= [(mutantId m, mutantStatus m, mutantRuns m) | m <- results]
+                        readFile counter >>= (@?= ["baseline", "baseline"]) . lines
+                        Bytes.readFile (takeDirectory project </> "report.json") >>= (@?= bytes)
+                        Bytes.readFile stryker >>= (@?= exported)
+                        Bytes.writeFile counter ""
                         (single, selected) <- run ["--group-duplicates", "--mutant", Text.unpack second]
                         assertEqual (describeRun single) (ExitFailure 1) (runExitCode single)
                         [(mutantId m, Map.size (mutantRuns m)) | m <- selected] @?= [(second, 1)]

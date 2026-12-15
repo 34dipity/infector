@@ -13,6 +13,7 @@ import InertTextTests (steeringText, steers)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CommandLine (
     Command (GroupedRunCommand, RunCommand, ShowHelp),
+    JournalUse (DiscardJournal, ReuseJournal),
     PluginLocation (PluginLocation),
     ReportRequest (JsonReport, StrykerReport),
     RunOptions (RunOptions, optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince),
@@ -65,10 +66,17 @@ commandLineTests =
                 ["run", "--plugin-package-db", "--help", "--plugin-unit-id=-h"]
                 RunOptions{optionPlugin = Just (PluginLocation "--help" (UnitId "-h")), optionMutant = Nothing, optionMutatePackage = Nothing, optionSince = Nothing, optionReports = []}
             , testCase "groups only when the flag is a separate option" $ do
-                parseCommandLine (complete <> ["--group-duplicates"]) @?= Right (GroupedRunCommand (runOptions []))
+                parseCommandLine (complete <> ["--group-duplicates"]) @?= Right (GroupedRunCommand ReuseJournal (runOptions []))
                 parseCommandLine (complete <> ["--group-duplicates", "--group-duplicates"]) @?= Left (RepeatedOption "--group-duplicates")
-                parseCommandLine (complete <> ["--mutate-package", "--group-duplicates"]) @?= Right (RunCommand (runOptions []){optionMutatePackage = Just "--group-duplicates"})
+                parseCommandLine (complete <> ["--mutate-package", "--group-duplicates"]) @?= Right (RunCommand ReuseJournal (runOptions []){optionMutatePackage = Just "--group-duplicates"})
                 parseCommandLine ["run", "--group-duplicates", "--help"] @?= Right ShowHelp
+            , testCase "discards the journal only when the flag is a separate option, with or without grouping" $ do
+                parseCommandLine (complete <> ["--fresh"]) @?= Right (RunCommand DiscardJournal (runOptions []))
+                parseCommandLine ("run" : "--fresh" : "--group-duplicates" : drop 1 complete) @?= Right (GroupedRunCommand DiscardJournal (runOptions []))
+                parseCommandLine (complete <> ["--fresh", "--fresh"]) @?= Left (RepeatedOption "--fresh")
+                parseCommandLine (complete <> ["--mutate-package", "--fresh"]) @?= Right (RunCommand ReuseJournal (runOptions []){optionMutatePackage = Just "--fresh"})
+                parseCommandLine (complete <> ["--fresh=yes"]) @?= Left (UnknownOption "--fresh=yes")
+                parseCommandLine ["run", "--fresh", "--help"] @?= Right ShowHelp
             , testCase "refuses a repeated package selector" $
                 parseCommandLine ["run", "--mutate-package=lib", "--mutate-package", "tests"] @?= Left (RepeatedOption "--mutate-package")
             , parses "reads a local package name" (complete <> ["--mutate-package", "containers"]) (runOptions []){optionMutatePackage = Just "containers"}
@@ -90,7 +98,7 @@ commandLineTests =
             , testProperty "reads the options in any order as the same options" $ property $ do
                 reports <- forAll (Gen.list (Range.linear 0 3) (Gen.element ["/work/a.json", "/work/b.json", "/work/c d.json"]))
                 groups <- forAll (Gen.shuffle (["--plugin-package-db", "/work/db"] : ["--plugin-unit-id=infector-plugin-0-inplace"] : [["--report", "json=" <> path] | path <- reports]))
-                parseCommandLine ("run" : concat groups) === Right (RunCommand (runOptions [JsonReport path | group <- groups, ["--report", value] <- [group], let path = drop (length ("json=" :: String)) value]))
+                parseCommandLine ("run" : concat groups) === Right (RunCommand ReuseJournal (runOptions [JsonReport path | group <- groups, ["--report", value] <- [group], let path = drop (length ("json=" :: String)) value]))
             ]
         , testCase "recognizes an explicit help flag before or after an unknown command" $ do
             map parseCommandLine [["unknown", "--help"], ["-h", "unknown"]] @?= [Right ShowHelp, Right ShowHelp]
@@ -155,7 +163,7 @@ commandLineTests =
             , testCase "renders a unit id that isn't valid Unicode by the option alone" $
                 renderUsageError UnitIdNotUnicode @?= "infector: the value of --plugin-unit-id isn't valid Unicode"
             , testCase "names the command and each of its options in the usage text" $
-                assertBool ("expected the command and its options in the usage text, but got " <> show usageText) (all (`Text.isInfixOf` usageText) ["infector run", "--plugin-package-db DIR", "--plugin-unit-id ID", "--report json=PATH"])
+                assertBool ("expected the command and its options in the usage text, but got " <> show usageText) (all (`Text.isInfixOf` usageText) ["infector run", "--plugin-package-db DIR", "--plugin-unit-id ID", "--report json=PATH", "[--fresh]", "\n  --fresh                  reuse no journaled run and start another journal\n"])
             ]
         ]
   where
@@ -182,7 +190,7 @@ runOptions :: [ReportRequest] -> RunOptions
 runOptions reports = RunOptions{optionPlugin = Just (PluginLocation "/work/db" (UnitId "infector-plugin-0-inplace")), optionMutant = Nothing, optionMutatePackage = Nothing, optionSince = Nothing, optionReports = reports}
 
 parses :: String -> [String] -> RunOptions -> TestTree
-parses description arguments options = testCase description (parseCommandLine arguments @?= Right (RunCommand options))
+parses description arguments options = testCase description (parseCommandLine arguments @?= Right (RunCommand ReuseJournal options))
 
 refuses :: String -> [String] -> UsageError -> TestTree
 refuses description arguments failure = testCase description (parseCommandLine arguments @?= Left failure)

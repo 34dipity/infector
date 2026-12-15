@@ -4,6 +4,7 @@
 -- | Campaign arguments, help requests, and usage errors for the @infector@ executable.
 module Infector.Core.CommandLine (
     Command (..),
+    JournalUse (..),
     RunOptions (..),
     Grouping (..),
     PluginLocation (..),
@@ -33,10 +34,19 @@ import Numeric (showOct)
 type Command :: Type
 data Command
     = -- | Run a campaign on the project in the working directory.
-      RunCommand RunOptions
+      RunCommand JournalUse RunOptions
     | -- | Run a campaign with representative measurements for proven duplicates.
-      GroupedRunCommand RunOptions
+      GroupedRunCommand JournalUse RunOptions
     | ShowHelp
+    deriving stock (Eq, Show)
+
+-- | Whether the campaign takes the journal's records instead of runs, which @--fresh@ decides.
+type JournalUse :: Type
+data JournalUse
+    = -- | Take each record whose inputs match instead of its run.
+      ReuseJournal
+    | -- | Take no record and start another journal.
+      DiscardJournal
     deriving stock (Eq, Show)
 
 -- | Whether the campaign measures equivalent edits individually.
@@ -81,6 +91,7 @@ An explicit help flag at an option boundary takes precedence over campaign valid
 An option takes its value after @=@ in the same argument, or else as the next argument, whatever that argument looks like.
 The two plugin options may be supplied together to override the bundled plugin.
 @--report@ may appear any number of times, and its value is a format, @=@, and a path, where the format is @json@ or @stryker@.
+@--group-duplicates@ and @--fresh@ take no value, and each may appear once.
 An empty value fails with 'EmptyValue' before any other rule for that value, and an unknown option fails with 'UnknownOption' whether a value follows it or not.
 A bare @--@ is an unknown option too, since @run@ takes no argument that isn't an option.
 A value of @--plugin-unit-id@ with a lone surrogate, which GHC gives for bytes that aren't UTF-8, fails with 'UnitIdNotUnicode'.
@@ -98,16 +109,22 @@ parseCommandLine arguments = case arguments of
         | otherwise -> do
             values <- optionValues rest
             options <- runOptions values
-            case [() | (Group, _) <- values] of
-                [] -> Right (RunCommand options)
-                [()] -> Right (GroupedRunCommand options)
-                _ -> Left (RepeatedOption "--group-duplicates")
+            journal <- flagOf Fresh ReuseJournal DiscardJournal values
+            command <- flagOf Group RunCommand GroupedRunCommand values
+            Right (command journal options)
     _ | any isHelpFlag arguments -> Right ShowHelp
     ["help", topic] -> Left (UnknownCommand topic)
     command : _ -> Left (UnknownCommand command)
 
 isHelpFlag :: String -> Bool
 isHelpFlag argument = argument `elem` ["-h", "--help"]
+
+-- | The first value without this flag among the options, and the second with it, where a repeated flag is a usage error.
+flagOf :: RunOption -> a -> a -> [(RunOption, String)] -> Either UsageError a
+flagOf flag without with values = case [() | (option, _) <- values, option == flag] of
+    [] -> Right without
+    [()] -> Right with
+    _ -> Left (RepeatedOption (optionName flag))
 
 -- | Skip a value consumed by a named option, including values spelled like help flags.
 hasHelpFlag :: [String] -> Bool
@@ -119,7 +136,7 @@ hasHelpFlag (argument : rest)
 
 -- | An option of @run@.
 type RunOption :: Type
-data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group
+data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh
     deriving stock (Bounded, Enum, Eq)
 
 -- | The name of an option on the command line.
@@ -132,10 +149,15 @@ optionName option = case option of
     Since -> "--since"
     Report -> "--report"
     Group -> "--group-duplicates"
+    Fresh -> "--fresh"
 
--- | Each option of @run@ by its name on the command line.
+-- | Each option of @run@ that takes a value by its name on the command line.
 runOptionNames :: [(String, RunOption)]
-runOptionNames = [(optionName option, option) | option <- [minBound .. maxBound], option /= Group]
+runOptionNames = [(optionName option, option) | option <- [minBound .. maxBound], option `notElem` valuelessOptions]
+
+-- | The options of @run@ that take no value.
+valuelessOptions :: [RunOption]
+valuelessOptions = [Group, Fresh]
 
 -- | Replay one reported mutant with the campaign's local package and plugin.
 replayCommand :: RunOptions -> MutantId -> Text
@@ -182,8 +204,8 @@ An option takes its value after @=@ in the same argument, or else as the next ar
 optionValues :: [String] -> Either UsageError [(RunOption, String)]
 optionValues arguments = case arguments of
     [] -> Right []
-    "--group-duplicates" : rest -> ((Group, "") :) <$> optionValues rest
     argument : rest
+        | Just flag <- lookup argument [(optionName option, option) | option <- valuelessOptions] -> ((flag, "") :) <$> optionValues rest
         | "--" `isPrefixOf` argument -> case break (== '=') argument of
             (name, attached) -> case lookup name runOptionNames of
                 Nothing -> Left (UnknownOption argument)
@@ -301,7 +323,7 @@ renderUsageError failure = case failure of
 usageText :: Text
 usageText =
     Text.unlines
-        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--report FORMAT=PATH]..."
+        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--fresh] [--report FORMAT=PATH]..."
         , ""
         , "Find changes to Haskell source that the project's tests miss."
         , "Skip test execution for Boolean edits proven equivalent."
@@ -312,6 +334,7 @@ usageText =
         , "  --mutate-package PACKAGE select mutable sources from this local Cabal package"
         , "  --mutant ID              run only this mutant against the current tests"
         , "  --group-duplicates       measure one representative of proven duplicate edits"
+        , "  --fresh                  reuse no journaled run and start another journal"
         , "  --since REF              select mutations on lines changed since a Git commit"
         , "  --report json=PATH       write the native report in JSON to PATH, once for each option"
         , "  --report stryker=PATH    write a Stryker mutation testing report to PATH"

@@ -5,7 +5,8 @@ Infector instruments Haskell packages and runs their Cabal test suites to identi
 The terminal identifies missed changes and prints their replay commands.
 The native JSON report records each mutant's result and the campaign exit code.
 The CLI can also write a Stryker report from the same campaign.
-The design proposes parallel scheduling, journal recovery, and GitHub reports.
+A journal of completed runs lets a later campaign take each run whose inputs still match instead of running it again.
+The design proposes parallel scheduling and GitHub reports.
 The design draws on the GHC 9.14.1 and cabal-install 3.16 sources and their official documentation.
 
 Ten throwaway experiments outside the repository then tested that reading on 2026-11-30, on macOS arm64 with GHC 9.14.1 and cabal-install 3.16.1.0.
@@ -84,7 +85,7 @@ Both runs must pass, and the union of the guard files they leave behind gives ea
 
 The scheduler runs each unproven mutant with the suites that reached it, one fresh process per run.
 Each run sets `INFECTOR_ACTIVE` to the mutant id and `INFECTOR_TRACE` to a fresh directory, and the guard file in that directory witnesses activation.
-Each campaign starts a fresh run.
+Each campaign starts a fresh run, and it takes a journaled run whose inputs still match instead of running it again.
 The report stage reads the final results and writes the terminal summary and the requested report files.
 
 In the first campaign, `runCampaign` of `Infector.Core.RunCampaign` holds the whole of `infector run` as one pure program of requests.
@@ -971,7 +972,8 @@ An implicit project must declare a test suite.
 An explicit project can place its library and test suites in separate packages.
 `dist-infector` gets a `.gitignore` that holds `*` and a line feed.
 The session file goes below `dist-infector/infector/sessions`, and each run gets a fresh directory below `dist-infector/infector/runs`, named by its run id.
-The adapter removes the directories of earlier runs, which are the other entries of `runs` named by 16 lowercase hexadecimal digits.
+The program removes the directories of earlier runs, which are the other entries of `runs` named by 16 lowercase hexadecimal digits.
+At its start, it removes those that no journaled record names, and once its measurement completes, those that no kept record names.
 A run's directory holds the capture directory, a trace directory for each suite's baseline, and the trace and output files of each mutant run.
 The capture files stay there until a later run removes the whole directory.
 An early design note had the raw capture files deleted after reading, and the capture file now holds only cabal's changes, so that note no longer applies.
@@ -1017,7 +1019,8 @@ A path with a lone surrogate fails as a path that isn't Unicode, before a path t
 It takes the environment's snapshot, 16 random bytes for the salt and the run id, and the path of the running executable.
 An answer of another count than 16 random bytes fails the campaign with that count.
 Every failure that the program can decide from these reads comes before its first write, so a run that can't start leaves the project without `dist-infector`.
-It then makes the workspace's directories, lists the runs directory, and removes the earlier runs if there are any.
+It then makes the workspace's directories, lists the runs directory, and opens the journal.
+It keeps the earlier runs that a record names, or every earlier run if it can't read the journal, and removes the rest.
 The removal takes each named entry whatever its kind, a symbolic link without its target, and a name without an entry is no failure.
 It makes the run's directory with a request that answers whether the directory is new.
 A listed directory must exist, so a trace directory or the capture directory that vanished ends the run and never reads as empty.
@@ -1391,6 +1394,13 @@ Standard input comes from `/dev/null`, and standard output and standard error go
 Each run gets its own `TMPDIR` and `HPCTIXFILE`.
 The run-specific paths override the values inherited from Cabal.
 The adapter removes every inherited variable whose name starts with `INFECTOR_` and then sets the run's own values.
+A run's record reaches the journal, and `fsync` returns for it, before the next run starts.
+A `SIGKILL` of infector thus loses at most the run in flight, and after a power loss the newest records can be missing.
+That run's process group outlives infector as an orphan, and nothing enforces its deadline anymore, so a mutant that loops forever never ends.
+The project lock closes on exec, so the orphan holds none, and the next campaign can overlap it in the same build directory.
+Stop the orphan's process group before the next campaign.
+A later change supervises suites so that no run outlives infector.
+The run's directory stays until a later campaign removes it.
 
 The proposed supervision state machine adds the states running, terminating, killing, sweeping, and reaped.
 A deadline, the output limit, or cancellation moves a run from running to terminating and sends `SIGTERM` to the group.
@@ -1408,6 +1418,10 @@ The record [run test suites as opaque processes](adr/run-test-suites-as-opaque-p
 ### Scheduler
 
 The current scheduler runs one suite at a time.
+At a pair of a mutant and a suite with a reused record, it starts no process.
+It feeds the record's observation to the continuation that a run's observation would reach.
+After each run that it starts, it appends the run's record before it takes the phase's next step.
+A record never depends on another record, so a scheduler can append records in any order of completion.
 The parallel scheduler design uses a deterministic pure state machine.
 It orders mutants by file, start line, start column, and id.
 Each mutant gets a chain of the suites that reached it.
@@ -1426,14 +1440,76 @@ Final results don't depend on the order in which runs complete, which tests chec
 
 ### Journal and resumption
 
-The proposed journal is an append-only JSON Lines file.
-The engine flushes and syncs it after every event.
-Replaying it rebuilds the scheduler state, and a torn last line counts as absent and increments a counter.
-A campaign key identifies the campaign by the tool identity, the plugin identity from the manifests, the compiler's binary interface, the plan's unit ids, and the manifest digest.
-The key also covers the hashes of the suite executables, the digest of the environment difference that the capture kept, the source identity, and the selection.
-It ends with the timeout policy, the output cap, and the baseline run count.
-A matching key makes `infector run` resume an incomplete campaign or reuse a complete one, and `--fresh` discards the journal.
-A mismatch names each field that differs.
+The journal `dist-infector/infector/journal.jsonl` sits beside the runs directory, and no campaign removes it.
+Each completed run of a mutant appends one record, one line of JSON, through the request `AppendDurably`.
+The interpreter opens the file for appending without following a symbolic link, writes the line, calls `fsync`, and answers only then.
+An append that creates the file calls `fsync` on the directory as well.
+A record thus survives the death of infector before the next run starts, and after a power loss the newest records can be missing.
+A short write or a full disk can leave part of a line at the journal's end, which the next campaign cuts off.
+Every other write of the journal goes through `WriteFileDurably`.
+That request writes `.journal.jsonl.tmp` beside the journal, calls `fsync` on it, renames it over the journal, and calls `fsync` on the directory.
+A record holds `format`, `mutant`, `suite`, `executable`, `inputs`, `run`, `number`, `ending`, `witness`, and one time, in that order.
+The time of a run that timed out is `deadline-microseconds`, the deadline that the run reached.
+The time of any other run is `elapsed-microseconds`, from clock readings just before and after the run, rounded up to whole microseconds.
+The format number is 1, and `journalFormat` of `Infector.Core.Workspace` keeps it beside the code that reads it.
+The member `executable` is the digest of the suite's executable, and `inputs` holds the digest of each input that the campaigns share.
+The members `run` and `number` name the run's directory and the suite's number in it, which locate the run's output files.
+A record depends on no other record, so the order of the runs never changes what a record says.
+
+The shared inputs follow the campaign key, each as a digest.
+The input `tool` covers the bytes of the running `infector` executable, and `plugin` the plugin identities of the current manifests.
+The input `compiler` covers the plan's compiler and platform and the optional `abi-tag` that `cabal path` reports for the project compiler.
+The tag enters the digest even when the caller supplies a plugin registration.
+The input `units` covers the unit ids of the build for the tests.
+The input `manifests` covers the bytes of each current manifest, and `sources` the session and the hashes of the mutable files.
+The input `environment` covers each suite's arguments, its working directory, and the changes of its environment that the capture kept.
+The tool's own code fixes the deadline policy and the count of baselines, so `tool` covers them, and no output cap exists yet.
+A deadline also follows from the baselines' times, which differ between campaigns, so a record holds its run's time instead.
+A record of a run that ended holds while its time is within the suite's deadline.
+A record of a run that timed out holds while its deadline is at least the suite's.
+A suite's executable is an input of its records alone, so a change of one suite keeps the records of the others.
+The selection is no input, since `--mutant`, `--since`, and `--mutate-package` change which mutants a campaign measures and never what a run gives.
+`--mutate-package` also decides the session, though, and a session without another package's sources builds other executables and manifests.
+In a project of more than one package, a campaign with another package selection thus takes no record, and its compaction drops the records of the other selection.
+Reuse trusts that a run's outcome follows from these inputs.
+No input covers a file that a suite reads at run time, such as test data, and the capture keeps no inherited value, such as a test seed.
+A suite whose outcome depends on such a file or such a variable needs `--fresh` after it changes.
+
+A campaign removes the journal's temporary file and reads the journal after it lists the runs directory.
+`decodeJournal` counts the bytes after the last line feed as absent, and a line that doesn't decode or holds another format gives no record and no failure.
+When the journal ends in such an incomplete line, the campaign writes the journal again with every byte before that line.
+Its first append thus starts a line of its own.
+The campaign then removes the earlier runs that no record names, and it drops no record until its measurement completes.
+After both baseline passes, it digests the inputs and each suite's executable, each before the next read, so it holds the bytes of one executable at a time.
+An `infector` executable that it can't read ends the campaign with the status 5.
+A suite's executable that it can't read gets no digest, so that suite's runs get no record.
+`keptRecords` of `Infector.Core.Workspace` keeps the newest record of each pair of a mutant and a suite whose inputs equal the campaign's.
+The suite's executable must equal the recorded one or be one that the campaign can't read.
+The run's entry must itself be a directory, which its own status shows without following a link.
+`journalReuse` takes each kept record whose suite's executable the campaign read and whose time the suite's deadline holds.
+A reused record's output files thus stay where the report names them.
+`decidedFrom` of `Infector.Core.MutantPhase` gives the measured mutants that the reused records decide, without a mutant that `--group-duplicates` may skip as a duplicate.
+`--mutant ID` takes no record of its mutant, so it always measures that mutant and journals those runs, and a later campaign takes the newer records.
+Once the mutant phase completes, the campaign writes the journal with exactly the kept records of the journal and of its own appends, when the bytes differ.
+Only then does it remove the earlier runs that no kept record names.
+No stop thus leaves a record that names a removed run, and a campaign stopped before its measurement completes leaves every earlier record in place.
+A kept run keeps its whole directory, with its baselines and the directory of a run that ended without a record.
+`--fresh` writes an empty journal before the earlier runs go, so the campaign reuses nothing.
+
+When the campaign can't read a journal that exists, it writes the line `infector: can't read the journal PATH, so this campaign takes none of its records`.
+It leaves that journal and every earlier run in place and appends its records to the journal.
+When those appends work, as for a file without read permission but with write permission, the campaign replaces the journal with its own records once its measurement completes.
+When they don't, as for a file without any permission, the campaign ends at its first record, and `--fresh` replaces the journal.
+When the campaign can't write the journal, it ends with the status 5 and the line `infector: can't write PATH`, as for every other file that it can't write.
+With `--fresh`, that happens before cabal builds anything, though after cabal's dry run when the campaign makes one.
+Otherwise, it happens at the cut of an incomplete line or at the first record.
+
+The model world stands in for `SIGKILL` with `interruptAfter`, which stops the program after any number of requests.
+A property gives the world a journal of an earlier campaign with the same inputs or with others.
+It stops a campaign and then another after any number of requests each.
+At each stop, every record names a run whose entry is a directory, and the first stopped campaign drops an earlier record only after its last run.
+A third campaign ends with the lines, the status, the reports, and the records of a campaign that nothing stopped, and it runs exactly the runs that the journal lacks.
+A whole run kills infector and its suite's process group with `SIGKILL` while the suite runs the second mutant, and the next run measures only that mutant.
 
 ## Result model
 
@@ -1479,7 +1555,9 @@ Status 1 means that the campaign completed with at least one `survived` or `not-
 Status 2 means that the campaign completed and the definitive results pass, but inconclusive results remain.
 Status 3 means that the baseline failed or proved unstable, and status 4 means that the instrumented build failed.
 Status 5 means an infrastructure error and status 64 means a usage error.
-The journal design reserves status 130 for a resumable interruption.
+A reused record gives its pair the observation of its run, which `classifyMutant` decides as it decides a run's.
+The statuses, both reports, and the exit status thus equal those of a campaign that measured every pair itself.
+A campaign that a signal ends has no status of its own, and the next campaign resumes from the journal.
 
 Every way the first campaign can fail before it has results is one constructor of `Infector.Core.CampaignFailure`.
 A failed build exits with status 4, a failed baseline with status 3, and every other such failure with status 5.
@@ -1519,8 +1597,16 @@ After them, it names each suite's longer baseline and its deadline, in ascending
 The count line then names the selected mutants and those to measure.
 It adds those that no suite reached and those proved equivalent only when there are any.
 Each measured mutant then gets a line once the mutant phase decides its status.
-That line holds the mutant's position among the measured mutants, its status, its location, its id, and the time from before its first run to its decision.
-A duplicate that `--group-duplicates` decides without a run gets its line with `0.0 s`.
+That line holds the mutant's position among the measured mutants, its status, its location, and its id.
+Its time runs from before this process's first run of the mutant to the mutant's decision.
+A duplicate that `--group-duplicates` decides without a run gets its line with `0.0 s`, and so does a possible duplicate whose runs all come from the journal.
+When the journal decides measured mutants, `infector: the journal decides 3 of the 45 mutants to measure` follows the count line.
+Those mutants get no line of their own, and the positions of the others count on from their number.
+When the journal's newest record has other shared inputs, a line names them, such as `infector: these inputs changed since the journal: tool, environment`.
+A manifest records its source's hash and the plugin that wrote it, so an edit of a mutable source or another plugin also changes `manifests`.
+Otherwise, a line names the suites whose executables differ from their records, such as `infector: the executable of 1 suite changed since the journal: layout:test:layout-test`.
+That line also names each suite whose executable the campaign can't read, even after the line of changed inputs or without a journal.
+It then says `changed since the journal or can't be read`, and each such suite gets `(can't be read)` after its id.
 A time renders in seconds with one decimal, rounded half up.
 `progressLine` of `Infector.Core.Report` renders each line.
 The record [report each measured mutant while the campaign runs](adr/report-each-measured-mutant-while-the-campaign-runs.md) explains the choice of whole lines over a redrawn progress bar.
@@ -1595,8 +1681,9 @@ The proposed GitHub report would write escaped GitHub Actions annotations with a
 
 ## Command-line surface
 
-The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
+The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
 `infector --help`, `infector run -h`, and `infector help run` show the available options without opening a project.
+`--fresh` takes no journaled run and starts another journal, and like `--group-duplicates`, it takes no value and may appear once.
 
 `--report` accepts `json=PATH` for native JSON and `stryker=PATH` for a Stryker viewer.
 Both formats record the source used to validate the manifest and the same mutant IDs.
@@ -1911,7 +1998,9 @@ A missing working directory and an output file that the world can't create answe
 A write needs its directory, and a write onto a directory answers false and leaves the directory unchanged.
 A new directory needs its parent, and a listed directory must exist.
 A removal of runs needs the runs directory, takes each named entry whatever its kind, and leaves a link's target.
+An append needs its directory, appends to a regular file or creates a missing one, and answers false for a directory or an unwritable path.
 The world gives a scenario's random bytes unchanged, whatever their count.
+`interruptAfter` answers at most a given number of requests and gives the world at that stop, which stands for a process that `SIGKILL` ended after its last answered request.
 The world's cabal changes the environment that it gets as cabal would, with an added variable, a prepended search-path segment, and a removed variable.
 It calls the real wrapper's decision for each suite with that environment and puts what the decision says into the capture directory.
 It also puts the plan and the manifests, which the scenario builds with the library's own encoders, below the build directory of `--builddir`.
@@ -1967,7 +2056,10 @@ It spells each suite's executable as the real cabal does, with `/./` after the p
 The suite stand-ins act by `INFECTOR_ACTIVE`, record each value that they get, and check the replayed environment.
 Each suite stand-in first checks that its own name is exactly cabal's spelling, and it fails with its own status otherwise.
 The runs pin the report of three statuses, two suites with a not-activated mutant, and no leak of a marker with a positive control.
-Others pin seven failures, a start through links with a repeated name, a second run, and cabal's output on infector's standard error.
+Others pin seven failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
+One kills infector with `SIGKILL` in a suite's run and pins the two runs after it.
+That suite stand-in writes its parent's process id and its own into a named pipe of the test.
+The test thus kills at a known run without a clock.
 The exact report of the first whole run checks the expectation that parent and wrapper hold the same `__CF_USER_TEXT_ENCODING`, since the name would otherwise appear among cabal's changes.
 
 What the whole runs can't check stays open.
@@ -2487,7 +2579,7 @@ A dependency without support gives way to an alternative with the same role.
 The plan includes the following work, which has no detailed design yet.
 Optional adapters for tasty and hspec would select individual test cases through each framework's existing command-line arguments, using per-test-case reach records.
 A suite without an adapter keeps suite-level runs.
-Reuse of results across source changes would key each result by mutant id, the hash of the mutable file, and the hashes of the reaching suite executables.
+Reuse of journaled runs across source changes would key each record by the hash of its mutable file instead of the whole `sources` input.
 Support for stack projects, process supervision on Windows through job objects, and a static black-and-white HTML report follow.
 The library is POSIX-only today: the interpreter depends on `unix`, gives a suite `/dev/null` as its standard input, and reads random bytes from `/dev/urandom`.
 Windows support replaces those three with the platform's own means.
@@ -2496,7 +2588,7 @@ The native report writes a path of the file system as text character by characte
 The plugin inside GHC still reads paths in GHC's locale, so a project path beyond ASCII under a locale that isn't UTF-8 stays unverified.
 On a platform whose variable names ignore case, such as Windows, a name that cabal spells differently would look added, and the Windows work decides how the capture compares names.
 Publication on Hackage waits for a separate decision after the release gate passes.
-An interruption with the status 130, and resuming the interrupted campaign, stay with the engine's unit beyond the first campaign's program.
+An interruption that ends with the status 130 stays with the supervisor's unit, and the journal already resumes a campaign that a signal ended.
 Deadlines, the precedence of inconclusive results, and the exclusive confirmation of a timeout stay with the engine's unit as well.
 The composed and removed channels with the real cabal stay with the zero-configuration unit, since that cabal changed no search path and removed nothing in the verifier's gate.
 Cabal's spelling of a suite in a package below the project root, or in a project of more than one package, stays with that unit too.

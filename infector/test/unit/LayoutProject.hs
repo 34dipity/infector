@@ -29,7 +29,7 @@ module LayoutProject (
     otherSource,
 ) where
 
-import CampaignWorld (Entry (Directory, RegularFile), SuiteAct (SuiteAct), World (World, worldCabal, worldClock, worldDeadlines, worldEntries, worldEnvironment, worldExecutable, worldLog, worldRandom, worldRoot, worldSeparator, worldSuites, worldUnwritable), WorldCabal (WorldCabal, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalPrepended, cabalRemoved, cabalSession, cabalSuites), cabalSpelling, (</>))
+import CampaignWorld (Entry (Directory, RegularFile), SuiteAct (SuiteAct), World (World, worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldElapsed, worldEntries, worldEnvironment, worldExecutable, worldLog, worldRandom, worldRoot, worldSeparator, worldSuites, worldUnwritable), WorldCabal (WorldCabal, cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalPrepended, cabalRemoved, cabalSession, cabalSuites), cabalSpelling, (</>))
 import CompositionExamples (composedOf)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString (ByteString)
@@ -210,16 +210,21 @@ projectWorld values suites =
                 , (root </> "src/Other.hs", RegularFile otherSource)
                 , (root </> "test", Directory)
                 , (root </> "test/Main.hs", RegularFile "main :: IO ()\nmain = pure ()\n")
+                , ("/work/bin", Directory)
+                , ("/work/bin/infector", RegularFile "infector executable\n")
                 ]
         , worldEnvironment = [("PATH", "/usr/bin:/bin"), ("HOME", "/work/home"), ("LANG", "C"), ("INFECTOR_ACTIVE", "0000000000000000")]
         , worldRandom = [firstRandom, ByteString.pack [17 .. 32]]
         , worldClock = []
+        , worldElapsed = 0
+        , worldDurations = Map.empty
         , worldDeadlines = []
         , worldExecutable = "/work/bin/infector"
         , worldSeparator = ':'
         , worldCabal =
             WorldCabal
                 { cabalEnding = Just (ExitedWith 0)
+                , cabalAbiTag = Just "ghc-9.8.4-6f4d"
                 , cabalAdded = ("HASKELL_DIST_DIR", root </> "dist-infector/build/layout-0")
                 , cabalPrepended = root </> "dist-infector/bin"
                 , cabalRemoved = Just "LANG"
@@ -235,6 +240,7 @@ projectWorld values suites =
                 }
         , worldSuites = Map.fromList [(executable, acts) | (_, executable, acts) <- suites]
         , worldUnwritable = Set.empty
+        , worldCapacity = Map.empty
         , worldLog = []
         }
 
