@@ -12,6 +12,7 @@ module Infector.Core.CampaignProgram (
     GitCommit (..),
     InterfaceEvidence (..),
     ProjectCompiler (..),
+    ScheduledRun (..),
     Step (..),
     request,
     temporaryPath,
@@ -21,6 +22,7 @@ module Infector.Core.CampaignProgram (
 import Control.Monad (ap)
 import Data.ByteString (ByteString)
 import Data.Kind (Type)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Set (Set)
 import Data.Text (Text)
@@ -75,6 +77,16 @@ instance Monad Program where
         Finish value -> continue value
         Perform step -> Perform (fmap (>>= continue) step)
 
+{- | One outstanding suite run with a deadline in microseconds and the two output paths.
+The continuation receives the monotonic clock readings in nanoseconds around the run and the result that 'RunWithDeadline' would give.
+The trace directory identifies the run until the interpreter answers it.
+-}
+type ScheduledRun :: Type -> Type
+
+type role ScheduledRun representational
+data ScheduledRun next = ScheduledRun Int SuiteRun FilePath FilePath (Integer -> Integer -> Waited (Maybe DeadlineRunEnding) -> next)
+    deriving stock (Functor)
+
 {- | One request of a program, with what it needs and the continuation that takes its answer.
 
 A request answers what it can't do in one of two ways.
@@ -84,7 +96,9 @@ An exception that's no failure of input or output escapes the interpreter.
 
 Each request that waits for a process or for a lock answers through 'Waited'.
 It answers 'InterruptedBy' when the interpreter recorded an interrupting signal before the request started or while it waited, and it ends its process first.
-Every other request finishes as usual after a signal, and the next request that waits answers with the signal.
+Every other request finishes as usual after a signal.
+An 'AwaitRun' may still deliver an answer that a worker finished before the signal.
+Every new wait answers with the signal.
 -}
 type Step :: Type -> Type
 
@@ -248,6 +262,12 @@ data Step next
       The answer names the interrupting signal that ended the suite's process, if one did, as 'deadlineRunEnding' takes it from the process's ending.
       -}
       RunWithDeadline Int SuiteRun FilePath FilePath (Waited (Maybe DeadlineRunEnding) -> next)
+    | {- | Start the new runs and deliver one completion through its continuation.
+      The request lists each outstanding run once, including those left over from the preceding request.
+      The program may update their continuations between completions.
+      When the program exits, the interpreter stops and joins any workers still running.
+      -}
+      AwaitRun (NonEmpty (ScheduledRun next))
     | {- | Write these lines to infector's standard error, each with a line feed, and flush them before the next request.
       A standard error that can't take them is no failure, and the request drops the lines then.
       It has no answer, and nothing about it ends the run.
@@ -303,6 +323,7 @@ abortLine step = case step of
     ReadChangedLines _ (GitCommit commit) _ _ -> line ("can't read Git changes since " <> inert commit)
     MonotonicNanoseconds _ -> line "can't read the monotonic clock"
     RunWithDeadline _ run _ _ _ -> line ("can't run the suite " <> inert (runExecutable run))
+    AwaitRun _ -> line "can't run suites concurrently"
     RunSuite run _ _ _ -> line ("can't run the suite " <> inert (runExecutable run))
     WriteProgress _ _ -> line "can't write to standard error"
   where

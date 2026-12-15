@@ -6,7 +6,8 @@ The terminal identifies missed changes and prints their replay commands.
 The native JSON report records each mutant's result and the campaign exit code.
 The CLI can also write a Stryker report from the same campaign.
 A journal of completed runs lets a later campaign take each run whose inputs still match instead of running it again.
-The design proposes parallel scheduling and GitHub reports.
+The CLI can [run independent mutants in parallel](adr/run-independent-mutants-in-parallel.md).
+The design also proposes GitHub reports.
 The design draws on the GHC 9.14.1 and cabal-install 3.16 sources and their official documentation.
 
 Ten throwaway experiments outside the repository then tested that reading on 2026-11-30, on macOS arm64 with GHC 9.14.1 and cabal-install 3.16.1.0.
@@ -154,7 +155,8 @@ A campaign into such a pipe still writes its report and ends with its status.
 The stand-ins of cabal and of a suite find the disposition that infector itself started with, as under plain `cabal test`.
 These rules of standard error hold for the command-line mode alone.
 In wrapper mode, a broken standard error stays one of the three known cases that end with another status.
-The campaign runs one suite process at a time and enforces a deadline for each active mutation.
+By default the campaign runs one suite process at a time.
+With `--jobs 2`, two independent mutants can run together, each with a separate deadline.
 
 ## Instrumentation
 
@@ -658,7 +660,8 @@ Each consuming interface attests its compilation flags and dependencies before t
 The CLI reads the usage entries of each interface once per campaign and checks that they contain both dependency fingerprints.
 Reusing the entries requires the same compiler, interface path, and fingerprint of the complete interface file.
 Each term has at most 64 nodes, and the absolute value of each integer literal fits in 256 bits.
-Rocq checks the semantics of the projected terms and the scheduler.
+Rocq checks the semantics of the projected terms, the partition of selected IDs, and the choice of representatives.
+Tests compare the parallel schedule with the serial model across every completion order of small generated campaigns.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
 The [switch coverage decision](adr/check-every-switch-before-skipping-tests.md) extends the [Boolean equivalence decision](adr/prove-boolean-equivalence-before-running-a-mutant.md).
 
@@ -1345,7 +1348,7 @@ It passes with status 0 and fails with any other status or a signal, and it has 
 Only the active mutant's guard writes during a mutant's run, so its trace directory holds nothing or exactly that id.
 Any other name there fails the campaign as an infrastructure error, since the run then didn't run the campaign's build.
 
-The mutant phase is a pure state machine in `Infector.Core.MutantPhase`.
+The serial mutant phase is a pure state machine in `Infector.Core.MutantPhase`.
 `startMutantPhase` takes a map from each mutant id to its reaching suites, each suite with a value of the caller's, and gives a `MutantPhase`.
 A step is `RunNext`, `MutantDecided`, or `PhaseComplete`.
 `RunNext` holds the mutant, the suite, the input's value for that pair, and a continuation that takes that run's observation and gives the next step.
@@ -1378,7 +1381,7 @@ The pipeline's other decisions sit around that phase.
 Completed campaigns print locations, source changes, reaching suites, and replay commands for undetected or inconclusive mutants.
 The summary counts every status that occurred.
 A replay also prints the verdict for the requested mutant.
-A mutant that exceeds its suite's deadline receives the `timeout` verdict.
+The [scheduler](#scheduler) confirms a concurrent timeout in isolation when the mutant still needs a verdict.
 Each invocation receives a fresh temporary directory and a separate coverage file beside its trace directory.
 `Infector.Core.SuiteRun` holds a run as a value.
 
@@ -1387,14 +1390,20 @@ Each invocation receives a fresh temporary directory and a separate coverage fil
 When the plan includes a mutant to measure, the baseline runs each suite twice, alone, on the instrumented binary with tracing on and no active mutant.
 Any failure, or a mix of a pass and a failure, aborts the campaign with exit status 3.
 A suite's reached set is the union over both runs, and its baseline duration is the longer run.
-The proposed `--jobs` option would also run a concurrent baseline to identify suites that must run alone.
-A suite that fails there becomes serial, and its runs never overlap any other run.
+If at least two mutants can run together under `--jobs`, the campaign checks for interference by running suites concurrently without an active mutant.
+The concurrent check can include more than one instance of a suite.
+The campaign excludes runs that the journal can supply and duplicates whose representatives already have conclusive records.
+Each mutant waits for at most one earlier representative, so a chain of dependencies can occupy only one slot at a time.
+The number of remaining mutants without dependents bounds the possible overlap.
+The campaign applies the bound to each suite and to the selection as a whole.
+The check changes neither the reach nor the deadlines.
+A suite that fails the check runs alone for the rest of the campaign.
 
 ### Deadlines
 
 A run's deadline is the larger of a floor and a factor times that suite's baseline duration, measured on a monotonic clock.
 The runner uses a factor of 3 and a floor of 5 seconds.
-The native report counts expired runs under `timeout`.
+The native report counts a mutant under `timeout` if a run expired in isolation and no suite killed the mutant.
 
 ### Process supervision
 
@@ -1404,8 +1413,9 @@ Standard input comes from `/dev/null`, and standard output and standard error go
 Each run gets its own `TMPDIR` and `HPCTIXFILE`.
 The run-specific paths override the values inherited from Cabal.
 The adapter removes every inherited variable whose name starts with `INFECTOR_` and then sets the run's own values.
-A run's record reaches the journal, and `fsync` returns for it, before the next run starts.
-A `SIGKILL` of infector thus loses at most the run in flight, and after a power loss the newest records can be missing.
+Each reusable measurement reaches the journal and `fsync` returns before another run takes the free slot.
+A `SIGKILL` can lose work that hasn't reached the journal, including every run in flight.
+After a power loss the newest records can be missing.
 The run's directory stays until a later campaign removes it.
 
 The CLI starts [a guard for each command](adr/stop-command-groups-when-the-campaign-dies.md), including the compiler and package queries, Git, Cabal, and every suite.
@@ -1436,13 +1446,15 @@ A signal less than a second after the first is the same interruption and changes
 That covers a signal that reaches infector twice, such as a terminal's `SIGINT` that a wrapper forwards as well.
 A test sets the clock, since the supervisor reads it through a capability of its own.
 The supervisor is an explicit capability of `interpretProjectWithin` and `performWithin`, and no exception reaches the pure program.
-The project's lock waits, and so do ten requests.
-They're cabal, a suite's run with or without a deadline, the two reads of an interface, and the plugin's provision and registration.
+The project's lock waits, and so do eleven requests.
+They include Cabal, a suite's run with or without a deadline, `AwaitRun` for concurrent runs, the two reads of an interface, and the plugin's provision and registration.
 `ReadProjectCompiler`, which asks `cabal path` for the project's compiler, and the two reads of Git wait as well.
 Each notices the record before it starts and at every poll of its wait.
 A wait covers the child's end and, for a request that reads the child's output, the end of that output.
 The polls start a tenth of a millisecond apart and back off to ten milliseconds.
-It then ends its child's group, reaps the child, and answers `InterruptedBy` of the core's `Waited` with the signal.
+When a signal interrupts a wait, the interpreter ends the child's group, reaps the child, and answers `InterruptedBy` with the signal.
+An `AwaitRun` request can still deliver results that workers finished before the signal.
+The program collects the outstanding answers and saves completed runs before writing the partial reports.
 A request that reads the child's output also stops its reading thread and closes infector's end of the output.
 A process outside the child's group that still holds the output, such as a daemon that Git started, thus can't hold the interruption, and its next write fails.
 A suite's group gets `SIGKILL` at once, as at its deadline, and so does the group of each helper that writes nothing into a build directory.
@@ -1480,7 +1492,8 @@ The final group signal reaches even a process that ignored `SIGTERM` and outlive
 
 The core decides the rest.
 An interruption before the first mutant's run gives one line, such as `infector: interrupted by SIGTERM before the first mutant ran`, and writes no report.
-Among the mutants' runs, the run that the signal cut gets no record, and every selected mutant without a decided status is `pending`.
+Among the mutants' runs, no interrupted run gets a record.
+The program takes the remaining answers from the active workers before marking every undecided mutant as `pending`.
 A mutant whose line the campaign wrote, a duplicate included, keeps that line's status in the reports.
 The campaign then writes each requested report and the two lines below, and it neither compacts the journal nor removes a run's directory.
 
@@ -1513,34 +1526,38 @@ Suites get no grace period.
 
 ### Scheduler
 
-The current scheduler runs one suite at a time.
-At a pair of a mutant and a suite with a reused record, it starts no process.
-It feeds the record's observation to the continuation that a run's observation would reach.
-After each run that it starts, it appends the run's record before it takes the phase's next step.
-A record never depends on another record, so a scheduler can append records in any order of completion.
-The parallel scheduler design uses a deterministic pure state machine.
-It orders mutants by file, start line, start column, and id.
-Each mutant gets a chain of the suites that reached it.
-The chain orders those suites by baseline duration and then by suite id.
-At most `--jobs` runs are in flight, and at most one of them belongs to any given mutant.
+`infector run` runs one suite at a time by default and with `--jobs 1`.
+With a higher limit the [scheduler](adr/run-independent-mutants-in-parallel.md) fills free slots from independent mutants in ascending ID order.
+The pure state machine in `Infector.Core.ParallelPhase` tracks ready mutants, running mutants, and mutants waiting for a representative.
+It waits for eligible representatives before deciding whether to skip a duplicate.
+Each mutant has at most one run in flight.
+Its chain follows suite IDs in the same order as a serial run.
+Ordering by baseline duration could change which suite detects a mutant first between campaigns.
 The first failing suite with an activation witness decides `killed` and stops the chain.
+Reused records feed their observations to the same decision without starting a process.
 
-A timeout observed while other runs were in flight gets a confirmation run later in an exclusive phase.
-The engine drops that confirmation when another suite produces `killed` first.
-The engine retries a failed spawn a bounded number of times and then aborts the campaign.
-Cancellation starts nothing new, and the scheduler halts only when no run remains in flight.
+The core supplies all outstanding runs to `AwaitRun` and takes one completion at a time.
+Each run has a unique trace directory, a deadline, output paths, and a continuation.
+The interpreter starts only the new runs and returns a completion through the corresponding continuation with the start and end readings of the monotonic clock.
+The core checks the trace and appends each eligible record before scheduling a replacement.
+Only the interpreter performs I/O.
+The adapter [waits for workers](https://hackage-content.haskell.org/package/base-4.22.0.0/docs/Control-Concurrent.html) even when an exception ends the program.
 
-Two properties define the scheduler's correctness.
-The same event sequence always yields the same command sequence.
-Final results don't depend on the order in which runs complete, which tests check exhaustively over all permutations for small inputs.
+A timeout under load stays provisional until the suite runs alone.
+The scheduler confirms it before advancing to another suite for the same mutant.
+A later detection can then stop the chain without leaving a gap in the journal.
+The confirmation uses the suite's number plus the number of suites for its trace and output paths.
+The journal never records a provisional timeout.
+An interruption stops further starts and ends every active group.
+Final verdicts for the same observations are independent of the order of completion.
 
 ### Journal and resumption
 
 The journal `dist-infector/infector/journal.jsonl` sits beside the runs directory, and no campaign removes it.
-Each completed run of a mutant appends one record, one line of JSON, through the request `AppendDurably`.
+Each reusable run of a mutant appends one record, one line of JSON, through the request `AppendDurably`.
 The interpreter opens the file for appending without following a symbolic link, writes the line, calls `fsync`, and answers only then.
 An append that creates the file calls `fsync` on the directory as well.
-A record thus survives the death of infector before the next run starts, and after a power loss the newest records can be missing.
+A record survives the death of infector after the append returns.
 A short write or a full disk can leave part of a line at the journal's end, which the next campaign cuts off.
 Every other write of the journal goes through `WriteFileDurably`.
 That request writes `.journal.jsonl.tmp` beside the journal, calls `fsync` on it, renames it over the journal, and calls `fsync` on the directory.
@@ -1782,9 +1799,12 @@ The proposed GitHub report would write escaped GitHub Actions annotations with a
 
 ## Command-line surface
 
-The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
+The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
 `infector --help`, `infector run -h`, and `infector help run` show the available options without opening a project.
 `--fresh` takes no journaled run and starts another journal, and like `--group-duplicates`, it takes no value and may appear once.
+`--jobs N` accepts a positive decimal count that fits in an `Int`.
+It defaults to one, may occur once, and leaves [Cabal's own build limit](https://cabal.readthedocs.io/en/stable/cabal-project-description-file.html#cfg-field-jobs) unchanged.
+The count never enters the journal's inputs.
 
 `--report` accepts `json=PATH` for native JSON and `stryker=PATH` for a Stryker viewer.
 Both formats record the source used to validate the manifest and the same mutant IDs.
@@ -1819,7 +1839,7 @@ Use a fresh registration for the rebuilt plugin.
 
 ```text
 infector run [SCOPE...] [--suite NAME]... [--operators LIST] [--since REF]
-             [--jobs N] [--timeout-factor X] [--timeout-floor DUR]
+             [--timeout-factor X] [--timeout-floor DUR]
              [--min-score PCT] [--report json=PATH|stryker=PATH|github]...
              [--fresh] [--builddir DIR] [--cabal-arg ARG]...
              [--plugin-package-db DIR --plugin-unit-id ID]

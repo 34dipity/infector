@@ -9,7 +9,7 @@ module CampaignProperties (campaignProperties) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink),
-    Event (Appended, AskedExecutable, AskedWorkingDirectory, CheckedExisting, DrewRandom, InterruptedWait, ListedDirectories, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, RemovedTemporary, ResolvedPath, Walked, Wrote, WroteDurably, WroteProgress),
+    Event (Appended, AskedExecutable, AskedWorkingDirectory, AwaitedRuns, CheckedExisting, DrewRandom, InterruptedWait, ListedDirectories, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, RemovedTemporary, ResolvedPath, Walked, Wrote, WroteDurably, WroteProgress),
     Interruption (Interruption),
     RunView (viewArguments, viewDirectory, viewEnvironment, viewExecutable, viewTrace),
     SuiteAct (SuiteAct),
@@ -20,13 +20,15 @@ import CampaignWorld (
     requestCount,
     (</>),
  )
+import Control.Monad (when)
 import Data.Aeson (Key, Object, Value, eitherDecodeStrict, withObject, (.:))
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (for_)
 import Data.Kind (Type)
-import Data.List (isPrefixOf, nub, sort, sortOn, uncons)
+import Data.List (isInfixOf, isPrefixOf, nub, sort, sortOn, uncons)
+import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, listToMaybe)
@@ -35,10 +37,10 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import Hedgehog (Gen, PropertyT, annotate, assert, classify, cover, evalEither, evalMaybe, failure, forAll, forAllWith, property, withTests, (/==), (===))
+import Hedgehog (Gen, PropertyT, annotate, assert, classify, cover, evalEither, evalMaybe, failure, forAll, forAllWith, property, withTests, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
-import Infector.Core.CampaignProgram (temporaryPath)
+import Infector.Core.CampaignProgram (Program (Finish, Perform), Step (AwaitRun), temporaryPath)
 import Infector.Core.CaptureProtocol (cabalEnvironment, runIdOf, saltFromBytes, snapshotOf)
 import Infector.Core.ExitStatus (ExitStatus (Interrupted))
 import Infector.Core.Interruption (signalName)
@@ -62,9 +64,11 @@ campaignProperties =
         , testProperty "puts no inherited segment of the snapshot into a write, a path, an argument, or a line of the outcome" (withTests 100 (property noLeak))
         , testProperty "runs the baselines in ascending order of the suites and then exactly the runs that the mutant phase asks for" (withTests 100 (property suiteRuns))
         , testProperty "makes the same requests for the same world and for a world with its environment in another order" (withTests 100 (property determinism))
+        , testProperty "--jobs preserves verdicts, reports, and journal observations in both completion orders" (withTests 200 (property parallelAgreement))
         , testProperty "removes exactly the earlier runs and leaves an entry of the runs directory that's no run" (withTests 100 (property earlierRunsRemoved))
         , testProperty "keeps every record's run at any stop of two campaigns after any earlier journal, and ends a third as one that nothing stopped, running only what the journal lacks" (withTests 300 (property stoppedAndRerun))
-        , testProperty "ends a campaign that a signal interrupts at any request that waits with the decided statuses and the pending ones, changes nothing after it, and lets the same command end as one that nothing interrupted" (withTests 300 (property interruptedAndRerun))
+        , testProperty "ends a campaign that a signal interrupts at any request that waits with the decided statuses and the pending ones, changes nothing after it, and lets the same command end as one that nothing interrupted" (withTests 300 (property (interruptedAndRerun 1)))
+        , testProperty "drains interrupted jobs without new starts, preserves the decided statuses, and resumes serially" (withTests 300 (property (interruptedAndRerun 3)))
         ]
 
 -- | A generated world: its suites by id with their executables and acts, the command line, its report targets, and the world itself.
@@ -206,6 +210,7 @@ noLeak = do
     texts :: Event -> [String]
     texts event = case event of
         AskedWorkingDirectory -> []
+        AwaitedRuns traces -> traces
         ListedRegularFiles directory -> [directory]
         ReadBytes path -> [path]
         CheckedExisting directory candidates -> directory : candidates
@@ -396,41 +401,74 @@ stoppedAndRerun = do
     missingRuns :: World -> [FilePath]
     missingRuns after = [run | record <- journalOf after, let run = runDirectory root (recordRun record), Map.lookup run (worldEntries after) /= Just Directory]
 
-    observations :: World -> [((MutantId, Text), RunObservation)]
-    observations after = sortOn fst [((recordMutant record, recordSuite record), recordObservation record) | record <- journalOf after]
+observations :: World -> [((MutantId, Text), RunObservation)]
+observations after = sortOn fst [((recordMutant record, recordSuite record), recordObservation record) | record <- journalOf after]
 
+mutantRuns :: World -> [(Text, String)]
+mutantRuns after = [(suiteOf (viewExecutable view), active) | RanSuite view _ _ <- reverse (worldLog after), Just active <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
+  where
     suiteOf :: FilePath -> Text
     suiteOf executable = if executable == cabalSpelling root doctestsExecutable then doctestsId else suiteId
 
-    mutantRuns :: World -> [(Text, String)]
-    mutantRuns after = [(suiteOf (viewExecutable view), active) | RanSuite view _ _ <- reverse (worldLog after), Just active <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
+journalOf :: World -> [JournalRecord]
+journalOf after = case Map.lookup (journalPath root) (worldEntries after) of
+    Just (RegularFile bytes) -> [record | JournalEntry record <- decodeJournal bytes]
+    _ -> []
 
-    journalOf :: World -> [JournalRecord]
-    journalOf after = case Map.lookup (journalPath root) (worldEntries after) of
-        Just (RegularFile bytes) -> [record | JournalEntry record <- decodeJournal bytes]
-        _ -> []
-
-{- | A campaign, with or without @--group-duplicates@, that a signal interrupts at any request that waits, after that request's work or before the request started.
-It ends by the signal, and after the interrupted request it makes no request that waits, starts no process, and appends, compacts, and removes nothing.
-It appends a record for each run of a mutant that ended before the signal and for no other run, a run that an interrupting signal ended included.
-Every record names a run whose entry is a directory.
-An interruption before the first mutant run gives one line and writes no report.
-An interruption among the mutant runs writes each report target, where each mutant is @pending@ or has the status that the campaign that nothing interrupted gives it.
-The pending mutants are those left of the mutants to measure, which are as many as the campaign that nothing interrupted measures, its duplicates included.
-The same command then ends as the campaign that nothing interrupted, with the same lines up to the runs' directories, the same status, and the same reports.
--}
-interruptedAndRerun :: PropertyT IO ()
-interruptedAndRerun = do
+withOptionalGrouping :: PropertyT IO (Fixture, Bool, Generated)
+withOptionalGrouping = do
     (values, ungrouped, _, _) <- generatedCampaign
     grouping <- forAll Gen.bool
     let generated
             | grouping = ungrouped{generatedArguments = generatedArguments ungrouped <> ["--group-duplicates"], generatedWorld = groupedWorld values (generatedWorld ungrouped)}
             | otherwise = ungrouped
-    (outcome, world) <- evalEither (interpret (generatedWorld generated) (runCampaign ':' (generatedArguments generated)))
+    pure (values, grouping, generated)
+
+-- | Let the interpreter deliver the first or the last outstanding result at every step.
+parallelAgreement :: PropertyT IO ()
+parallelAgreement = do
+    (_, _, generated) <- withOptionalGrouping
+    limit <- forAll (Gen.int (Range.constant 2 4))
+    let start = generatedWorld generated
+        arguments = generatedArguments generated
+        concurrent = runCampaign ':' (arguments <> ["--jobs", show limit])
+        reports after = [Map.lookup target (worldEntries after) | target <- generatedTargets generated]
+    (expected, serial) <- evalEither (interpret start (runCampaign ':' arguments))
+    (first, earlier) <- evalEither (interpret start concurrent)
+    (lastResult, later) <- evalEither (interpret start (lastFirst concurrent))
+    let batches = [traces | AwaitedRuns traces <- worldLog earlier <> worldLog later]
+    cover 10 "two mutants overlap" (any ((> 1) . length . filter (isInfixOf "/mutants/")) batches)
+    assert (all ((<= limit) . length) batches)
+    for_ [(first, earlier), (lastResult, later)] $ \(outcome, after) -> do
+        outcome === expected
+        reports after === reports serial
+        sort (mutantRuns after) === sort (mutantRuns serial)
+        observations after === observations serial
+  where
+    lastFirst :: Program a -> Program a
+    lastFirst (Finish result) = Finish result
+    lastFirst (Perform (AwaitRun runs)) = Perform (AwaitRun (fmap (fmap lastFirst) (NonEmpty.reverse runs)))
+    lastFirst (Perform step) = Perform (fmap lastFirst step)
+
+{- | A campaign, with or without @--group-duplicates@, that a signal interrupts at any request that waits, after that request's work or before the request started.
+It ends by the signal and asks only for outstanding answers after the interrupted wait.
+It starts no process and appends, compacts, and removes nothing after the interruption.
+It appends a record for each run of a mutant that ended before the signal and for no other run, a run that an interrupting signal ended included.
+Every record names a run whose entry is a directory.
+An interruption before the first mutant run gives one line and writes no report.
+An interruption among the mutant runs writes each report target, where each mutant is @pending@ or has the status that the campaign that nothing interrupted gives it.
+The pending mutants are those left of the mutants to measure, which are as many as the campaign that nothing interrupted measures, its duplicates included.
+A serial campaign then ends as the campaign that nothing interrupted, with the same lines up to the runs' directories, the same status, and the same reports.
+-}
+interruptedAndRerun :: Int -> PropertyT IO ()
+interruptedAndRerun jobs = do
+    (values, grouping, generated) <- withOptionalGrouping
     let original = generatedWorld generated
-        program = runCampaign ':' (generatedArguments generated)
+        serial = runCampaign ':' (generatedArguments generated)
+        program = if jobs == 1 then serial else runCampaign ':' (generatedArguments generated <> ["--jobs", show jobs])
         targets = generatedTargets generated
         next bytes state = state{worldLog = [], worldRandom = [bytes], worldInterruption = Nothing, worldWaits = 0}
+    (outcome, world) <- evalEither (interpret original serial)
     uninterrupted <- case outcome of
         CampaignCompleted summary _ -> pure summary
         _ -> annotate "the campaign that nothing interrupted didn't complete" >> failure
@@ -447,7 +485,10 @@ interruptedAndRerun = do
     let interruptedCampaign :: World -> PropertyT IO (World, [[(Text, Text)]])
         interruptedCampaign start = do
             (_, whole) <- evalEither (interpret start program)
-            at <- forAll (Gen.int (Range.constant 0 (max 0 (worldWaits whole - 1))))
+            let latest = max 0 (worldWaits whole - 1)
+                anywhere :: Gen Int
+                anywhere = Gen.int (Range.constant 0 latest)
+            at <- forAll (if jobs > 1 then Gen.frequency [(3, anywhere), (1, pure latest)] else anywhere)
             signal <- forAll Gen.enumBounded
             acted <- forAll Gen.bool
             (cut, halted) <- evalEither (interpret start{worldInterruption = Just (Interruption at signal acted)} program)
@@ -456,25 +497,27 @@ interruptedAndRerun = do
                 isInterruptedWait event = case event of InterruptedWait _ -> True; _ -> False
                 interrupted = [name | InterruptedWait name <- events]
                 runsBefore = [(suiteOf (viewExecutable view), active) | RanSuite view _ _ <- before, Just active <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
-                cutRun = interrupted == ["RunWithDeadline"] && acted
+                duringRun = any (\name -> name == "RunWithDeadline" || name == "AwaitRun") interrupted
+                cutRun = duringRun && acted
                 ended = if cutRun then take (length runsBefore - 1) runsBefore else runsBefore
-            interrupted === take 1 interrupted
-            assert (not (null interrupted))
+            assert (not (null interrupted) && length interrupted <= jobs)
+            nub interrupted === take 1 interrupted
             [event | event <- drop 1 after, changes event] === []
             snd (outcomeExit cut) === Interrupted signal
             length [() | Appended _ _ True <- events] === length (filter (`Set.notMember` signalEnded) ended)
             classify "a run that an interrupting signal ended came before the signal" (any (`Set.member` signalEnded) ended)
             missingRuns halted === []
-            classify "the signal came among the mutant runs" (interrupted == ["RunWithDeadline"])
+            classify "the signal came among the mutant runs" duringRun
+            when (jobs > 1) (cover 5 "more than one run stopped" (length interrupted > 1))
             classify "the signal came after the request's work" acted
             reports <- case cut of
                 CampaignInterrupted _ BeforeMutantRuns -> do
-                    interrupted /== ["RunWithDeadline"]
+                    assert (not duringRun)
                     fst (outcomeExit cut) === ["infector: interrupted by " <> signalName signal <> " before the first mutant ran"]
                     [path | Wrote path _ _ <- events, path `elem` targets] === []
                     pure []
                 CampaignInterrupted _ (DuringMutantRuns _ summary measured) -> do
-                    interrupted === ["RunWithDeadline"]
+                    assert duringRun
                     measured === sum [summaryCount status uninterrupted | status <- [minBound .. maxBound], status `notElem` [NotReached, Equivalent, Pending]]
                     assert (summaryCount Pending summary > 0)
                     reportStatuses <- traverse (\target -> evalEither . statusesIn =<< evalMaybe (fileBytes halted target)) targets
@@ -502,7 +545,7 @@ interruptedAndRerun = do
         firstDecided = decidedIn firstReports `Set.difference` withoutRecords
     cover 2 "the journal decides a mutant that the second campaign reports" (not (null secondReports) && not (Set.null firstDecided))
     if null firstReports || null secondReports then pure () else assert (firstDecided `Set.isSubsetOf` decidedIn secondReports)
-    (again, rerun) <- evalEither (interpret (next thirdSalt secondHalted) program)
+    (again, rerun) <- evalEither (interpret (next thirdSalt secondHalted) serial)
     let normalized = foldr (\run -> map (Text.replace (Text.pack run) (Text.pack (headOr "" runs)))) (fst (outcomeExit again)) (drop 1 runs)
     normalized === fst (outcomeExit outcome)
     snd (outcomeExit again) === snd (outcomeExit outcome)
@@ -543,11 +586,6 @@ interruptedAndRerun = do
 
     headOr :: a -> [a] -> a
     headOr fallback values = maybe fallback fst (uncons values)
-
-    journalOf :: World -> [JournalRecord]
-    journalOf state = case Map.lookup (journalPath root) (worldEntries state) of
-        Just (RegularFile bytes) -> [record | JournalEntry record <- decodeJournal bytes]
-        _ -> []
 
 determinism :: PropertyT IO ()
 determinism = do

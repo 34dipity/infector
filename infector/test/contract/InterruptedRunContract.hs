@@ -31,6 +31,7 @@ import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
+import Data.Foldable (for_)
 import Data.Kind (Type)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
@@ -59,11 +60,12 @@ import System.Directory (doesFileExist, doesPathExist, getPermissions, renameFil
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath ((</>))
 import System.Posix.IO (OpenFileFlags (cloexec), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
-import System.Posix.Signals (signalProcess, signalProcessGroup)
+import System.Posix.Signals (sigKILL, signalProcess, signalProcessGroup)
 import System.Posix.Types (Fd (Fd))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import WholeRunContract (
+    Held (heldStarted),
     Project (projectBin, projectDirectory, projectExpect, projectReport, projectRoot),
     Scenario (scenarioEnvironment),
     campaignArguments,
@@ -71,12 +73,18 @@ import WholeRunContract (
     describeEnd,
     digitsOf,
     endsWith,
+    heldCampaign,
     journalMutants,
     layoutPath,
     layoutSource,
+    logOf,
+    openParallel,
+    parallelScenario,
+    pipesOf,
     prepare,
     reportIs,
     reportWith,
+    runEvents,
     standardScenario,
     stopCampaignAt,
     suiteRecord,
@@ -112,6 +120,11 @@ interruptedRunTests infector =
                     [ testCase "ends Cabal's group during a build and leaves no report" (killedAlone infector "cabal" [] (\_ _ -> pure ()))
                     , testCase "ends the suite's group during a baseline and leaves no report" (killedAlone infector "baseline" [] (\_ _ -> pure ()))
                     , testCase "ends Git's group during a lookup and leaves no report" (killedAlone infector "git" ["--since", "HEAD"] blockingGit)
+                    ]
+               , testGroup
+                    "--jobs 2 with two waiting runs, a finished run, and a mutant still to run"
+                    [ testCase "SIGINT to infector alone ends both groups, starts no further run, reports the rest as pending, and a serial resume measures only the rest" (parallelCut infector (Just Interrupt))
+                    , testCase "SIGKILL to infector alone ends both groups, starts no further run, and a serial resume measures only the rest" (parallelCut infector Nothing)
                     ]
                ]
 
@@ -560,6 +573,40 @@ killedAlone infector key extra setup = withProject $ \project -> do
     rerun <- runInfector infector (projectRoot project) (projectDirectory project) arguments environment
     completesWithReport (ExitFailure 1) rerun
     reportIs project ["layout-test"] statuses
+
+{- | Signal infector alone while the first and third mutants wait under @--jobs 2@.
+The journal holds the second mutant's record and the fourth mutant has yet to run.
+Both waiting groups end without a release, no further run starts, and the second mutant keeps its record.
+After @SIGINT@, the report holds the second mutant's status and every other mutant as pending.
+After @SIGKILL@, no report exists.
+A later campaign without @--jobs@ then measures only the three other mutants.
+-}
+parallelCut :: FilePath -> Maybe InterruptingSignal -> Assertion
+parallelCut infector stop = withProject $ \project -> do
+    (scenario, statuses, (first, second, third, fourth)) <- parallelScenario project "0"
+    _ <- prepare infector project scenario
+    let arguments = campaignArguments project
+    run <- heldCampaign infector project scenario (arguments <> ["--jobs", "2"]) [first, second, third] $ \held -> do
+        openParallel project held first second third
+        maybe (signalProcess sigKILL . interruptibleProcess) (send Alone) stop (heldStarted held)
+        for_ [first, third] $ \key -> pipesOf held key >>= endedWithin >>= assertBool ("expected the group of " <> key <> " to end without a release")
+    journalMutants project >>= (@?= [second])
+    events <- runEvents project
+    assertBool ("expected no run of " <> fourth <> " after the stop") (null [() | ("start", key, _) <- events, key == fourth])
+    path <- layoutPath
+    case stop of
+        Just signal -> do
+            let cut = [if digitsOf path mutant == second then entry else (mutant, Pending, []) | entry@(mutant, _, _) <- statuses]
+            interruptedWith signal (DuringMutantRuns ReuseJournal (summarize [status | (_, status, _) <- cut]) 4) run
+            reportWith (Just (Interrupted signal)) project ["layout-test"] cut
+        Nothing -> do
+            endsWith (ExitFailure (negate (fromIntegral sigKILL))) run
+            doesPathExist (projectReport project) >>= (@?= False)
+    rerun <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    completesWithReport (ExitFailure 1) rerun
+    reportIs project ["layout-test"] statuses
+    assertBool (describeEnd rerun) ("infector: the journal decides 1 of the 4 mutants to measure\n" `ByteString.isInfixOf` runStandardError rerun)
+    logOf project "layout-test" >>= (@?= replicate 4 "baseline" <> [second] <> replicate 2 "baseline" <> [first, third, fourth])
 
 -- | The Git stand-in waits in the same group as its two children.
 blockingGit :: Project -> StandInPipes -> IO ()

@@ -1,9 +1,11 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 -- | Campaign arguments, help requests, and usage errors for the @infector@ executable.
 module Infector.Core.CommandLine (
-    Command (..),
+    Command (CampaignCommand, RunCommand, GroupedRunCommand, ShowHelp),
+    RunSettings (..),
     JournalUse (..),
     RunOptions (..),
     Grouping (..),
@@ -16,6 +18,7 @@ module Infector.Core.CommandLine (
     usageText,
 ) where
 
+import Control.Monad (foldM)
 import Data.ByteString qualified as Bytes
 import Data.Char (isAlphaNum, isAscii, ord)
 import Data.Kind (Type)
@@ -34,10 +37,32 @@ import Numeric (showOct)
 type Command :: Type
 data Command
     = -- | Run a campaign on the project in the working directory.
-      RunCommand JournalUse RunOptions
-    | -- | Run a campaign with representative measurements for proven duplicates.
-      GroupedRunCommand JournalUse RunOptions
+      CampaignCommand RunSettings RunOptions
     | ShowHelp
+    deriving stock (Eq, Show)
+
+-- | Match an ungrouped campaign or construct one with the default job limit.
+pattern RunCommand :: JournalUse -> RunOptions -> Command
+pattern RunCommand journal options <- CampaignCommand (RunSettings MeasureIndividually journal _) options
+  where
+    RunCommand journal options = CampaignCommand (RunSettings MeasureIndividually journal 1) options
+
+-- | Match a grouped campaign or construct one with the default job limit.
+pattern GroupedRunCommand :: JournalUse -> RunOptions -> Command
+pattern GroupedRunCommand journal options <- CampaignCommand (RunSettings GroupDuplicates journal _) options
+  where
+    GroupedRunCommand journal options = CampaignCommand (RunSettings GroupDuplicates journal 1) options
+
+{-# COMPLETE RunCommand, GroupedRunCommand, ShowHelp #-}
+
+-- | How to measure the selection in 'RunOptions'.
+type RunSettings :: Type
+data RunSettings = RunSettings
+    { runGrouping :: Grouping
+    , runJournal :: JournalUse
+    , runJobs :: Int
+    -- ^ The positive limit on simultaneous suite runs.
+    }
     deriving stock (Eq, Show)
 
 -- | Whether the campaign takes the journal's records instead of runs, which @--fresh@ decides.
@@ -92,6 +117,7 @@ An option takes its value after @=@ in the same argument, or else as the next ar
 The two plugin options may be supplied together to override the bundled plugin.
 @--report@ may appear any number of times, and its value is a format, @=@, and a path, where the format is @json@ or @stryker@.
 @--group-duplicates@ and @--fresh@ take no value, and each may appear once.
+@--jobs@ takes a positive decimal value that fits in an 'Int' and defaults to one.
 An empty value fails with 'EmptyValue' before any other rule for that value, and an unknown option fails with 'UnknownOption' whether a value follows it or not.
 A bare @--@ is an unknown option too, since @run@ takes no argument that isn't an option.
 A value of @--plugin-unit-id@ with a lone surrogate, which GHC gives for bytes that aren't UTF-8, fails with 'UnitIdNotUnicode'.
@@ -106,12 +132,7 @@ parseCommandLine arguments = case arguments of
     ["help", "run"] -> Right ShowHelp
     "run" : rest
         | hasHelpFlag rest -> Right ShowHelp
-        | otherwise -> do
-            values <- optionValues rest
-            options <- runOptions values
-            journal <- flagOf Fresh ReuseJournal DiscardJournal values
-            command <- flagOf Group RunCommand GroupedRunCommand values
-            Right (command journal options)
+        | otherwise -> optionValues rest >>= runCommand
     _ | any isHelpFlag arguments -> Right ShowHelp
     ["help", topic] -> Left (UnknownCommand topic)
     command : _ -> Left (UnknownCommand command)
@@ -136,7 +157,7 @@ hasHelpFlag (argument : rest)
 
 -- | An option of @run@.
 type RunOption :: Type
-data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh
+data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs
     deriving stock (Bounded, Enum, Eq)
 
 -- | The name of an option on the command line.
@@ -150,6 +171,7 @@ optionName option = case option of
     Report -> "--report"
     Group -> "--group-duplicates"
     Fresh -> "--fresh"
+    Jobs -> "--jobs"
 
 -- | Each option of @run@ that takes a value by its name on the command line.
 runOptionNames :: [(String, RunOption)]
@@ -220,15 +242,20 @@ optionValues arguments = case arguments of
         | null value = Left (EmptyValue (optionName option))
         | otherwise = ((option, value) :) <$> optionValues later
 
--- | The options of @run@ from the options' values, each required option exactly once.
-runOptions :: [(RunOption, String)] -> Either UsageError RunOptions
-runOptions values =
-    RunOptions
-        <$> plugin
-        <*> (traverse mutantId =<< optionalValue Mutant)
-        <*> (fmap Text.pack <$> optionalValue MutatePackage)
-        <*> optionalValue Since
-        <*> traverse reportRequest (valuesOf Report)
+-- | The command for @run@, with each required option supplied exactly once.
+runCommand :: [(RunOption, String)] -> Either UsageError Command
+runCommand values = do
+    options <-
+        RunOptions
+            <$> plugin
+            <*> (traverse mutantId =<< optionalValue Mutant)
+            <*> (fmap Text.pack <$> optionalValue MutatePackage)
+            <*> optionalValue Since
+            <*> traverse reportRequest (valuesOf Report)
+    journal <- flagOf Fresh ReuseJournal DiscardJournal values
+    grouping <- flagOf Group MeasureIndividually GroupDuplicates values
+    jobs <- maybe (Right 1) jobCount =<< optionalValue Jobs
+    pure (CampaignCommand (RunSettings grouping journal jobs) options)
   where
     plugin :: Either UsageError (Maybe PluginLocation)
     plugin = case (valuesOf PluginPackageDb, valuesOf PluginUnitId) of
@@ -265,6 +292,19 @@ runOptions values =
             | format == "stryker" -> Right (StrykerReport path)
             | otherwise -> Left (UnknownReportFormat value)
 
+-- | Check each decimal digit before multiplying so an overflowing count never wraps.
+jobCount :: String -> Either UsageError Int
+jobCount value = do
+    count <- foldM append 0 value
+    if count > 0 then Right count else Left (InvalidJobs value)
+  where
+    append :: Int -> Char -> Either UsageError Int
+    append count character
+        | '0' <= character && character <= '9' && count <= (maxBound - digit) `quot` 10 = Right (10 * count + digit)
+        | otherwise = Left (InvalidJobs value)
+      where
+        digit = ord character - ord '0'
+
 -- | Why arguments aren't a command line of @infector@, where every error but 'NoCommand' and 'UnitIdNotUnicode' names the offending argument or option.
 type UsageError :: Type
 data UsageError
@@ -293,6 +333,8 @@ data UsageError
     | -- | The value of @--plugin-unit-id@ isn't valid Unicode, and the error holds no value, so no rendering can print it.
       UnitIdNotUnicode
     | InvalidMutantId String
+    | -- | The job limit isn't a positive decimal integer in range.
+      InvalidJobs String
     deriving stock (Eq, Show)
 
 {- | The usage error as one line that starts with @infector: @, names the error, and then names the offending argument after a colon.
@@ -302,6 +344,7 @@ The argument goes through @inertText@ with line feeds escaped, so the line never
 renderUsageError :: UsageError -> Text
 renderUsageError failure = case failure of
     InvalidMutantId value -> naming "expected a mutant ID of 16 lowercase hexadecimal digits" value
+    InvalidJobs value -> naming "expected a positive decimal integer for --jobs" value
     NoCommand -> "infector: no command"
     UnknownCommand argument -> naming "unknown command" argument
     UnknownOption argument -> naming "unknown option" argument
@@ -323,7 +366,7 @@ renderUsageError failure = case failure of
 usageText :: Text
 usageText =
     Text.unlines
-        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--fresh] [--report FORMAT=PATH]..."
+        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--fresh] [--report FORMAT=PATH]..."
         , ""
         , "Find changes to Haskell source that the project's tests miss."
         , "Skip test execution for Boolean edits proven equivalent."
@@ -334,6 +377,7 @@ usageText =
         , "  --mutate-package PACKAGE select mutable sources from this local Cabal package"
         , "  --mutant ID              run only this mutant against the current tests"
         , "  --group-duplicates       measure one representative of proven duplicate edits"
+        , "  --jobs N                 run at most N suites at once (default 1)"
         , "  --fresh                  reuse no journaled run and start another journal"
         , "  --since REF              select mutations on lines changed since a Git commit"
         , "  --report json=PATH       write the native report in JSON to PATH, once for each option"

@@ -9,9 +9,11 @@ A @cabal@ stand-in on the run's search path copies that prepared tree below @--b
 Before that, it replays the preconditions that the model world checks for cabal, and it calls the real wrapper for each suite in the package's directory.
 It changes the environment as cabal does: it adds a variable, prepends a segment to the search path, and removes a variable.
 The suite stand-ins act by @INFECTOR_ACTIVE@, record each value that they get, and check the replayed environment.
+They also note when each run starts and ends, so a test can count the runs at once.
 
 Every stand-in is a @#!/bin/sh@ script, keeps the search path that it got, and uses a fixed one for its own tools.
-It gives its verdict by its exit status alone, and it never writes or prints its environment.
+It gives its verdict by its exit status alone.
+It never prints its environment, and it writes only the values of @INFECTOR_ACTIVE@ and @INFECTOR_TRACE@, to files outside the project.
 A check that fails exits with its own status, which the run's standard error then names through infector's failure line.
 The synthetic search path holds only directories of the per-test root, and no system directory.
 Expectation files, which may hold markers, sit outside the project.
@@ -36,18 +38,26 @@ module WholeRunContract (
     journalMutants,
     stopCampaignAt,
     writeScript,
+    logOf,
+    parallelScenario,
+    Held (heldStarted),
+    heldCampaign,
+    pipesOf,
+    openParallel,
+    runEvents,
 ) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (bracket, onException, try)
 import Control.Monad (filterM, unless, when)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
 import Data.ByteString.Lazy qualified as Lazy
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Kind (Type)
-import Data.List (intercalate, nubBy, partition, sort, sortOn)
+import Data.List (delete, intercalate, nubBy, partition, sort, sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -55,7 +65,10 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Version (showVersion)
-import ExactEnvironment (Interruptible (interruptibleDrain, interruptibleProcess), Run (runExitCode, runStandardError, runStandardOutput), StartingSignals (DefaultSignals), runExactly)
+import ExactEnvironment (Interruptible (interruptibleDrain, interruptibleError, interruptibleProcess), Run (runExitCode, runStandardError, runStandardOutput), StartingSignals (DefaultSignals), runExactly)
+import Foreign.C.Error (Errno (Errno), eAGAIN, eWOULDBLOCK)
+import Foreign.Marshal.Alloc (allocaBytes)
+import GHC.IO.Exception (IOException (ioe_errno))
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed))
 import Infector.Core.CampaignProgram (Step (MakeDirectories), abortLine)
@@ -85,13 +98,14 @@ import Infector.Protocol.Session (encodeSession, requireModuleOption, session, s
 import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (deepEnough, runInfector, runInfectorInterruptible, runInfectorReadingError, runInfectorWithBrokenError)
 import InterpreterTree (expectedBytes)
-import StandInPipes (StandInPipes, endedWithin, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesAlive, pipesReleased), endedWithin, startedWithin, withStandInPipes, within)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, setOwnerExecutable, setPermissions)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, (</>))
 import System.IO (Handle, hIsEOF)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Info (fullCompilerVersion, os)
+import System.Posix.IO (OpenFileFlags (cloexec, nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdReadBuf, openFd)
 import System.Posix.Signals (sigKILL, signalProcess)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
@@ -135,6 +149,11 @@ wholeRunTests infector =
         , testCase "gives cabal the canonical root, build directory, and wrapper after a start through links and beside another PWD, and the first entry of a repeated name" (processState infector)
         , testCase "removes the first run's directory in a second run with --fresh and leaves an entry that's no run" (secondRun infector)
         , testCase "ends the suite's group after SIGKILL to infector alone and repeats only the interrupted mutant once" (killedCampaign infector)
+        , testGroup
+            "--jobs"
+            [ testCase "runs two mutants of one suite at once and never three, replaces a finished run while the first still waits, and keeps the serial report, the journal, and each run's files" (parallelRuns infector)
+            , testCase "runs the mutants of a suite whose concurrent baselines interfere one at a time after the concurrent check" (interferingBaselines infector)
+            ]
         ]
 
 checkReplayArguments :: FilePath -> Text -> Assertion
@@ -201,6 +220,8 @@ withProject action =
 
 {- | What one suite of the scenario does: its name and its acts.
 An act takes a value of @INFECTOR_ACTIVE@ or @baseline@, an exit status or the word that makes the suite end by a signal, and the names that it traces.
+With status @alone@ the two isolated baselines pass.
+Of the next two baselines, one waits for the other to write a line and then fails.
 -}
 type SuiteActs :: Type
 data SuiteActs = SuiteActs Text [(String, String, [String])]
@@ -408,6 +429,9 @@ Its statuses are 121, 122, and 123 for those checks, and 124 for a run without a
 Before it writes anything, it checks that the trace directory and the log lie inside the per-test root, without a @..@ segment.
 A trace directory elsewhere gives 125, and a log elsewhere gives 126, so a defect of the core stays inside the root.
 An empty per-test root in the expectations also gives 125, since the pattern of a path below it would then take any absolute path.
+It appends a @start@ event to the expectations file @events@ and an @end@ event when it exits.
+Both events give the value of @INFECTOR_ACTIVE@, or @baseline@, and the trace directory.
+A run that a signal ends leaves no @end@ event.
 It then checks by behaviour that it started with the default disposition of the broken-pipe signal, and it gives 120 otherwise.
 A writer into a pipe whose reader has gone must die of the signal, status 141, instead of getting a write error.
 The writer stops once its reader does, so the check can't hang, and it records the status in a file inside the per-test root.
@@ -434,6 +458,9 @@ suiteStandIn project spelled actsFile =
     , "[ -n \"$root\" ] || exit 125"
     , "case \"${INFECTOR_TRACE-}\" in *'/..'*) exit 125 ;; \"$root\"/*) ;; *) exit 125 ;; esac"
     , "case \"$log\" in *'/..'*) exit 126 ;; \"$root\"/*) ;; *) exit 126 ;; esac"
+    , "[ \"$TMPDIR\" = \"$INFECTOR_TRACE.tmp\" ] && [ -d \"$TMPDIR\" ] && [ \"$HPCTIXFILE\" = \"$INFECTOR_TRACE.tix\" ] || exit 127"
+    , "printf 'start %s %s\\n' \"$active\" \"$INFECTOR_TRACE\" >> \"$e/events\""
+    , "trap 'printf \"end %s %s\\\\n\" \"$active\" \"$INFECTOR_TRACE\" >> \"$e/events\"' EXIT"
     , "probe=\"$root/broken-pipe-probe.$$\""
     , "( yes; echo \"$?\" > \"$probe\" ) | head -c 1 > /dev/null"
     , "[ \"$(cat \"$probe\")\" = 141 ] || exit 120"
@@ -454,6 +481,12 @@ suiteStandIn project spelled actsFile =
            , "    printf 'suite output\\n'"
            , "    printf 'suite errors\\n' 1>&2"
            , "    [ \"$status\" = kill ] && kill -KILL $$"
+           , "    if [ \"$status\" = alone ]; then"
+           , "      [ \"$(grep -c '^baseline$' \"$log\")\" -le 2 ] && exit 0"
+           , "      if mkdir \"$e/first\"; then read -r line < \"$e/started-overlap\"; exit 1; fi"
+           , "      printf 'started\\n' > \"$e/started-overlap\""
+           , "      exit 0"
+           , "    fi"
            , "    exit \"$status\""
            , "  fi"
            , "done < " <> quoted actsFile
@@ -993,3 +1026,192 @@ journalMutants project = do
     mutantOf line = case line of
         JournalEntry record -> pure (Text.unpack (renderMutantId (recordMutant record)))
         _ -> assertFailure ("expected only records in the journal, but found " <> show line)
+
+{- | One suite whose baseline acts with this status and traces four mutants, with the status that each gets, and the mutants' digits in ascending order of their IDs.
+A serial campaign runs the mutants in that order.
+The first and the third of that order fail with their witness, and the others pass with theirs.
+-}
+parallelScenario :: Project -> String -> IO (Scenario, [(MutantRecord, MutantStatus, [(Text, MutantStatus)])], (String, String, String, String))
+parallelScenario project baseline = do
+    path <- layoutPath
+    mutants <- fourMutants
+    let verdicts :: [(String, (String, MutantStatus))]
+        verdicts = zip (map (digitsOf path) (sortOn (mutantRecordId path) mutants)) (cycle [("1", Killed), ("0", Survived)])
+        acts :: [(String, String, [String])]
+        acts = ("baseline", baseline, map fst verdicts) : [(digits, code, [digits]) | (digits, (code, _)) <- verdicts]
+        statusOf mutant = maybe Survived snd (lookup (digitsOf path mutant) verdicts)
+    case map fst verdicts of
+        [first, second, third, fourth] ->
+            pure
+                ( Scenario [SuiteActs "layout-test" acts] mutants "0" False False (plainEnvironment project)
+                , [(mutant, statusOf mutant, [("layout-test", statusOf mutant)]) | mutant <- mutants]
+                , (first, second, third, fourth)
+                )
+        _ -> assertFailure "expected four mutants"
+
+-- | The waiting runs by key and the lines read from standard error in reverse order.
+type Held :: Type
+data Held = Held
+    { heldStarted :: Interruptible
+    , heldPipes :: Map.Map String StandInPipes
+    , heldSeen :: IORef [ByteString]
+    }
+
+{- | Runs infector with these arguments while the run of each key waits for the test through pipes of its own, as 'heldLines' says.
+Each key names one run, so no two stand-ins open the same pipes.
+The run's standard error holds the lines that the action read and the rest.
+A failure of the action sends @SIGKILL@ to infector alone and waits for the held groups to end, so no stand-in outlives the case.
+-}
+heldCampaign :: FilePath -> Project -> Scenario -> [String] -> [String] -> (Held -> Assertion) -> IO Run
+heldCampaign infector project scenario arguments keys action = holding keys Map.empty
+  where
+    holding :: [String] -> Map.Map String StandInPipes -> IO Run
+    holding remaining pipes = case remaining of
+        key : rest -> withStandInPipes (projectExpect project) key (\held -> holding rest (Map.insert key held pipes))
+        [] -> do
+            seen <- newIORef []
+            runInfectorInterruptible DefaultSignals (watch pipes seen) infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+
+    watch :: Map.Map String StandInPipes -> IORef [ByteString] -> Interruptible -> IO ByteString
+    watch pipes seen started = do
+        action (Held started pipes seen) `onException` (signalProcess sigKILL (interruptibleProcess started) >> traverse_ endedWithin pipes)
+        rest <- within (interruptibleDrain started) >>= maybe (assertFailure "expected infector's standard error to end within ten seconds") pure
+        (<> rest) . Char8.unlines . reverse <$> readIORef seen
+
+-- | The pipes of a held key.
+pipesOf :: Held -> String -> IO StandInPipes
+pipesOf held key = maybe (assertFailure ("expected pipes for " <> key)) pure (Map.lookup key (heldPipes held))
+
+-- | Expects the run of this key to start within ten seconds.
+startsWithin :: Held -> String -> Assertion
+startsWithin held key = do
+    line <- startedWithin =<< pipesOf held key
+    unless (line == Just key) (assertFailure ("expected the run of " <> key <> " to start within ten seconds, but its start line is " <> show line))
+
+-- | A nonblocking read would block while a process still holds the liveness pipe for writing.
+stillHeld :: Held -> String -> IO Bool
+stillHeld held key = do
+    pipes <- pipesOf held key
+    bracket (openFd (pipesAlive pipes) ReadOnly defaultFileFlags{cloexec = True, nonBlock = True}) closeFd $ \reading ->
+        either (\failure -> (Errno <$> ioe_errno failure) `elem` [Just eAGAIN, Just eWOULDBLOCK]) (const False) <$> try (allocaBytes 1 (\buffer -> fdReadBuf reading buffer 1))
+
+{- | Releases the run of this key and expects its group to end.
+The next line of a measured mutant must then name the key at the next position, so the lines follow the order in which the runs finished.
+-}
+finishes :: Held -> String -> Assertion
+finishes held key = do
+    pipes <- pipesOf held key
+    pipesReleased pipes
+    endedWithin pipes >>= assertBool ("expected the run of " <> key <> " to end once released")
+    position <- (+ 1) . length . filter measured <$> readIORef (heldSeen held)
+    line <- within next >>= maybe (assertFailure ("expected the line of " <> key <> " within ten seconds")) pure
+    assertBool ("expected the line of " <> key <> " at position " <> show position <> ", but read " <> show line) (Char8.pack ("infector: [" <> show position <> "/") `ByteString.isPrefixOf` line && Char8.pack key `ByteString.isInfixOf` line)
+  where
+    measured :: ByteString -> Bool
+    measured = ByteString.isPrefixOf "infector: ["
+
+    next :: IO ByteString
+    next = do
+        line <- Char8.hGetLine (interruptibleError (heldStarted held))
+        modifyIORef' (heldSeen held) (line :)
+        if measured line then pure line else next
+
+{- | The opening of a campaign with @--jobs 2@ on 'parallelScenario', where the runs of these three mutants wait for the test.
+The first two start together, in the order of a serial campaign.
+The second finishes while the first still waits, its record is then in the journal, and the third starts in its place.
+A serial campaign starts the second only once the first's deadline ended it, so the case fails within ten seconds.
+-}
+openParallel :: Project -> Held -> String -> String -> String -> Assertion
+openParallel project held first second third = do
+    startsWithin held first
+    stillHeld held first >>= assertBool ("expected the run of " <> first <> " to wait once it started")
+    startsWithin held second
+    waiting second
+    finishes held second
+    journalMutants project >>= (@?= [second])
+    startsWithin held third
+    waiting third
+  where
+    waiting :: String -> Assertion
+    waiting other = stillHeld held first >>= assertBool ("expected the run of " <> first <> " to still wait when the run of " <> other <> " started")
+
+-- | The events of the suite stand-ins in their order, each @start@ or @end@ with its value of @INFECTOR_ACTIVE@ or @baseline@ and its trace directory.
+runEvents :: Project -> IO [(String, String, FilePath)]
+runEvents project = do
+    bytes <- expectedBytes (projectExpect project </> "events")
+    pure (map event (lines (Text.unpack (decodeUtf8Lenient bytes))))
+  where
+    event :: String -> (String, String, FilePath)
+    event line = case break (== ' ') line of
+        (kind, rest) -> case break (== ' ') (drop 1 rest) of
+            (key, trace) -> (kind, key, drop 1 trace)
+
+{- | The most runs of the keys that the predicate takes which the events show at once.
+It also gives each trace directory that a run of those keys took while another such run still used it.
+-}
+atOnce :: (String -> Bool) -> [(String, String, FilePath)] -> (Int, [FilePath])
+atOnce counted = go [] (0, [])
+  where
+    go :: [FilePath] -> (Int, [FilePath]) -> [(String, String, FilePath)] -> (Int, [FilePath])
+    go running found@(most, clashes) events = case events of
+        (kind, key, trace) : rest
+            | not (counted key) -> go running found rest
+            | kind == "start" -> go (trace : running) (max most (length running + 1), [trace | trace `elem` running] <> clashes) rest
+            | otherwise -> go (delete trace running) found rest
+        [] -> found
+
+{- | A campaign with @--jobs 2@ on 'parallelScenario', where the run of each mutant waits for the test.
+After the opening, the third finishes, the fourth starts while the first still waits, and the first and then the fourth finish.
+The report, the status, and each run's own trace and output match a serial campaign, and the log shows two concurrent baselines after the two isolated ones.
+No two runs at once share a trace directory.
+The test doesn't hold the concurrent baselines, so it shows their count but not their overlap.
+A later campaign with @--jobs=3@ takes every record and runs only the two isolated baselines.
+-}
+parallelRuns :: FilePath -> Assertion
+parallelRuns infector = withProject $ \project -> do
+    (scenario, statuses, (first, second, third, fourth)) <- parallelScenario project "0"
+    _ <- prepare infector project scenario
+    let finished = [second, third, first, fourth]
+    run <- heldCampaign infector project scenario (campaignArguments project <> ["--jobs", "2"]) [first, second, third, fourth] $ \held -> do
+        openParallel project held first second third
+        finishes held third
+        startsWithin held fourth
+        finishes held first
+        finishes held fourth
+    completesWithReport (ExitFailure 1) run
+    reportIs project ["layout-test"] statuses
+    journalMutants project >>= (@?= finished)
+    logOf project "layout-test" >>= (@?= replicate 4 "baseline" <> finished)
+    events <- runEvents project
+    take 4 [(kind, key) | (kind, key, _) <- events] @?= concat (replicate 2 [("start", "baseline"), ("end", "baseline")])
+    atOnce (const True) events @?= (2, [])
+    entries <- runsEntries project
+    runId <- case entries of
+        [one] -> pure one
+        _ -> assertFailure ("expected one run, but found " <> show entries)
+    for_ finished $ \digits -> do
+        let directory = projectDirectory project </> "dist-infector/infector/runs" </> runId </> "mutants" </> digits </> "1"
+        listDirectory (directory </> "trace") >>= (@?= [digits])
+        expectedBytes (directory </> "stdout") >>= (@?= "suite output\n")
+    resumed <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--jobs=3"]) (scenarioEnvironment scenario)
+    completesWithReport (ExitFailure 1) resumed
+    reportIs project ["layout-test"] statuses
+    assertBool (describeEnd resumed) ("infector: the journal decides 4 of the 4 mutants to measure\n" `ByteString.isInfixOf` runStandardError resumed)
+    logOf project "layout-test" >>= (@?= replicate 4 "baseline" <> finished <> replicate 2 "baseline")
+
+{- | The concurrent checks overlap and one fails.
+Each mutant then runs alone and the report matches a serial campaign.
+-}
+interferingBaselines :: FilePath -> Assertion
+interferingBaselines infector = withProject $ \project -> withStandInPipes (projectExpect project) "overlap" $ \_ -> do
+    (scenario, statuses, _) <- parallelScenario project "alone"
+    _ <- prepare infector project scenario
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--jobs=2"]) (scenarioEnvironment scenario)
+    completesWithReport (ExitFailure 1) run
+    reportIs project ["layout-test"] statuses
+    baselines <- length . filter (== "baseline") <$> logOf project "layout-test"
+    assertBool ("expected two isolated and two concurrent baselines, but the suite ran " <> show baselines) (baselines == 4)
+    assertBool (describeEnd run) ("infector: checking 1 suite for interference with up to 2 runs at once\ninfector: running layout:test:layout-test alone after a failed interference check\n" `ByteString.isInfixOf` runStandardError run)
+    events <- runEvents project
+    atOnce (== "baseline") events @?= (2, [])
+    fst (atOnce (/= "baseline") events) @?= 1

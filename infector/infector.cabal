@@ -115,6 +115,7 @@ library
     Infector.Core.ManifestFile
     Infector.Core.MutableSources
     Infector.Core.MutantPhase
+    Infector.Core.ParallelPhase
     Infector.Core.Pipeline
     Infector.Core.ProcessEnding
     Infector.Core.Report

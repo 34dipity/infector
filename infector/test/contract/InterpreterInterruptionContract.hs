@@ -8,28 +8,30 @@ Every case that starts a process holds the process-wide lock, so no other test's
 -}
 module InterpreterInterruptionContract (interpreterInterruptionTests) where
 
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
-import Control.Exception (SomeException, try)
+import Control.Exception (AsyncException (ThreadKilled), SomeException, try)
 import Control.Monad (void)
 import Data.ByteString qualified as ByteString
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Kind (Type)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
-import Infector.Adapter.CampaignInterpreter (interpretProjectWithin, performWithin)
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
+import Infector.Adapter.CampaignInterpreter (interpret, interpretProjectWithin, performWithin)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
-import Infector.Core.CampaignProgram (Program, Step (InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
+import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
 import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
-import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
+import Infector.Core.Result (RunEnding (Passed))
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
 import InterpreterTree (withBase)
 import ProcessLock (exclusively)
-import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesReleased, pipesStart), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesPathExist, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath (takeDirectory, (<.>), (</>))
@@ -48,7 +50,10 @@ interpreterInterruptionTests =
         , testCase "starts no package tool after the record ended the compiler's wait" noLaterChild
         , testCase "ends the wait for a compiler's output at the record while a process outside the compiler's group holds the output, and closes infector's end of it" heldOutput
         , testCase "ends the group of a running child for a second signal" secondSignal
+        , testCase "stops outstanding workers before a single concurrent request returns" oneCompletion
+        , testCase "stops both groups when the thread waiting for a concurrent run ends" cancelledWait
         , testCase "rejects a guard that ends without a start reply or an exit report" missingGuardReport
+        , testCase "can end children while a guard has yet to acknowledge the start" guardStarting
         , testCase "ends a suite whose group ignores SIGTERM at once, whatever the grace of a building child" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
         , testCase "ends a building child's group that outlives SIGTERM with SIGKILL once the grace passed" buildingAfterGrace
@@ -63,7 +68,7 @@ interpreterInterruptionTests =
 type AnyStep :: Type
 data AnyStep = forall a. AnyStep (Step (Waited a))
 
--- | The five waiting requests that a case can perform without the search path, each of which starts the stand-in at this path in this directory.
+-- | The waiting requests that can start a stand-in at the given path without searching the environment.
 waitingSteps :: FilePath -> FilePath -> [AnyStep]
 waitingSteps directory executable =
     [ suiteStep directory executable
@@ -71,6 +76,7 @@ waitingSteps directory executable =
     , AnyStep (InterfaceUsesManifest executable (directory </> "Module.hi.infector.json") "edits" id)
     , AnyStep (ReadInterfaceEvidence executable (directory </> "Module.hi") Nothing id)
     , AnyStep (RegisteredPluginLibrary directory executable (PluginLocation (directory </> "db") (UnitId "infector-plugin-0-inplace")) id)
+    , AnyStep (AwaitRun (ScheduledRun 20000000 (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") (\_ _ -> id) :| []))
     ]
 
 -- | The run of the suite at this path in this directory, as 'RunSuite' starts it.
@@ -210,14 +216,57 @@ buildingSecondSignal = withBase $ \base -> withStandInPipes base "builder" $ \pi
     (line, answer, ended) @?= (Just "builder", Right (Just Terminate), True)
 
 {- | Each blocking request: the test waits for the stand-in's line, sets the record, and expects the signal as the answer and the end of the liveness pipe.
-The compiler of the last request answers @--info@, so the stand-in that blocks there is the package tool beside it.
+The compiler of the package request answers @--info@, so the stand-in that blocks there is the package tool beside it.
 -}
 duringWait :: Assertion
 duringWait = withBase $ \base -> do
     let names :: [String]
-        names = ["suite", "deadline-suite", "manifest-compiler", "evidence-compiler", "package-tool"]
+        names = ["suite", "deadline-suite", "manifest-compiler", "evidence-compiler", "package-tool", "scheduled-suite"]
     results <- traverse (blockedCase base) (zip [0 ..] names)
     results @?= [(Just name, Right (Just (signalFor index)), True) | (index, name) <- zip [0 ..] names]
+
+{- | The second suite waits for the first to hold its liveness pipe.
+Finishing the single step must release the first suite and its children before the test releases them.
+-}
+oneCompletion :: Assertion
+oneCompletion = withBase $ \base -> withStandInPipes base "held" $ \pipes -> exclusively $ do
+    let scheduled :: FilePath -> ScheduledRun (FilePath, Bool, Waited (Maybe DeadlineRunEnding))
+        scheduled name =
+            let suite = SuiteRun (base </> name) [] base Map.empty (base </> name <.> "trace")
+             in ScheduledRun 20000000 suite (base </> name <.> "out") (base </> name <.> "err") (\start end reply -> (name, start <= end, reply))
+    standIn (base </> "held") (blockingLines "held" pipes)
+    standIn (base </> "done") ["read -r key < " <> quoted (pipesStart pipes), "[ \"$key\" = held ]"]
+    supervisor <- newSupervisor
+    let held = scheduled "held"
+        pair = AwaitRun (held :| [scheduled "done"])
+        aborted :: Maybe (Either Text.Text (FilePath, Bool, Waited (Maybe DeadlineRunEnding)))
+        aborted = Just (Left "infector: can't run suites concurrently")
+    within (performWithin supervisor pair)
+        >>= (@?= Just (Right ("done", True, Answered (Just (RunEndedAs Passed)))))
+    endedWithin pipes >>= assertBool "the single request left a group running"
+    within (performWithin supervisor (AwaitRun (held :| [held])))
+        >>= (@?= aborted)
+    let dropped = request pair >> request (AwaitRun (scheduled "done" :| []))
+    within (interpret dropped) >>= (@?= aborted)
+    endedWithin pipes >>= assertBool "dropping an outstanding run left its group alive"
+
+-- | The interpreter can lose its own thread in the middle of a wait.
+cancelledWait :: Assertion
+cancelledWait = withBase $ \base -> withStandInPipes base "left" $ \left -> withStandInPipes base "right" $ \right -> exclusively $ do
+    let scheduled name = ScheduledRun 20000000 (suiteRun (base </> name) (base </> name </> "suite")) (base </> name <.> "out") (base </> name <.> "err") (\_ _ _ -> ())
+        prepare name pipes = do
+            createDirectory (base </> name)
+            standIn (base </> name </> "suite") (blockingLines name pipes)
+        pair = AwaitRun (scheduled "left" :| [scheduled "right"])
+    prepare "left" left
+    prepare "right" right
+    done <- newEmptyMVar
+    thread <- forkIO (try @AsyncException (interpret (request pair)) >>= putMVar done)
+    starts <- traverse startedWithin [left, right]
+    within (killThread thread) >>= (@?= Just ())
+    within (takeMVar done) >>= (@?= Just (Left ThreadKilled))
+    starts @?= [Just "left", Just "right"]
+    traverse endedWithin [left, right] >>= (@?= [True, True])
 
 -- | One case of 'duringWait' in a directory of its own below the base.
 blockedCase :: FilePath -> (Int, String) -> IO (Maybe String, Either String (Maybe InterruptingSignal), Bool)
@@ -361,6 +410,23 @@ missingGuardReport = withBase $ \base -> exclusively $ do
     case failedWait of
         Just (Left GuardFailure) -> pure ()
         _ -> assertFailure "expected the missing report to fail the wait"
+
+-- | A guard withholds its reply until the test has tried to end all the groups.
+guardStarting :: Assertion
+guardStarting = withBase $ \base -> withStandInPipes base "starting" $ \pipes -> exclusively $ do
+    let executable = base </> "guard"
+        check :: String
+        check = "use IO::Select; IO::Select->new(\\*STDIN)->can_read(0) or exit 1; sysread(STDIN, my $request, 1); exit ($request ne q{K});"
+    standIn executable (["dd bs=1 count=1 >/dev/null 2>&1"] <> blockingLines "starting" pipes <> ["/usr/bin/perl -e " <> quoted check <> " && printf A >&0"])
+    supervisor <- newGuardedSupervisor (pure executable)
+    done <- newEmptyMVar
+    _ <- forkIO $ try @SomeException (startChild supervisor KilledAtOnce (proc "/bin/true" []) >>= endChild supervisor . snd) >>= putMVar done
+    started <- startedWithin pipes
+    stopped <- within (endChildren supervisor)
+    pipesReleased pipes
+    result <- within (takeMVar done)
+    (started, stopped) @?= (Just "starting", Just ())
+    fmap (either (Left . show) Right) result @?= Just (Right ())
 
 -- | The platform's numbers of the signals equal the numbers that the core reports in an exit status.
 signalNumbers :: Assertion
