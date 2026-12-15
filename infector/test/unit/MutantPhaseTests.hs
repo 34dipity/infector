@@ -1,3 +1,4 @@
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 {- | The mutant phase as a state machine, driven by an oracle of observations with a bound on its runs.
@@ -6,6 +7,7 @@ The properties compare the phase with the reach and with the model of its order,
 module MutantPhaseTests (mutantPhaseTests) where
 
 import Data.Bifunctor (first)
+import Data.Kind (Type)
 import Data.List (nub)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
@@ -18,7 +20,7 @@ import Data.Text qualified as Text
 import Hedgehog (Gen, PropertyT, annotate, assert, cover, evalEither, failure, forAll, property, withTests, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
-import Infector.Core.MutantPhase (MutantPhase (PhaseComplete, RunNext), startMutantPhase)
+import Infector.Core.MutantPhase (MutantPhase (MutantDecided, PhaseComplete, RunNext), startMutantPhase)
 import Infector.Core.Result (
     Classification (Decided, Undecided),
     MutantStatus (Killed, NotReached, Survived),
@@ -52,7 +54,13 @@ mutantPhaseTests =
             earlier <- mutantId 1
             drive 9 (const passedWithWitness) (phaseOf (Map.fromList [(later, Set.fromList ["pkg:test:b", "pkg:test:a"]), (earlier, Set.singleton "pkg:test:c")]))
                 @?= Right ([(earlier, "pkg:test:c"), (later, "pkg:test:a"), (later, "pkg:test:b")], [(earlier, Survived), (later, Survived)])
+        , testCase "announces a mutant without a reaching suite as not-reached before the next mutant's first run" $ do
+            earlier <- mutantId 1
+            later <- mutantId 2
+            steps 5 (const failedWithWitness) (phaseOf (Map.fromList [(earlier, Set.empty), (later, Set.singleton "pkg:test:a")]))
+                @?= Right ([Announced earlier NotReached, Ran (later, "pkg:test:a"), Announced later Killed], [(earlier, NotReached), (later, Killed)])
         , testProperty "asks only for runs of the reach, decides every mutant as the classification does, and follows the model's order" (withTests 300 (property phase))
+        , testProperty "announces every mutant once with the status that the end holds, after its last run and before the next mutant's first run" (withTests 300 (property announcements))
         , testProperty "gives each requested run the input's value for that mutant and that suite" (withTests 300 (property values))
         ]
 
@@ -66,15 +74,31 @@ passedWithWitness = RunObservation Passed Witnessed
 failedWithWitness :: RunObservation
 failedWithWitness = RunObservation Failed Witnessed
 
-{- | The runs that a phase asks for in their order, and the statuses at its end, given an oracle of observations.
-A phase that asks for more runs than the budget fails, so a wrong phase can't loop.
+-- | One step of a phase that isn't its end: a run that it asked for, or a mutant that it decided.
+type PhaseStep :: Type
+data PhaseStep = Ran (MutantId, Text) | Announced MutantId MutantStatus
+    deriving stock (Eq, Show)
+
+{- | The runs that a phase asks for and the mutants that it decides, in their order, and the statuses at its end, given an oracle of observations.
+A phase that asks for more runs than the budget fails, and so does one that decides more than 100 mutants.
+No input here holds that many, so a wrong phase can't loop.
 -}
+steps :: Int -> ((MutantId, Text) -> RunObservation) -> MutantPhase suite -> Either String ([PhaseStep], [(MutantId, MutantStatus)])
+steps budget oracle = go budget 100
+  where
+    go :: Int -> Int -> MutantPhase value -> Either String ([PhaseStep], [(MutantId, MutantStatus)])
+    go runs decisions step = case step of
+        PhaseComplete statuses -> Right ([], Map.toList statuses)
+        RunNext mutant suite _ continue
+            | runs <= 0 -> Left "the phase asked for more runs than its budget"
+            | otherwise -> first (Ran (mutant, suite) :) <$> go (runs - 1) decisions (continue (oracle (mutant, suite)))
+        MutantDecided mutant status next
+            | decisions <= 0 -> Left "the phase decided more mutants than its budget"
+            | otherwise -> first (Announced mutant status :) <$> go runs (decisions - 1) next
+
+-- | The runs that a phase asks for in their order, and the statuses at its end, given an oracle of observations.
 drive :: Int -> ((MutantId, Text) -> RunObservation) -> MutantPhase suite -> Either String ([(MutantId, Text)], [(MutantId, MutantStatus)])
-drive budget oracle step = case step of
-    PhaseComplete statuses -> Right ([], Map.toList statuses)
-    RunNext mutant suite _ continue
-        | budget <= 0 -> Left "the phase asked for more runs than its budget"
-        | otherwise -> first ((mutant, suite) :) <$> drive (budget - 1) oracle (continue (oracle (mutant, suite)))
+drive budget oracle = fmap (first (\made -> [run | Ran run <- made])) . steps budget oracle
 
 -- | The mutant id of 16 digits that end in this number.
 mutantId :: Int -> IO MutantId
@@ -131,14 +155,31 @@ phase = do
             fmap Decided status === Just (classifyMutant (observed suites made))
         | (mutant, suites) <- reach
         ]
-  where
-    genObservation :: Gen RunObservation
-    genObservation =
-        Gen.frequency
-            [ (4, pure passedWithWitness)
-            , (3, pure failedWithWitness)
-            , (1, Gen.element [RunObservation ending witness | ending <- [Passed, Failed, TimedOut, ExceededOutputLimit], witness <- [Witnessed, Unwitnessed]])
-            ]
+
+genObservation :: Gen RunObservation
+genObservation =
+    Gen.frequency
+        [ (4, pure passedWithWitness)
+        , (3, pure failedWithWitness)
+        , (1, Gen.element [RunObservation ending witness | ending <- [Passed, Failed, TimedOut, ExceededOutputLimit], witness <- [Witnessed, Unwitnessed]])
+        ]
+
+{- | A generated reach and an observation for each of its pairs, whose steps must hold each mutant's runs and then the mutant with its status at the end.
+The mutants follow the ascending order of their ids, so each announcement comes after its mutant's last run and before the next mutant's first run.
+-}
+announcements :: PropertyT IO ()
+announcements = do
+    count <- forAll (Gen.int (Range.linear 0 5))
+    mutants <- traverse (evalEither . parseMutantId . digitsOf) [1 .. count]
+    reach <- forAll (Map.fromList <$> traverse (\mutant -> (mutant,) . Set.fromList <$> Gen.subsequence ["pkg:test:a", "pkg:test:b", "pkg:test:c"]) mutants)
+    observations <- forAll (Map.fromList <$> traverse (\pair -> (pair,) <$> genObservation) [(mutant, suite) | (mutant, suites) <- Map.toList reach, suite <- Set.toList suites])
+    let oracle :: (MutantId, Text) -> RunObservation
+        oracle pair = Map.findWithDefault passedWithWitness pair observations
+    cover 10 "a mutant has no reaching suite" (any Set.null reach)
+    cover 10 "a mutant has more than one reaching suite" (any ((> 1) . Set.size) reach)
+    (made, ended) <- either (\problem -> annotate problem >> failure) pure (steps (Map.size observations) oracle (phaseOf reach))
+    map fst ended === Map.keys reach
+    made === concat [[step | step@(Ran (other, _)) <- made, other == mutant] <> [Announced mutant status] | (mutant, status) <- ended]
 
 -- | A generated reach whose value for each pair is the pair itself, so a run that carries another pair's value shows.
 values :: PropertyT IO ()
@@ -151,6 +192,7 @@ values = do
     let carried :: Int -> MutantPhase (MutantId, Text) -> [((MutantId, Text), (MutantId, Text))]
         carried budget step = case step of
             RunNext mutant suite value continue | budget > 0 -> ((mutant, suite), value) : carried (budget - 1) (continue observation)
+            MutantDecided _ _ next | budget > 0 -> carried (budget - 1) next
             _ -> []
         requested = carried 20 (startMutantPhase (Map.mapWithKey (\mutant suites -> Map.fromSet (mutant,) suites) reach))
     assert (not (null requested) || all Set.null reach)

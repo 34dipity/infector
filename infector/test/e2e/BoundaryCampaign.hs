@@ -1,11 +1,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module BoundaryCampaign (boundaryTests, withEligibility) where
+module BoundaryCampaign (boundaryTests, withEligibility, masked) where
 
 import CapturedRun (CapturedRun (runExitCode, runStandardError), describeRun, runCaptured)
 import Control.Monad (when)
 import Data.ByteString.Char8 qualified as Bytes
-import Data.List (intercalate, isInfixOf, isPrefixOf, partition)
+import Data.Char (isDigit)
+import Data.List (intercalate, isInfixOf, isPrefixOf, partition, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, isJust)
 import Data.Text qualified as Text
@@ -78,6 +79,26 @@ boundaryTests =
                 mapM_
                     (\line -> assertBool (describeRun result) (line `Text.isInfixOf` runStandardError result))
                     ["src/Eligibility.hs:4:31", "- eligible age minimumAge = age >= minimumAge", "+ eligible age minimumAge = age > minimumAge", "eligibility:test:ages", "Generic GHCi operator example", "infector run --mutant " <> boundary]
+        , testCase "writes the phase lines, the suite's line, the count, and each measured mutant's line in order before the final report" $
+            withEligibility $ \_ run -> do
+                (result, mutants) <- run []
+                boundary <- boundaryId mutants
+                negation <- case [mutantId m | m <- mutants, mutantStatus m == Killed] of
+                    [identifier] -> pure identifier
+                    _ -> assertFailure (describeRun result)
+                let printed = dropWhile (not . Text.isPrefixOf "infector: ") (Text.lines (runStandardError result))
+                    progress =
+                        [ "infector: checking the build's mutants"
+                        , "infector: running 1 suite twice without a mutation"
+                        , "infector: baseline eligibility:test:ages T s, deadline T s"
+                        , "infector: 2 mutants selected: 2 to measure"
+                        ]
+                            <> zipWith
+                                (\position line -> "infector: [" <> position <> "/2] " <> line <> " T s")
+                                ["1", "2"]
+                                (map snd (sortOn fst [(boundary, "survived src/Eligibility.hs:4:31 " <> boundary), (negation, "killed src/Eligibility.hs:4:31 " <> negation)]))
+                assertEqual (describeRun result) progress (map masked (take (length progress) printed))
+                assertEqual (describeRun result) ["infector: 1 killed, 1 survived"] (filter (Text.isPrefixOf "infector: ") (drop (length progress) printed))
         , testCase "GHCi evaluates each surviving operator example in the order original then mutant" $
             withEligibility $ \project run -> do
                 let fullyEvaluated :: [(String, [String])]
@@ -478,6 +499,15 @@ assertOperatorStatuses source expected =
         (result, selected) <- run []
         assertEqual (describeRun result) (ExitFailure 1) (runExitCode result)
         [(mutantOriginal m, mutantReplacement m, mutantStatus m) | m <- selected] @?= expected
+
+-- | The line with each time in seconds, such as the @0.2@ of @0.2 s@, replaced by @T@, since a time differs between runs.
+masked :: Text.Text -> Text.Text
+masked = Text.unwords . map (\word -> if isTime word then "T" else word) . Text.words
+  where
+    isTime :: Text.Text -> Bool
+    isTime word = case span isDigit (Text.unpack word) of
+        (_ : _, ['.', digit]) -> isDigit digit
+        _ -> False
 
 boundaryId :: [Mutant] -> IO Text.Text
 boundaryId mutants = case [mutantId m | m <- mutants, mutantOriginal m == ">=", mutantReplacement m == ">"] of

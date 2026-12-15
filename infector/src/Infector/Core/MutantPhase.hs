@@ -31,6 +31,8 @@ data MutantPhase suite
       The value is the one that the input gave for that mutant and that suite.
       -}
       RunNext MutantId Text suite (RunObservation -> MutantPhase suite)
+    | -- | The phase decided this mutant's status, which the end holds too, and this is the next step.
+      MutantDecided MutantId MutantStatus (MutantPhase suite)
     | -- | The phase ended with every mutant's status.
       PhaseComplete (Map MutantId MutantStatus)
 
@@ -41,6 +43,7 @@ Each run carries the input's value for its mutant and its suite, so the caller n
 After each run, @classifyMutant@ of the mutant's reach with the observations made so far decides whether the mutant leaves the phase.
 A mutant leaves the phase once that classification decides it, so a killing run ends the mutant's remaining runs.
 A mutant without a reaching suite leaves the phase as @not-reached@ without a run.
+Each mutant leaves through one 'MutantDecided' with its status, after its last run and before the next mutant's first run.
 The phase asks for no pair of a mutant and a suite twice and for no run of a suite outside a mutant's reach.
 The end holds every mutant of the input with its status.
 -}
@@ -58,5 +61,5 @@ startMutantPhase reach = nextMutant (Map.toAscList reach) Map.empty
     -}
     nextRun :: MutantId -> Map (Arg Text suite) (Maybe RunObservation) -> [(MutantId, Map Text suite)] -> Map MutantId MutantStatus -> MutantPhase suite
     nextRun mutant observed rest statuses = case classifyMutant observed of
-        Decided status -> nextMutant rest (Map.insert mutant status statuses)
+        Decided status -> MutantDecided mutant status (nextMutant rest (Map.insert mutant status statuses))
         Undecided (key@(Arg suite value) :| _) -> RunNext mutant suite value (\observation -> nextRun mutant (Map.insert key (Just observation) observed) rest statuses)

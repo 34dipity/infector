@@ -19,16 +19,18 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedSegment, InheritedValue), VariableChange (Removed, SetTo))
 import Infector.Core.Report (
+    CampaignProgress (BaselineMeasured, CheckingMutants, MutantMeasured, MutantsSelected, RunningBaselines),
     Report (Report, reportFiles, reportSuites),
     ReportedMutant (ReportedMutant),
     SuiteExecution (SuiteExecution),
     SuiteRecord (SuiteRecord, suiteEnvironment, suiteExecutable, suiteWorkingDirectory),
     encodeReport,
     encodeStrykerReport,
+    progressLine,
     terminalReport,
     terminalReportWithRuns,
  )
-import Infector.Core.Result (MutantStatus (Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus)
+import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus)
 import Infector.Core.Workspace (mutantRunPaths)
 import Infector.Protocol.Manifest (
     MutantRecord (
@@ -44,7 +46,7 @@ import Infector.Protocol.Manifest (
     ),
     mutantRecordId,
  )
-import Infector.Protocol.MutantIdentity (parseOperatorId, parseSourcePath, renderMutantId, sourceSpan)
+import Infector.Protocol.MutantIdentity (parseMutantId, parseOperatorId, parseSourcePath, renderMutantId, sourceSpan)
 import Infector.Protocol.SourceText (sourceText)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, assertFailure, testCase, (@?=))
@@ -170,6 +172,65 @@ reportTests =
                 @?= ["src/Layout.hs:2:5", "src/Layout.hs:10:3"]
         , orderTests
         , emptyTests
+        , progressTests
+        ]
+
+-- | The lines that a campaign writes while it runs, as exact text.
+progressTests :: TestTree
+progressTests =
+    testGroup
+        "progress"
+        [ testCase "renders each line, a count of one in the singular, and only the counts above zero beside the measured count" $ do
+            path <- valid (parseSourcePath "src/Text/Parsec/Char.hs")
+            site <- valid (sourceSpan 120 35 120 37)
+            identifier <- valid (parseMutantId "06096444d52ded14")
+            map
+                progressLine
+                [ CheckingMutants
+                , RunningBaselines 4
+                , RunningBaselines 1
+                , BaselineMeasured "parsec:test:parsec-issue127" 100000000 5000000
+                , BaselineMeasured "parsec:test:parsec-tests" 15100000000 45300000
+                , MutantsSelected 45 44 0
+                , MutantsSelected 1 0 0
+                , MutantsSelected 2 0 3
+                , MutantsSelected 3 1 2
+                , MutantMeasured 1 45 Killed path site identifier 100000000
+                , MutantMeasured 45 45 NotActivated path site identifier 15100000000
+                , MutantMeasured 1 1 Duplicate path site identifier 0
+                ]
+                @?= [ "infector: checking the build's mutants"
+                    , "infector: running 4 suites twice without a mutation"
+                    , "infector: running 1 suite twice without a mutation"
+                    , "infector: baseline parsec:test:parsec-issue127 0.1 s, deadline 5.0 s"
+                    , "infector: baseline parsec:test:parsec-tests 15.1 s, deadline 45.3 s"
+                    , "infector: 89 mutants selected: 45 to measure, 44 not-reached"
+                    , "infector: 1 mutant selected: 1 to measure"
+                    , "infector: 5 mutants selected: 2 to measure, 3 equivalent"
+                    , "infector: 6 mutants selected: 3 to measure, 1 not-reached, 2 equivalent"
+                    , "infector: [1/45] killed src/Text/Parsec/Char.hs:120:35 06096444d52ded14 0.1 s"
+                    , "infector: [45/45] not-activated src/Text/Parsec/Char.hs:120:35 06096444d52ded14 15.1 s"
+                    , "infector: [1/1] duplicate src/Text/Parsec/Char.hs:120:35 06096444d52ded14 0.0 s"
+                    ]
+        , testCase "rounds nanoseconds half up to tenths of a second and renders a negative time as zero" $ do
+            path <- valid (parseSourcePath "src/Layout.hs")
+            site <- valid (sourceSpan 1 1 1 2)
+            identifier <- valid (parseMutantId "0123456789abcdef")
+            let seconds :: Integer -> Text
+                seconds elapsed = Text.unwords (drop 5 (Text.words (progressLine (MutantMeasured 1 1 Survived path site identifier elapsed))))
+                deadline :: Int -> Text
+                deadline microseconds = Text.unwords (drop 6 (Text.words (progressLine (BaselineMeasured "layout:test:layout-test" 0 microseconds))))
+            map seconds [0, 49999999, 50000000, 149999999, 150000000, 999999999, 1000000000, 15049999999, 15050000000, -1, -100000000]
+                @?= ["0.0 s", "0.0 s", "0.1 s", "0.1 s", "0.2 s", "1.0 s", "1.0 s", "15.0 s", "15.1 s", "0.0 s", "0.0 s"]
+            map deadline [5000000, 49999, 50000, 12345678] @?= ["5.0 s", "0.0 s", "0.1 s", "12.3 s"]
+        , testCase "escapes a line feed and other steering characters in a path and a suite id" $ do
+            path <- valid (parseSourcePath "src/A\nB\x1b.hs")
+            site <- valid (sourceSpan 2 3 2 4)
+            identifier <- valid (parseMutantId "0123456789abcdef")
+            map progressLine [BaselineMeasured "layout:test:a\nb\x202e" 0 5000000, MutantMeasured 2 3 Timeout path site identifier 0]
+                @?= [ "infector: baseline layout:test:a<U+000A>b<U+202E> 0.0 s, deadline 5.0 s"
+                    , "infector: [2/3] timeout src/A<U+000A>B<U+001B>.hs:2:3 0123456789abcdef 0.0 s"
+                    ]
         ]
 
 -- | The order of suites, variables, files, and mutants that arrive in another order.

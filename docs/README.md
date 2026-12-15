@@ -29,6 +29,8 @@ Run `infector run --report json=report.json` to record which mutants are equival
 If the selection is empty or the checker certifies every selected mutant, the command exits with status 0 and starts no test executable.
 If any mutant needs measurement, each suite runs twice with tracing and then tests the unproven mutants it reached.
 A failed baseline stops the campaign with status 3.
+While a campaign runs, standard error shows its phase, each suite's longer baseline time with its deadline, and the number of mutants to measure.
+Each measured mutant then gets a line once the campaign decides its status, such as `infector: [1/2] survived src/Eligibility.hs:4:31 3675ea67442a428a 0.2 s`.
 An empty package or changed-line selection prints `0 mutants selected`.
 An absent `--mutant ID` exits with status 64 and identifies the missing ID.
 
