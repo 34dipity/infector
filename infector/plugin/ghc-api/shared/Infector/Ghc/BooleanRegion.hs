@@ -22,7 +22,6 @@ import GHC.Builtin.Names (fromIntegerName, gHC_CLASSES, gHC_INTERNAL_BASE, gHC_I
 import GHC.Builtin.Types (boolTy, charTy, falseDataCon, falseDataConId, intTy, integerTy, ordEQDataCon, ordGTDataCon, ordLTDataCon, trueDataCon, trueDataConId, wordTy)
 import GHC.Core (Expr (Var))
 import GHC.Core.ConLike (ConLike (RealDataCon))
-import GHC.Core.DataCon (DataCon)
 import GHC.Core.Predicate (getClassPredTys_maybe)
 import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.TyCo.Rep qualified as GHC
@@ -31,7 +30,7 @@ import GHC.Driver.DynFlags (DynFlags, targetPlatform, ways)
 import GHC.Driver.Env (HscEnv (hsc_plugins), hsc_units)
 import GHC.Driver.Plugins (Plugins (externalPlugins, loadedPlugins, staticPlugins))
 import GHC.Driver.Session (GeneralFlag (Opt_EnableRewriteRules, Opt_Hpc, Opt_InsertBreakpoints), gopt)
-import GHC.Hs (AbsBinds (abs_ev_vars), ExprLStmt, GRHS (GRHS), GRHSs (GRHSs), GhcTc, HsConDetails (PrefixCon), HsExpr (HsApp, HsCase, HsIf, HsLit, HsOverLit, HsPar, HsVar, NegApp, OpApp, XExpr), HsLit (HsChar, HsInt, XLit), HsLitTc (HsInteger), HsLocalBindsLR (EmptyLocalBinds), HsOverLit (OverLit), HsThingRn (OrigExpr), LGRHS, LHsExpr, LMatch, Match (Match), MatchGroup (MG), OverLitTc (OverLitTc), Pat (ConPat), StmtLR (BodyStmt), SyntaxExprTc (SyntaxExprTc), XXExprGhcTc (ConLikeTc, ExpandedThingTc, WrapExpr))
+import GHC.Hs (AbsBinds (abs_ev_vars), ExprLStmt, GRHS (GRHS), GhcTc, HsExpr (HsApp, HsCase, HsIf, HsLit, HsOverLit, HsPar, HsVar, NegApp, OpApp, XExpr), HsLit (HsChar, HsInt), HsOverLit (OverLit), HsThingRn (OrigExpr), LGRHS, LHsExpr, LMatch, MatchGroup (MG), OverLitTc (OverLitTc), StmtLR (BodyStmt), SyntaxExprTc (SyntaxExprTc), XXExprGhcTc (ConLikeTc, ExpandedThingTc, WrapExpr))
 import GHC.Parser.Annotation (getLocA, noLocA)
 import GHC.Platform (platformWordSizeInBytes)
 import GHC.Platform.Ways (Way (WayProf), hasWay)
@@ -48,6 +47,7 @@ import GHC.Unit.Module.Deps (ImportAvails (imp_mods, imp_orphs))
 import GHC.Unit.State (lookupPackageName)
 import GHC.Unit.Types (Module, ghcInternalUnit, mkModule, moduleUnit, toUnitId, unitIdString)
 import Infector.Ghc.Switch (switchPosition)
+import Infector.Ghc.Syntax (constructorArm, integerLiteral)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, PeerProof), RuleScope (RuleScope), provesPair)
 import Infector.Protocol.MutantIdentity (MutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
@@ -70,8 +70,9 @@ ruleScope flags compiler env = do
   where
     imports = tcg_imports env
     plugins = hsc_plugins compiler
-    base = lookupPackageName (hsc_units compiler) (PackageName (fsLit "base"))
-    standardModule m = moduleUnit m == ghcInternalUnit || Just (toUnitId (moduleUnit m)) == base
+    -- GHC 9.12 compiles a few standard modules in @ghc-prim@ and @ghc-bignum@, which GHC 9.14 merged into @ghc-internal@ and @base@.
+    standardUnits = mapMaybe (lookupPackageName (hsc_units compiler) . PackageName . fsLit) ["base", "ghc-prim", "ghc-bignum"]
+    standardModule m = moduleUnit m == ghcInternalUnit || toUnitId (moduleUnit m) `elem` standardUnits
 
 type Atom :: Type
 data Atom = Symbol Char | Constant Integer | Local Name | Switch MutantId (Maybe Int) | Unsupported
@@ -197,10 +198,9 @@ branches expression = case unLoc expression of
     _ -> Nothing
   where
     alternative :: LMatch GhcTc (LHsExpr GhcTc) -> Maybe (Bool, LHsExpr GhcTc)
-    alternative (L _ (Match _ _ (L _ [L _ (ConPat _ (L _ (RealDataCon constructor)) (PrefixCon []))]) (GRHSs _ (L _ (GRHS _ [] rhs) :| []) (EmptyLocalBinds _))))
-        | constructor == trueDataCon = Just (True, rhs)
-        | constructor == falseDataCon = Just (False, rhs)
-    alternative _ = Nothing
+    alternative arm = do
+        (constructor, rhs) <- constructorArm arm
+        (,rhs) <$> lookup constructor [(trueDataCon, True), (falseDataCon, False)]
 
 projectBranches :: Projection
 projectBranches guards active = walk
@@ -234,17 +234,20 @@ projectInteger aliases guards active = argument
             | isInternalName (varName identifier), eqType (idType identifier) integerTy -> [Local (varName identifier)]
         ([], HsOverLit _ (OverLit (OverLitTc False witness ty) _))
             | eqType ty integerTy -> literal witness
-        ([], HsLit _ (XLit (HsInteger _ n ty))) | eqType ty integerTy -> [Constant n]
+        ([], _) | Just (n, ty) <- integerLiteral syntax, eqType ty integerTy -> [Constant n]
         ([], NegApp _ inner (SyntaxExprTc negateExpression [WpHole] WpHole))
             | method negateExpression == Just negateName -> Symbol '-' : Constant 0 : argument inner
         _ -> [Unsupported]
     literal :: HsExpr GhcTc -> [Atom]
     literal (HsApp _ conversion value)
         | method (unLoc conversion) == Just fromIntegerName
-        , HsLit _ (XLit (HsInteger _ n ty)) <- unLoc value
+        , Just (n, ty) <- integerLiteral (unLoc value)
         , eqType ty integerTy =
             [Constant n]
-    literal (HsLit _ (XLit (HsInteger _ n ty))) | eqType ty integerTy = [Constant n]
+    literal expression
+        | Just (n, ty) <- integerLiteral expression
+        , eqType ty integerTy =
+            [Constant n]
     literal _ = [Unsupported]
     method :: HsExpr GhcTc -> Maybe Name
     method (XExpr (WrapExpr (WpCompose (WpEvApp (EvExpr (Var evidence))) (WpTyApp ty)) (HsVar _ binder)))
@@ -349,12 +352,8 @@ projectPath evidence guards active = walk
 
 orderingBranches :: LHsExpr GhcTc -> Maybe (LHsExpr GhcTc, LHsExpr GhcTc, LHsExpr GhcTc, LHsExpr GhcTc)
 orderingBranches (L _ (HsCase _ p (MG _ (L _ alternatives)))) | length alternatives == 3 = do
-    arms <- traverse alternative alternatives
+    arms <- traverse constructorArm alternatives
     (p,,,) <$> lookup ordLTDataCon arms <*> lookup ordEQDataCon arms <*> lookup ordGTDataCon arms
-  where
-    alternative :: LMatch GhcTc (LHsExpr GhcTc) -> Maybe (DataCon, LHsExpr GhcTc)
-    alternative (L _ (Match _ _ (L _ [L _ (ConPat _ (L _ (RealDataCon constructor)) (PrefixCon []))]) (GRHSs _ (L _ (GRHS _ [] rhs) :| []) (EmptyLocalBinds _)))) = Just (constructor, rhs)
-    alternative _ = Nothing
 orderingBranches _ = Nothing
 
 -- | Compare two independent activations in a condition including its outer negation switch.
@@ -412,7 +411,7 @@ projectTyped (ScalarEvidence aliases modulus) guards active = argument
             , varName (unLoc binder) == fromIntegerName
             , Just dict <- resolve Set.empty (varName ev)
             , standard gHC_INTERNAL_NUM (if eqType ty intTy then "$fNumInt" else "$fNumWord") dict
-            , HsLit _ (XLit (HsInteger _ n literalTy)) <- unLoc value
+            , Just (n, literalTy) <- integerLiteral (unLoc value)
             , eqType literalTy integerTy
             , abs n < 2 ^ (256 :: Int) ->
                 [Constant (if eqType ty intTy then machineInt n else n `mod` modulus)]

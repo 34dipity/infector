@@ -11,6 +11,7 @@ import Harness.Session (CompileRequest (requestCoreDump), Harness, Optimisation 
 import Harness.Workspace (withWorkspace)
 import Outcomes (assertCompiled)
 import PluginSessions (assertOnlyManifest)
+import PrimitiveNames (primitiveDuplication, stringDecoding)
 import SwitchBuilds (activeEnvironment, buildInstrumented, instrumentedRequest, moduleManifest, printing, programSession, runProgram, siteId)
 import SwitchPrograms (
     Program (Program, programBaseline, programDirectory),
@@ -65,8 +66,8 @@ sharedProbeTest harness =
         result <- compile harness request
         assertCompiled result
         core <- simplifiedCore request (programDirectory activation </> "Arithmetic.hs")
-        Text.count "GHC.Internal.Prim.noDuplicate#" core @?= 1
-        let decoders = Text.count "GHC.Internal.CString.unpackCString#" core
+        Text.count primitiveDuplication core @?= 1
+        let decoders = Text.count stringDecoding core
         assertBool ("expected at most one decoder for mutant ids and two for environment names, found " <> show decoders) (decoders <= 3)
 
 {- | At @-O1@, the simplified Core of @Main@ names the guard of the @INLINE@ function's mutant, because @Main@ inlines the function together with its switch.

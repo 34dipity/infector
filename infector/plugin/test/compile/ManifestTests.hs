@@ -33,7 +33,7 @@ manifestTests :: Harness -> TestTree
 manifestTests harness =
     testGroup
         "manifest"
-        ([mutableModuleTest harness optimisation | optimisation <- [minBound .. maxBound]] <> [atomicWriteTest harness, unitIndependenceTest harness, excludedEvidenceTest harness, writtenIdentityTest harness] <> concat [[booleanEvidenceTest harness optimisation, nestedEvidenceTest harness optimisation, nonstandardEvidenceTest harness optimisation] | optimisation <- [minBound .. maxBound]])
+        ([mutableModuleTest harness optimisation | optimisation <- [minBound .. maxBound]] <> [atomicWriteTest harness, unitIndependenceTest harness, excludedEvidenceTest harness, writtenIdentityTest harness, bignumImportEvidenceTest harness] <> concat [[booleanEvidenceTest harness optimisation, nestedEvidenceTest harness optimisation, nonstandardEvidenceTest harness optimisation] | optimisation <- [minBound .. maxBound]])
 
 nonstandardEvidenceTest :: Harness -> Optimisation -> TestTree
 nonstandardEvidenceTest harness optimisation =
@@ -118,6 +118,20 @@ writtenIdentityTest harness = testCase "keeps source calls to id outside the Boo
     bytes <- Char8.readFile (interface <> manifestSuffix)
     assertBool "installs the connective mutation" (Char8.isInfixOf "and-to-or" bytes)
     assertBool "requires measurement for the written call" (not (Char8.isInfixOf "\"replacement\": \"|00\"" bytes))
+
+{- | A module that imports the module of integer operations through @base@ keeps its Boolean proofs with rewrite rules on.
+GHC 9.12 defines that module in @ghc-bignum@, and GHC 9.14 defines it in @base@.
+-}
+bignumImportEvidenceTest :: Harness -> TestTree
+bignumImportEvidenceTest harness = testCase "keeps Boolean proofs over an import of GHC.Num.Integer" . withWorkspace $ \workspace -> do
+    let path = workspaceRoot workspace </> "Logic.hs"
+    Char8.writeFile path "module Logic where\nimport GHC.Num.Integer (integerAdd)\nsame :: Bool -> Bool\nsame p = p && p\nsucceeding :: Integer -> Integer\nsucceeding = integerAdd 1\n"
+    session <- writeSessionFile workspace (workspaceRoot workspace) [path]
+    result <- compile harness (withPlugin workspace O1 [sessionPath session] [path])
+    assertCompiled result
+    interface <- interfaceOf result "Logic"
+    bytes <- Char8.readFile (interface <> manifestSuffix)
+    assertBool "retains the proof of the connective mutation" (Char8.isInfixOf "\"replacement\": \"|00\"" bytes)
 
 excludedEvidenceTest :: Harness -> TestTree
 excludedEvidenceTest harness =
