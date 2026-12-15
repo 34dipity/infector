@@ -2,7 +2,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 {- | The native JSON report of a campaign: its suites, how to run each of them outside cabal, and the result of every mutant.
-The encoder derives the summary and the exit code from the mutants, so a report never disagrees with itself.
+The encoder counts the listed mutants and records the campaign's exit code.
 -}
 module Infector.Core.Report (
     Report (..),
@@ -46,7 +46,7 @@ import Infector.Core.EnvironmentChange (
  )
 import Infector.Core.ExitStatus (ExitStatus, completedExitStatus, exitStatusCode)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
-import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Pending, Survived, Timeout), RunObservation, Summary, observationStatus, renderMutantStatus, summarize, summaryCount)
+import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Pending, Survived, Timeout), RunObservation, Summary, observationStatus, renderMutantStatus, summarize, summaryCount, summaryScore)
 import Infector.Core.Workspace (CampaignInput, MutantRunPaths (mutantRunStandardError, mutantRunStandardOutput), inputName)
 import Infector.Protocol.Json (Json (JsonArray, JsonNumber, JsonObject, JsonString), renderJson)
 import Infector.Protocol.Manifest (IgnoreDirective (directiveReason, directiveSpan), MutantRecord (mutantBoundaryOperand, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan, mutantVariant), RejectedCandidate, directiveMembers, mutantKeyMembers, mutantOrder, mutantRecordId, reportedCandidateJson)
@@ -286,7 +286,8 @@ The object @summary@ counts each status, including @equivalent@.
 It counts @duplicate@ and @pending@ only when the report holds a mutant with that status.
 The score numerator counts kills and the denominator counts killed, surviving, and unreached mutants.
 The @exit-code@ member gives the outcome of the command.
-The encoder derives the counters from the statuses of the listed mutants, and the exit code from the exit status of a completed campaign with those statuses.
+The encoder counts the listed mutants and derives the default exit status from the counts.
+An interruption, a rejected request, or an explicit score threshold supplies the exit status instead.
 
 The array @files@ holds the files in the ascending order of their paths, and a file without mutants stays with an empty array.
 Each file has @path@ and @mutants@.
@@ -468,9 +469,9 @@ summaryJson :: Maybe ExitStatus -> [MutantStatus] -> Json
 summaryJson failure statuses =
     JsonObject $
         [(renderMutantStatus status, JsonNumber (summaryCount status summary)) | status <- [minBound .. maxBound], status `notElem` [Duplicate, Pending] || summaryCount status summary > 0]
-            <> [("score", JsonObject [("numerator", JsonNumber killed), ("denominator", JsonNumber (sum [summaryCount status summary | status <- [Killed, Survived, NotReached]]))])]
+            <> [("score", JsonObject [("numerator", JsonNumber killed), ("denominator", JsonNumber counted)])]
             <> [("exit-code", JsonNumber (exitStatusCode (fromMaybe (completedExitStatus summary) failure)))]
   where
-    killed = summaryCount Killed summary
+    (killed, counted) = summaryScore summary
     summary :: Summary
     summary = summarize statuses

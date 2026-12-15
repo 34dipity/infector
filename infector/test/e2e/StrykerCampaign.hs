@@ -11,9 +11,9 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf16LE, encodeUtf16LE)
 import Data.Text.IO qualified as TextIO
-import NativeReport (Mutant (mutantId, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan), SourceSpan (SourceSpan))
+import NativeReport (Mutant (mutantId, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan), Report (reportSummary), SourceSpan (SourceSpan), Summary (summaryExitCode, summaryKilled, summarySurvived), readReport)
 import System.Directory (createDirectoryLink, doesDirectoryExist)
-import System.Exit (ExitCode (ExitFailure))
+import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, (</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase, (@?=))
@@ -46,6 +46,30 @@ strykerTests =
                             [(location, edit)] -> patchAt viewerPrefix location edit strykerSource @?= patched
                             _ -> assertFailure "expected the same mutant ID in both reports"
                     _ -> assertFailure (describeRun result)
+        , testCase "changing the minimum score preserves the Stryker report and reuses both measurements" $
+            withEligibility $ \project run -> do
+                let journal = project </> "dist-infector/infector/journal.jsonl"
+                    check output options code = do
+                        let file = takeDirectory project </> output
+                        (result, _) <- run (["--report", "stryker=" <> file] <> options)
+                        let details = describeRun result
+                        assertEqual details (if code == 0 then ExitSuccess else ExitFailure code) (runExitCode result)
+                        report <- readReport (takeDirectory project </> "report.json") >>= either assertFailure pure
+                        let summary = reportSummary report
+                        assertEqual details (1, 1, code) (summaryKilled summary, summarySurvived summary, summaryExitCode summary)
+                        pure (result, file)
+                (_, original) <- check "default.json" [] 1
+                before <- Bytes.readFile journal
+                viewer <- Bytes.readFile original
+                let reused name flags code = do
+                        (result, file) <- check name flags code
+                        let output = runStandardError result
+                        assertBool (describeRun result) ("the journal decides 2 of the 2 mutants" `Text.isInfixOf` output)
+                        assertBool (describeRun result) ("score 1/2" `Text.isInfixOf` output)
+                        Bytes.readFile journal >>= (@?= before)
+                        Bytes.readFile file >>= (@?= viewer)
+                reused "equal.json" ["--min-score", "50", "--jobs=2"] 0
+                reused "below.json" ["--min-score=50.0000000000000001"] 1
         , testCase "rejects destinations shared through a directory alias before running Cabal" $
             withEligibility $ \project run -> do
                 let alias = project </> "linked"

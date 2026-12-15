@@ -1670,15 +1670,24 @@ The score is the number of `killed` mutants divided by the sum of `killed`, `sur
 The score over reached mutants divides `killed` by the sum of `killed` and `survived`.
 A zero denominator yields the value `no data` and never a sentinel number.
 
+The [score threshold](adr/compare-the-exact-mutation-score-with-a-minimum.md) applies to completed campaigns.
+A single surviving or unreached mutant fails the default gate.
+With `--min-score PCT`, compare the unrounded score with an inclusive percentage.
+Let `a / b` be the percentage, `k` the number of kills, and `n` the denominator.
+The gate passes when `100 * k * b >= a * n`.
+Both products use arbitrary-precision integers.
+For a zero denominator, keep the default outcome.
+Changing the threshold leaves the journal, replay commands, and Stryker thresholds unchanged.
+
 The exit status summarizes the campaign, and the statuses form one closed set that `Infector.Core.ExitStatus` names.
 Status 0 means that the campaign completed, the gate passed, and nothing remained inconclusive.
 A completed campaign without mutants exits with status 0, and so does a campaign of `killed` and `ignored` mutants alone.
-Status 1 means that the campaign completed with at least one `survived` or `not-reached` mutant.
+Status 1 means that the completed campaign fell short of the score threshold.
 Status 2 means that the campaign completed and the definitive results pass, but inconclusive results remain.
 Status 3 means that the baseline failed or proved unstable, and status 4 means that the instrumented build failed.
 Status 5 means an infrastructure error and status 64 means a usage error.
 A reused record gives its pair the observation of its run, which `classifyMutant` decides as it decides a run's.
-The statuses, both reports, and the exit status thus equal those of a campaign that measured every pair itself.
+A campaign that measures every pair with the same threshold produces the same results and exit status.
 A campaign that `SIGINT`, `SIGQUIT`, `SIGTERM`, or `SIGHUP` interrupts ends by that signal, which a shell reports as 128 plus the signal's number, and the next campaign resumes from the journal.
 `SIGKILL` leaves no status of infector's own.
 
@@ -1772,7 +1781,7 @@ The `score` object records kills as its numerator and killed, surviving, and unr
 A report with no suite launches records `baseline` as `not-run`.
 A completed measurement records `passed`.
 The encoder derives the counters from the statuses of the listed mutants.
-A completed campaign also derives its exit code from the mutant statuses.
+A completed campaign derives its exit code from the mutant statuses and the score threshold.
 An interrupted campaign records 128 plus its signal's number, and its `summary` counts `pending`.
 A request for a rejected candidate records exit code 64.
 Each element of `files` names a mutable source file by its `path` relative to the project root and lists its `mutants` and `rejected` candidates.
@@ -1811,12 +1820,16 @@ The proposed GitHub report would write escaped GitHub Actions annotations with a
 
 ## Command-line surface
 
-The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
+The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
 `infector --help`, `infector run -h`, and `infector help run` show the available options without opening a project.
 `--fresh` takes no journaled run and starts another journal, and like `--group-duplicates`, it takes no value and may appear once.
 `--jobs N` accepts a positive decimal count that fits in an `Int`.
 It defaults to one, may occur once, and leaves [Cabal's own build limit](https://cabal.readthedocs.io/en/stable/cabal-project-description-file.html#cfg-field-jobs) unchanged.
 The count never enters the journal's inputs.
+`--min-score PCT` accepts one unsigned percentage from 0 to 100 inclusive.
+Write one or more ASCII digits.
+A fractional part starts with a period and requires at least one digit.
+A sign, exponent, percent sign, or repeated option gives status 64 before a build.
 
 `--report` accepts `json=PATH` for native JSON and `stryker=PATH` for a Stryker viewer.
 Both formats record the source used to validate the manifest and the same mutant IDs.
@@ -1887,7 +1900,7 @@ The test for staleness precedes selection by ID and changed lines.
 ```text
 infector run [SCOPE...] [--suite NAME]... [--operators LIST] [--since REF]
              [--timeout-factor X] [--timeout-floor DUR]
-             [--min-score PCT] [--report json=PATH|stryker=PATH|github]...
+             [--report json=PATH|stryker=PATH|github]...
              [--fresh] [--builddir DIR] [--cabal-arg ARG]...
              [--plugin-package-db DIR --plugin-unit-id ID]
 infector list [SCOPE...] ...

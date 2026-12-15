@@ -21,6 +21,7 @@ import Infector.Core.Result (
     renderMutantStatus,
     summarize,
     summaryCount,
+    summaryScore,
  )
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
@@ -52,6 +53,11 @@ resultTests =
             , testProperty "gives counters that add up to the number of statuses" $ property $ do
                 statuses <- forAll (Gen.list (Range.linear 0 30) Gen.enumBounded)
                 sum [summaryCount status (summarize statuses) | status <- allStatuses] === length statuses
+            , testProperty "scores kills over killed, survived, and not-reached mutants alone" $ property $ do
+                statuses <- forAll (Gen.list (Range.linear 0 30) Gen.enumBounded)
+                summaryScore (summarize statuses) === (length (filter (== Killed) statuses), length (filter (`elem` [Killed, Survived, NotReached]) statuses))
+            , testCase "leaves duplicates, equivalent, ignored, inconclusive, and pending mutants out of the score" $
+                summaryScore (summarize ([minBound .. maxBound] <> [Killed, Survived])) @?= (2, 5)
             ]
         ]
   where

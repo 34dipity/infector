@@ -1,5 +1,6 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 {- | The decisions that the adapter of @infector run@ would otherwise make on its own, each a pure function.
 The adapter only reads, writes, and starts processes, and these functions decide what it reads and writes.
@@ -10,7 +11,8 @@ module Infector.Core.Pipeline (
     cabalRequest,
     currentHashes,
     reportedFiles,
-    RunOutcome (..),
+    RunOutcome (UsageFailed, HelpRequested, CampaignStopped, CampaignCompleted, CampaignInterrupted),
+    campaignCompletedWith,
     InterruptionPoint (..),
     outcomeExit,
     interpretedExit,
@@ -85,14 +87,14 @@ import Infector.Core.CampaignFailure (
 import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
 import Infector.Core.CaptureProtocol (CabalEnvironmentFailure (SnapshotWithoutVariables), Salt, Snapshot, cabalEnvironment, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
-import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderUsageError, usageText)
+import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), MinimumScore, PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderMinimumScore, renderUsageError, usageText)
 import Infector.Core.EnvironmentChange (unicodeText)
-import Infector.Core.ExitStatus (ExitStatus (GatePassed, InfrastructureError, Interrupted, UsageError), completedExitStatus)
+import Infector.Core.ExitStatus (ExitStatus (GatePassed, InfrastructureError, Interrupted, UsageError), ScoreComparison (FallsBelowMinimum, MeetsMinimum, NoScoreData), compareScore, completedExitStatus, scoredExitStatus)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.Interruption (InterruptingSignal, Waited, signalName, waited)
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Report (summaryLine)
-import Infector.Core.Result (MutantStatus (Pending), Summary, summaryCount)
+import Infector.Core.Result (MutantStatus (Pending), Summary, summaryCount, summaryScore)
 import Infector.Core.Toolchain (Toolchain (toolchainCompiler), servedToolchains, servesToolchain)
 import Infector.Core.Workspace (buildDirectory, projectPath, reportPath, sessionFilePath)
 import Infector.Protocol.Digest (Digest, parseDigest)
@@ -173,11 +175,23 @@ data RunOutcome
     | HelpRequested
     | -- | The campaign stopped with this failure before it had results.
       CampaignStopped CampaignFailure
-    | -- | The campaign completed with these counts of its results.
-      CampaignCompleted Summary [Text]
+    | -- | The counts, terminal report, and optional threshold of a completed campaign.
+      CompletedWithGate Summary [Text] (Maybe MinimumScore)
     | -- | This signal interrupted the campaign at this point.
       CampaignInterrupted InterruptingSignal InterruptionPoint
     deriving stock (Eq, Show)
+
+-- | Match any completed campaign or construct one with the default gate.
+pattern CampaignCompleted :: Summary -> [Text] -> RunOutcome
+pattern CampaignCompleted summary lines' <- CompletedWithGate summary lines' _
+  where
+    CampaignCompleted summary lines' = CompletedWithGate summary lines' Nothing
+
+{-# COMPLETE UsageFailed, HelpRequested, CampaignStopped, CampaignCompleted, CampaignInterrupted #-}
+
+-- | Construct a completed campaign with an optional score threshold.
+campaignCompletedWith :: Maybe MinimumScore -> Summary -> [Text] -> RunOutcome
+campaignCompletedWith threshold summary lines' = CompletedWithGate summary lines' threshold
 
 -- | Where a signal interrupted a campaign.
 type InterruptionPoint :: Type
@@ -196,14 +210,31 @@ Requested help goes to standard output and succeeds.
 A usage error gives its line, then the lines of the usage text, and @UsageError@.
 A campaign failure gives the lines of its rendering and its own exit status.
 A completed campaign gives its terminal report and the status derived from its counts.
+An explicit threshold adds one line and selects 'scoredExitStatus'.
 -}
 outcomeExit :: RunOutcome -> ([Text], ExitStatus)
 outcomeExit outcome = case outcome of
     HelpRequested -> (Text.lines usageText, GatePassed)
     UsageFailed failure -> (renderUsageError failure : Text.lines usageText, UsageError)
     CampaignStopped failure -> (Text.lines (renderCampaignFailure failure), campaignExitStatus failure)
-    CampaignCompleted summary lines' -> (lines', completedExitStatus summary)
+    CompletedWithGate summary lines' Nothing -> (lines', completedExitStatus summary)
+    CompletedWithGate summary lines' (Just threshold) -> (lines' <> [scoreLine threshold summary], scoredExitStatus threshold summary)
     CampaignInterrupted signal point -> (interruptedLines signal point, Interrupted signal)
+
+-- | Compare the exact counts with the threshold as entered.
+scoreLine :: MinimumScore -> Summary -> Text
+scoreLine threshold summary = "infector: score " <> number kills <> "/" <> number counted <> " " <> comparison <> " the minimum of " <> renderMinimumScore threshold <> "%"
+  where
+    (kills, counted) = summaryScore summary
+
+    comparison :: Text
+    comparison = case compareScore threshold summary of
+        MeetsMinimum -> "meets"
+        FallsBelowMinimum -> "falls below"
+        NoScoreData -> "has no data for"
+
+    number :: Int -> Text
+    number = Text.pack . show
 
 {- | The lines of an interrupted campaign, which name the signal.
 Among the mutant runs, the counts of the statuses come first, and the last line names the mutants left to measure, which are the @pending@ ones.

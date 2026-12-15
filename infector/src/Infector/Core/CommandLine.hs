@@ -5,7 +5,15 @@
 -- | Campaign arguments, help requests, and usage errors for the @infector@ executable.
 module Infector.Core.CommandLine (
     Command (CampaignCommand, RunCommand, GroupedRunCommand, ShowHelp),
-    RunSettings (..),
+    RunSettings (RunSettings),
+    runGrouping,
+    runJournal,
+    runJobs,
+    runMinimumScore,
+    MinimumScore,
+    parseMinimumScore,
+    renderMinimumScore,
+    minimumScoreFraction,
     JournalUse (..),
     RunOptions (..),
     Grouping (..),
@@ -20,7 +28,7 @@ module Infector.Core.CommandLine (
 
 import Control.Monad (foldM)
 import Data.ByteString qualified as Bytes
-import Data.Char (isAlphaNum, isAscii, ord)
+import Data.Char (isAlphaNum, isAscii, isDigit, ord)
 import Data.Kind (Type)
 import Data.List (isPrefixOf)
 import Data.Maybe (catMaybes, maybeToList)
@@ -55,15 +63,65 @@ pattern GroupedRunCommand journal options <- CampaignCommand (RunSettings GroupD
 
 {-# COMPLETE RunCommand, GroupedRunCommand, ShowHelp #-}
 
--- | How to measure the selection in 'RunOptions'.
+-- | How to measure the selection in t'RunOptions' and check its score.
 type RunSettings :: Type
-data RunSettings = RunSettings
+data RunSettings = GatedRunSettings
     { runGrouping :: Grouping
+    -- ^ Whether to measure one representative for proven duplicates.
     , runJournal :: JournalUse
+    -- ^ Whether to reuse measurements from the journal.
     , runJobs :: Int
     -- ^ The positive limit on simultaneous suite runs.
+    , runMinimumScore :: Maybe MinimumScore
+    -- ^ The threshold from @--min-score@, or 'Nothing' for the default gate.
     }
     deriving stock (Eq, Show)
+
+-- | Match any settings or construct settings with the default gate.
+pattern RunSettings :: Grouping -> JournalUse -> Int -> RunSettings
+pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _
+  where
+    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing
+
+{-# COMPLETE RunSettings #-}
+
+-- | An inclusive score threshold with its original spelling and exact percentage.
+type MinimumScore :: Type
+data MinimumScore = MinimumScore Text Integer Integer
+    deriving stock (Eq, Show)
+
+{- | Parse an unsigned decimal percentage from 0 to 100 inclusive.
+The integer part needs at least one ASCII digit.
+A period requires at least one fractional digit.
+The parser preserves leading and trailing zeros.
+-}
+parseMinimumScore :: String -> Maybe MinimumScore
+parseMinimumScore value = case break (== '.') value of
+    (whole, []) -> percentage whole ""
+    (whole, _ : fraction@(_ : _)) -> percentage whole fraction
+    _ -> Nothing
+  where
+    percentage :: String -> String -> Maybe MinimumScore
+    percentage whole fraction
+        -- 'isDigit' accepts the ASCII digits alone.
+        | not (null whole) && all isDigit digits && numerator <= 100 * scale = Just (MinimumScore (Text.pack value) numerator scale)
+        | otherwise = Nothing
+      where
+        digits = whole <> fraction
+
+        numerator :: Integer
+        numerator = foldl' (\total digit -> 10 * total + toInteger (ord digit - ord '0')) 0 digits
+
+        scale :: Integer
+        scale = 10 ^ length fraction
+
+-- | The exact spelling of the threshold.
+renderMinimumScore :: MinimumScore -> Text
+renderMinimumScore (MinimumScore text _ _) = text
+
+-- | The percentage as a numerator and a power of ten.
+minimumScoreFraction :: MinimumScore -> (Integer, Integer)
+minimumScoreFraction (MinimumScore _ numerator scale) = (numerator, scale)
 
 -- | Whether the campaign takes the journal's records instead of runs, which @--fresh@ decides.
 type JournalUse :: Type
@@ -118,6 +176,7 @@ The two plugin options may be supplied together to override the bundled plugin.
 @--report@ may appear any number of times, and its value is a format, @=@, and a path, where the format is @json@ or @stryker@.
 @--group-duplicates@ and @--fresh@ take no value, and each may appear once.
 @--jobs@ takes a positive decimal value that fits in an 'Int' and defaults to one.
+@--min-score@ takes a percentage that 'parseMinimumScore' accepts, and it may appear once.
 An empty value fails with 'EmptyValue' before any other rule for that value, and an unknown option fails with 'UnknownOption' whether a value follows it or not.
 A bare @--@ is an unknown option too, since @run@ takes no argument that isn't an option.
 A value of @--plugin-unit-id@ with a lone surrogate, which GHC gives for bytes that aren't UTF-8, fails with 'UnitIdNotUnicode'.
@@ -157,7 +216,7 @@ hasHelpFlag (argument : rest)
 
 -- | An option of @run@.
 type RunOption :: Type
-data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs
+data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore
     deriving stock (Bounded, Enum, Eq)
 
 -- | The name of an option on the command line.
@@ -172,6 +231,7 @@ optionName option = case option of
     Group -> "--group-duplicates"
     Fresh -> "--fresh"
     Jobs -> "--jobs"
+    MinScore -> "--min-score"
 
 -- | Each option of @run@ that takes a value by its name on the command line.
 runOptionNames :: [(String, RunOption)]
@@ -255,8 +315,12 @@ runCommand values = do
     journal <- flagOf Fresh ReuseJournal DiscardJournal values
     grouping <- flagOf Group MeasureIndividually GroupDuplicates values
     jobs <- maybe (Right 1) jobCount =<< optionalValue Jobs
-    pure (CampaignCommand (RunSettings grouping journal jobs) options)
+    minimumScore <- traverse minimumScoreOf =<< optionalValue MinScore
+    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore) options)
   where
+    minimumScoreOf :: String -> Either UsageError MinimumScore
+    minimumScoreOf value = maybe (Left (InvalidMinimumScore value)) Right (parseMinimumScore value)
+
     plugin :: Either UsageError (Maybe PluginLocation)
     plugin = case (valuesOf PluginPackageDb, valuesOf PluginUnitId) of
         ([], []) -> Right Nothing
@@ -335,6 +399,8 @@ data UsageError
     | InvalidMutantId String
     | -- | The job limit isn't a positive decimal integer in range.
       InvalidJobs String
+    | -- | The score threshold isn't an unsigned decimal percentage from 0 to 100.
+      InvalidMinimumScore String
     deriving stock (Eq, Show)
 
 {- | The usage error as one line that starts with @infector: @, names the error, and then names the offending argument after a colon.
@@ -345,6 +411,7 @@ renderUsageError :: UsageError -> Text
 renderUsageError failure = case failure of
     InvalidMutantId value -> naming "expected a mutant ID of 16 lowercase hexadecimal digits" value
     InvalidJobs value -> naming "expected a positive decimal integer for --jobs" value
+    InvalidMinimumScore value -> naming "expected a decimal percentage from 0 to 100 for --min-score" value
     NoCommand -> "infector: no command"
     UnknownCommand argument -> naming "unknown command" argument
     UnknownOption argument -> naming "unknown option" argument
@@ -366,7 +433,7 @@ renderUsageError failure = case failure of
 usageText :: Text
 usageText =
     Text.unlines
-        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--fresh] [--report FORMAT=PATH]..."
+        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
         , ""
         , "Find changes to Haskell source that the project's tests miss."
         , "Skip test execution for Boolean edits proven equivalent."
@@ -378,6 +445,7 @@ usageText =
         , "  --mutant ID              run only this mutant against the current tests"
         , "  --group-duplicates       measure one representative of proven duplicate edits"
         , "  --jobs N                 run at most N suites at once (default 1)"
+        , "  --min-score PCT          fail when the score falls below PCT percent (0 to 100)"
         , "  --fresh                  reuse no journaled run and start another journal"
         , "  --since REF              select mutations on lines changed since a Git commit"
         , "  --report json=PATH       write the native report in JSON to PATH, once for each option"

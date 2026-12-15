@@ -17,6 +17,7 @@ module Infector.Core.Result (
     Summary,
     summarize,
     summaryCount,
+    summaryScore,
 ) where
 
 import Data.Foldable (toList)
@@ -214,3 +215,9 @@ summaryCount status summary = case status of
     Equivalent -> summaryEquivalent summary
     Duplicate -> summaryDuplicate summary
     Pending -> summaryPending summary
+
+{- | The score counts kills over killed, surviving, and unreached mutants.
+A zero denominator means no data.
+-}
+summaryScore :: Summary -> (Int, Int)
+summaryScore summary = (summaryKilled summary, summaryKilled summary + summarySurvived summary + summaryNotReached summary)

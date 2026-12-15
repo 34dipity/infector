@@ -1,22 +1,29 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 -- | The exit statuses of @infector@, how the process ends with one, and the status of a completed campaign.
 module ExitStatusTests (exitStatusTests) where
 
-import Hedgehog (forAll, property, (===))
+import Data.Ratio ((%))
+import Hedgehog (assert, cover, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
+import Infector.Core.CommandLine (parseMinimumScore)
 import Infector.Core.ExitStatus (
     ExitStatus (BaselineFailed, BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError),
     ProcessEnd (EndBySignal, ExitWithStatus),
     ProcessPlace (AnyOtherProcess, FirstProcess),
+    ScoreComparison (FallsBelowMinimum, MeetsMinimum, NoScoreData),
+    compareScore,
     completedExitStatus,
     exitStatusCode,
     processEnd,
     processPlace,
+    scoredExitStatus,
  )
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate))
-import Infector.Core.Result (MutantStatus (Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), summarize)
+import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), summarize)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, assertFailure, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
 
 exitStatusTests :: TestTree
@@ -39,6 +46,7 @@ exitStatusTests =
                     ]
         , processEndTests
         , completedTests
+        , minimumScoreTests
         ]
 
 -- | How the process ends, from its place, the recorded signal, and the status.
@@ -85,9 +93,69 @@ completedTests =
     completes :: String -> [MutantStatus] -> ExitStatus -> TestTree
     completes description statuses status = testCase ("completes " <> description) (completedExitStatus (summarize statuses) @?= status)
 
-    -- The rule, written over the statuses themselves.
-    expected :: [MutantStatus] -> ExitStatus
-    expected statuses
-        | any (`elem` [Survived, NotReached]) statuses = UndetectedMutants
-        | any (`elem` [NotActivated, Timeout, OutputLimit]) statuses = InconclusiveResults
-        | otherwise = GatePassed
+-- | The rule, written over the statuses themselves.
+expected :: [MutantStatus] -> ExitStatus
+expected statuses
+    | any (`elem` [Survived, NotReached]) statuses = UndetectedMutants
+    | any (`elem` [NotActivated, Timeout, OutputLimit]) statuses = InconclusiveResults
+    | otherwise = GatePassed
+
+-- | Check the outcome at an inclusive score threshold.
+minimumScoreTests :: TestTree
+minimumScoreTests =
+    testGroup
+        "minimum score"
+        [ testCase "passes at 65.625% with 21 kills out of 32 and fails at a slightly higher threshold" $ do
+            let statuses = replicate 21 Killed <> replicate 6 Survived <> replicate 5 NotReached <> replicate 12 Equivalent <> replicate 10 Duplicate
+            length statuses @?= 54
+            gates "65.625" statuses MeetsMinimum GatePassed
+            gates "65.62500000000001" statuses FallsBelowMinimum UndetectedMutants
+            gates "65.624999999999999999999" statuses MeetsMinimum GatePassed
+            gates "65.625" (NotActivated : statuses) MeetsMinimum InconclusiveResults
+        , testCase "distinguishes decimal thresholds on either side of one third and two thirds" $ do
+            gates "33.33333333333333333333" [Killed, Survived, NotReached] MeetsMinimum GatePassed
+            gates "33.33333333333333333334" [Killed, Survived, NotReached] FallsBelowMinimum UndetectedMutants
+            gates "66.66666666666666666666" [Killed, Killed, Survived] MeetsMinimum GatePassed
+            gates "66.66666666666666666667" [Killed, Killed, Survived] FallsBelowMinimum UndetectedMutants
+        , testCase "includes both endpoints" $ do
+            gates "0" [Survived, NotReached] MeetsMinimum GatePassed
+            gates "0.000" [Survived, Timeout] MeetsMinimum InconclusiveResults
+            gates "100" [Killed, Killed, Ignored, Equivalent, Duplicate] MeetsMinimum GatePassed
+            gates "100.0" [Killed, Survived] FallsBelowMinimum UndetectedMutants
+        , testCase "lets inconclusive results decide the status only if the score passes" $ do
+            gates "50" [Killed, Survived, Timeout, OutputLimit] MeetsMinimum InconclusiveResults
+            gates "50.1" [Killed, Survived, Timeout, OutputLimit] FallsBelowMinimum UndetectedMutants
+        , testCase "has no data without a counted mutant and keeps the status of the results" $ do
+            gates "50" [] NoScoreData GatePassed
+            gates "0" [Ignored, Equivalent, Duplicate] NoScoreData GatePassed
+            gates "100" [Timeout, Ignored] NoScoreData InconclusiveResults
+        , testProperty "compares the exact score with the minimum as rational numbers" $ property $ do
+            statuses <- forAll (Gen.list (Range.linear 0 40) Gen.enumBounded)
+            whole <- forAll (Gen.integral (Range.linear 0 100))
+            fraction <- forAll (Gen.string (Range.linear 0 24) Gen.digit)
+            let value = show whole <> (if null fraction then "" else '.' : fraction)
+                percent = whole % 1 + foldl' (\total digit -> 10 * total + toInteger (fromEnum digit - fromEnum '0')) 0 fraction % 10 ^ length fraction
+                kills = toInteger (length (filter (== Killed) statuses))
+                counted = toInteger (length (filter (`elem` [Killed, Survived, NotReached]) statuses))
+                summary = summarize statuses
+                comparison
+                    | counted == 0 = NoScoreData
+                    | 100 * kills % counted >= percent = MeetsMinimum
+                    | otherwise = FallsBelowMinimum
+                status = case comparison of
+                    NoScoreData -> expected statuses
+                    FallsBelowMinimum -> UndetectedMutants
+                    MeetsMinimum
+                        | any (`elem` [NotActivated, Timeout, OutputLimit]) statuses -> InconclusiveResults
+                        | otherwise -> GatePassed
+            cover 5 "meets" (comparison == MeetsMinimum)
+            cover 5 "falls below" (comparison == FallsBelowMinimum)
+            case parseMinimumScore value of
+                Nothing -> assert (percent > 100)
+                Just threshold -> (compareScore threshold summary, scoredExitStatus threshold summary) === (comparison, status)
+        ]
+  where
+    gates :: String -> [MutantStatus] -> ScoreComparison -> ExitStatus -> Assertion
+    gates value statuses comparison status = case parseMinimumScore value of
+        Just threshold -> (compareScore threshold (summarize statuses), scoredExitStatus threshold (summarize statuses)) @?= (comparison, status)
+        Nothing -> assertFailure ("expected a minimum for " <> value)
