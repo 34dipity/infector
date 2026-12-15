@@ -17,6 +17,10 @@ module LayoutProject (
     runDirectoryOf,
     expectedReport,
     expectedReportWithRuns,
+    completedReport,
+    interruptedReport,
+    interruptedGroupedReport,
+    groupedWorld,
     planWith,
     actsOf,
     twoSuiteWorld,
@@ -29,26 +33,31 @@ module LayoutProject (
     otherSource,
 ) where
 
-import CampaignWorld (Entry (Directory, RegularFile), SuiteAct (SuiteAct), World (World, worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldElapsed, worldEntries, worldEnvironment, worldExecutable, worldLog, worldRandom, worldRoot, worldSeparator, worldSuites, worldUnwritable), WorldCabal (WorldCabal, cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalPrepended, cabalRemoved, cabalSession, cabalSuites), cabalSpelling, (</>))
+import CampaignWorld (Entry (Directory, RegularFile), SuiteAct (SuiteAct), World (World, worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldElapsed, worldEntries, worldEnvironment, worldExecutable, worldInterruption, worldLog, worldRandom, worldRoot, worldSeparator, worldSuites, worldUnwritable, worldWaits), WorldCabal (WorldCabal, cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalPrepended, cabalRemoved, cabalSession, cabalSuites), cabalSpelling, interfaceResponse, (</>))
 import CompositionExamples (composedOf)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as Lazy
 import Data.Kind (Type)
-import Data.List (sortOn, stripPrefix)
+import Data.List (sort, sortOn, stripPrefix)
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
+import Infector.BundledPlugin (bundledPluginBuild)
 import Infector.Core.CaptureProtocol (RunId, runIdOf, saltFromBytes)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (Removed, SetTo))
+import Infector.Core.ExitStatus (ExitStatus (Interrupted))
+import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
-import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithSources)
+import Infector.Core.Report (BaselineStatus (BaselinePassed), Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithDuplicates)
 import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Survived))
 import Infector.Core.Workspace (runDirectory, sessionFilePath)
+import Infector.Protocol.BooleanProof (ProofInput (PeerProof), RuleScope (RuleScope), encodeRuleScope)
 import Infector.Protocol.Digest (digestOf)
 import Infector.Protocol.Manifest (
     Instrumentation (Instrumentation),
@@ -59,6 +68,7 @@ import Infector.Protocol.Manifest (
     SourceFile (SourceFile),
     encodeManifest,
     mutantRecordId,
+    withProofInputs,
  )
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath, parseOperatorId, parseSourcePath, renderMutantId, sourceSpan)
 import Infector.Protocol.Path (parseAbsolutePath)
@@ -241,8 +251,35 @@ projectWorld values suites =
         , worldSuites = Map.fromList [(executable, acts) | (_, executable, acts) <- suites]
         , worldUnwritable = Set.empty
         , worldCapacity = Map.empty
+        , worldInterruption = Nothing
+        , worldWaits = 0
         , worldLog = []
         }
+
+{- | A world of the project as 'projectWorld' gives it, whose cabal writes manifests of the bundled plugin, with a certificate of the pair of the two smallest mutant ids.
+The manifest of @src/Layout.hs@ sits beside the module's compiler interface, which names the witness of a compilation with the rewriting of rules off.
+A campaign with @--group-duplicates@ thus may take the mutant of the greater id as the duplicate of the other.
+-}
+groupedWorld :: Fixture -> World -> World
+groupedWorld values world = world{worldCabal = cabal{cabalOutputs = filter ((`notElem` replaced) . fst) (cabalOutputs cabal) <> grouped}}
+  where
+    cabal = worldCabal world
+    directory :: FilePath
+    directory = "build/layout-0/build/"
+    replaced = [directory <> "Layout.infector.json", directory <> "Other.infector.json"]
+    witness = root </> "dist-infector" </> directory <> "Layout.hi.infector-rules"
+    scope = encodeRuleScope bundledPluginBuild (fixtureDigest values) (RuleScope True Nothing)
+    bundled manifest = manifest{manifestPlugin = PluginIdentity "0" bundledPluginBuild}
+    records = map fst (fixtureRecords values)
+    certified = case sort (fixtureIds values) of
+        left : right : _ -> withProofInputs (Instrumentation records [] []) (Map.singleton left [PeerProof right [1] [1] "%?!>0[4]uu" "%?l0[4]uu"])
+        _ -> Instrumented (Instrumentation records [] [])
+    grouped =
+        [ (directory <> "Layout.hi", RegularFile (interfaceResponse [(witness, scope)]))
+        , (directory <> "Layout.hi.infector-rules", RegularFile scope)
+        , (directory <> "Layout.hi.infector.json", RegularFile (encodeManifest (bundled (manifestOf values (fixtureLayout values) "Layout" layoutSource records)){manifestOutcome = certified}))
+        , (directory <> "Other.infector.json", RegularFile (encodeManifest (bundled (manifestOf values (fixtureOther values) "Other" otherSource []))))
+        ]
 
 manifestOf :: Fixture -> SourcePath -> Text -> ByteString -> [MutantRecord] -> Manifest
 manifestOf values path moduleName source records =
@@ -287,10 +324,38 @@ expectedReport values =
     expectedReportWithRuns values [(suiteId, suiteExecutable)] [[(suiteId, Killed)], [(suiteId, Survived)], [], [(suiteId, NotActivated)]]
 
 expectedReportWithRuns :: Fixture -> [(Text, FilePath)] -> [[(Text, MutantStatus)]] -> ByteString
-expectedReportWithRuns values suites runs =
-    encodeReportWithSources
+expectedReportWithRuns values = reportOf values Nothing (map snd (fixtureRecords values))
+
+-- | The report of a completed campaign of the default project, whose mutants have these statuses and these runs, both in the order of the fixture's ids.
+completedReport :: Fixture -> [MutantStatus] -> [[(Text, MutantStatus)]] -> ByteString
+completedReport values statuses = reportOf values Nothing statuses [(suiteId, suiteExecutable)]
+
+{- | The report of a campaign of the default project that this signal interrupted among the mutant runs.
+The mutants have these statuses and these runs, both in the order of the fixture's ids.
+-}
+interruptedReport :: Fixture -> InterruptingSignal -> [MutantStatus] -> [[(Text, MutantStatus)]] -> ByteString
+interruptedReport values signal statuses = reportOf values (Just (Interrupted signal)) statuses [(suiteId, suiteExecutable)]
+
+{- | The report of a campaign of the grouped project that this signal interrupted among the mutant runs, with these duplicates, each by its id and its representative's.
+The mutants have these statuses and these runs, both in the order of the fixture's ids.
+-}
+interruptedGroupedReport :: Fixture -> InterruptingSignal -> Map MutantId MutantId -> [MutantStatus] -> [[(Text, MutantStatus)]] -> ByteString
+interruptedGroupedReport values signal duplicates statuses = reportWithDuplicates values duplicates (Just (Interrupted signal)) statuses [(suiteId, suiteExecutable)]
+
+{- | The report with this exit status of a failure, these statuses of the mutants, these suites, and these runs.
+The statuses and the runs follow the order of the fixture's ids.
+-}
+reportOf :: Fixture -> Maybe ExitStatus -> [MutantStatus] -> [(Text, FilePath)] -> [[(Text, MutantStatus)]] -> ByteString
+reportOf values = reportWithDuplicates values Map.empty
+
+-- | The report as 'reportOf' gives it, with these duplicates, each by its id and its representative's.
+reportWithDuplicates :: Fixture -> Map MutantId MutantId -> Maybe ExitStatus -> [MutantStatus] -> [(Text, FilePath)] -> [[(Text, MutantStatus)]] -> ByteString
+reportWithDuplicates values duplicates failure statuses suites runs =
+    encodeReportWithDuplicates
+        duplicates
+        BaselinePassed
         (Map.mapMaybe sourceText (Map.fromList [(fixtureLayout values, layoutSource), (fixtureOther values, otherSource)]))
-        Nothing
+        failure
         Map.empty
         (Map.fromList (zip (fixtureIds values) (map Map.fromList runs)))
         ( Report
@@ -310,7 +375,7 @@ expectedReportWithRuns values suites runs =
                 ]
             )
             ( Map.fromList
-                [ (fixtureLayout values, [ReportedMutant record status | (record, status) <- sortOn (mutantRecordId (fixtureLayout values) . fst) (fixtureRecords values)])
+                [ (fixtureLayout values, [ReportedMutant record status | (record, status) <- sortOn (mutantRecordId (fixtureLayout values) . fst) (zip (map fst (fixtureRecords values)) statuses)])
                 , (fixtureOther values, [])
                 ]
             )

@@ -69,6 +69,7 @@ interpreterFileTests =
             , testCase "writes the exact bytes, replaces an existing file, and leaves no other entry" writeExactBytes
             , testCase "replaces a file by a rename, so a hard link to the old file keeps the old bytes" writeByRename
             , testCase "replaces a symbolic link at the path by the written file and leaves the link's target" writeOverLink
+            , testCase "writes through the one temporary file of the path, removes a stale one without following its link, and leaves no other entry" writeOverStaleTemporary
             , testCase "refreshes a registration only when its installed directories disagree with the active build" libraryRegistration
             , testCase "answers false for a missing parent and a directory, leaves the directory, and leaves no other entry" writeFailures
             , testCase "gives a written file the permission bits of a plainly created file beside it" writePermissions
@@ -295,6 +296,30 @@ writeExactBytes = withBase $ \base -> do
     second <- expectedBytes path
     names <- namesIn directory
     (new, first, replaced, second, names) @?= (True, exactBytes, True, "short\n", ["report.json"])
+
+{- | A write after an earlier write left its temporary file, and another after it left a symbolic link there to a file elsewhere.
+A process that a signal ends during a write leaves its temporary file.
+Each write thus goes through the one temporary file that 'temporaryPath' names and removes a stale one first.
+The removal never follows the link, and each write leaves the target alone in its directory.
+-}
+writeOverStaleTemporary :: Assertion
+writeOverStaleTemporary = withBase $ \base -> do
+    let directory = base </> "written"
+        path = directory </> "report.json"
+        temporary = temporaryPath path
+        target = base </> "elsewhere"
+    createDirectory directory
+    ByteString.writeFile target "target\n"
+    ByteString.writeFile temporary "{\"format\":"
+    replaced <- answer (WriteFileAtomically path "first\n" id)
+    first <- expectedBytes path
+    afterStale <- namesIn directory
+    createFileLink target temporary
+    linked <- answer (WriteFileAtomically path "second\n" id)
+    second <- expectedBytes path
+    afterLink <- namesIn directory
+    kept <- expectedBytes target
+    (replaced, first, afterStale, linked, second, afterLink, kept) @?= (True, "first\n", ["report.json"], True, "second\n", ["report.json"], "target\n")
 
 {- | A hard link in another directory to the old file, made before the write.
 A write that puts a new file in place by a rename leaves the link with the old bytes, and a write into the old file changes both.

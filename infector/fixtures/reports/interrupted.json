@@ -1,0 +1,161 @@
+{
+  "format": "infector-report",
+  "format-number": 4,
+  "baseline": "passed",
+  "suites": [
+    {
+      "id": "layout:test:layout-doctest",
+      "executable": "/work/layout/dist-infector/build/aarch64-osx/ghc-9.14.1/layout-0.1.0.0/t/layout-doctest/build/layout-doctest/layout-doctest",
+      "working-directory": "/work/layout",
+      "cabal-environment": {
+        "HASKELL_DIST_DIR": "dist-infector/build/aarch64-osx/ghc-9.14.1/layout-0.1.0.0/t/layout-doctest",
+        "layout_datadir": "/work/layout/."
+      },
+      "cabal-search-paths": {},
+      "cabal-removed": []
+    },
+    {
+      "id": "layout:test:layout-test",
+      "executable": "/work/layout/dist-infector/build/aarch64-osx/ghc-9.14.1/layout-0.1.0.0/t/layout-test/build/layout-test/layout-test",
+      "working-directory": "/work/layout",
+      "cabal-environment": {
+        "HASKELL_DIST_DIR": "dist-infector/build/aarch64-osx/ghc-9.14.1/layout-0.1.0.0/t/layout-test",
+        "layout_datadir": "/work/layout/."
+      },
+      "cabal-search-paths": {
+        "PATH": [
+          {
+            "kind": "added",
+            "segment": "/work/layout/dist-infector/build/aarch64-osx/ghc-9.14.1/layout-0.1.0.0/x/layout-tool/build/layout-tool"
+          },
+          {
+            "kind": "inherited-segment",
+            "index": 0
+          },
+          {
+            "kind": "inherited-segment",
+            "index": 2
+          }
+        ],
+        "XDG_DATA_DIRS": [
+          {
+            "kind": "added",
+            "segment": "/work/layout/share"
+          },
+          {
+            "kind": "inherited-value"
+          }
+        ]
+      },
+      "cabal-removed": [
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH"
+      ]
+    }
+  ],
+  "summary": {
+    "killed": 1,
+    "survived": 1,
+    "not-reached": 1,
+    "not-activated": 0,
+    "timeout": 0,
+    "output-limit": 0,
+    "ignored": 1,
+    "equivalent": 0,
+    "pending": 1,
+    "score": {
+      "numerator": 1,
+      "denominator": 3
+    },
+    "exit-code": 130
+  },
+  "files": [
+    {
+      "path": "app/Main.hs",
+      "mutants": [
+        {
+          "id": "7adb0275e1222b62",
+          "operator": "arithmetic-operator",
+          "variant": "plus-to-minus",
+          "span": {
+            "start-line": 5,
+            "start-column": 14,
+            "end-line": 5,
+            "end-column": 15
+          },
+          "original": "+",
+          "replacement": "-",
+          "status": "not-reached"
+        }
+      ],
+      "rejected": []
+    },
+    {
+      "path": "src/Layout.hs",
+      "mutants": [
+        {
+          "id": "b7a283aa95a37618",
+          "operator": "arithmetic-operator",
+          "variant": "plus-to-minus",
+          "span": {
+            "start-line": 6,
+            "start-column": 28,
+            "end-line": 6,
+            "end-column": 29
+          },
+          "original": "+",
+          "replacement": "-",
+          "status": "killed"
+        },
+        {
+          "id": "03cf385f2685a28a",
+          "operator": "arithmetic-operator",
+          "variant": "minus-to-plus",
+          "span": {
+            "start-line": 9,
+            "start-column": 15,
+            "end-line": 9,
+            "end-column": 16
+          },
+          "original": "-",
+          "replacement": "+",
+          "status": "survived"
+        },
+        {
+          "id": "be0f7d7953e78b75",
+          "operator": "arithmetic-operator",
+          "variant": "plus-to-minus",
+          "span": {
+            "start-line": 12,
+            "start-column": 20,
+            "end-line": 12,
+            "end-column": 21
+          },
+          "original": "+",
+          "replacement": "-",
+          "status": "pending"
+        },
+        {
+          "id": "0e5988db2a3d2934",
+          "operator": "arithmetic-operator",
+          "variant": "plus-to-minus",
+          "span": {
+            "start-line": 15,
+            "start-column": 9,
+            "end-line": 15,
+            "end-column": 10
+          },
+          "original": "+",
+          "replacement": "-",
+          "status": "ignored"
+        }
+      ],
+      "rejected": []
+    },
+    {
+      "path": "src/Layout/Internal.hs",
+      "mutants": [],
+      "rejected": []
+    }
+  ]
+}

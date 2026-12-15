@@ -1,0 +1,382 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+{- | The contract of the interpreter's waits under a supervisor whose record the test sets, with real processes in a real temporary tree.
+Each stand-in is a shell script that the test writes into its tree, and the interpreter starts it as a suite, a compiler, or a package tool.
+A stand-in that blocks never ends by itself, and its pipes tell the test when it started and when its group ended, as "StandInPipes" says.
+The test sets the supervisor's record and never signals a process itself.
+Every case that starts a process holds the process-wide lock, so no other test's child inherits the test's pipes.
+-}
+module InterpreterInterruptionContract (interpreterInterruptionTests) where
+
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
+import Control.Exception (SomeException, try)
+import Control.Monad (void)
+import Data.ByteString qualified as ByteString
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.Kind (Type)
+import Data.Map.Strict qualified as Map
+import Data.Text qualified as Text
+import Data.Text.Encoding (encodeUtf8)
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTime)
+import Infector.Adapter.CampaignInterpreter (interpretProjectWithin, performWithin)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, endChildren, interruptIfRecorded, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
+import Infector.Core.BuildPlan (UnitId (UnitId))
+import Infector.Core.CampaignProgram (Program, Step (InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
+import Infector.Core.CommandLine (PluginLocation (PluginLocation))
+import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
+import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
+import InterpreterTree (withBase)
+import ProcessLock (exclusively)
+import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
+import System.Directory (createDirectory, doesPathExist, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
+import System.Exit (ExitCode (ExitFailure))
+import System.FilePath (takeDirectory, (<.>), (</>))
+import System.Info (os)
+import System.Process (proc)
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit (Assertion, assertBool, testCase, (@?=))
+
+interpreterInterruptionTests :: TestTree
+interpreterInterruptionTests =
+    testGroup
+        "interrupted waits"
+        [ testCase "answers each wait with the recorded signal before it starts a process, and starts none" beforeStart
+        , testCase "answers the project's lock with the recorded signal before it takes the lock, and performs no request" lockBeforeStart
+        , testCase "ends the group of a suite, a suite with a deadline, two compilers, and a package tool once the record is set during the wait, and answers with the signal" duringWait
+        , testCase "starts no package tool after the record ended the compiler's wait" noLaterChild
+        , testCase "ends the wait for a compiler's output at the record while a process outside the compiler's group holds the output, and closes infector's end of it" heldOutput
+        , testCase "ends the group of a running child for a second signal" secondSignal
+        , testCase "ends a suite whose group ignores SIGTERM at once, whatever the grace of a building child" suiteAtOnce
+        , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
+        , testCase "ends a building child's group that outlives SIGTERM with SIGKILL once the grace passed" buildingAfterGrace
+        , testCase "ends a building child's group that outlives SIGTERM at once for a second signal" buildingSecondSignal
+        , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
+        , testCase "takes a signal less than a second after the first or before its reading as the same interruption, and one a second after it as the second signal" deliveryWindow
+        , testCase "answers a child that SIGTERM ended with the signal that the record gets within a twentieth of a second, and a child that SIGKILL ended at once" lateRecord
+        , testCase "keeps the signal of a program that ran below a linked plugin library when the link's temporary directory can't go" linkedLibrary
+        ]
+
+-- | A waiting request, whose answer the cases inspect only for its signal.
+type AnyStep :: Type
+data AnyStep = forall a. AnyStep (Step (Waited a))
+
+-- | The five waiting requests that a case can perform without the search path, each of which starts the stand-in at this path in this directory.
+waitingSteps :: FilePath -> FilePath -> [AnyStep]
+waitingSteps directory executable =
+    [ suiteStep directory executable
+    , AnyStep (RunWithDeadline 20000000 (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") id)
+    , AnyStep (InterfaceUsesManifest executable (directory </> "Module.hi.infector.json") "edits" id)
+    , AnyStep (ReadInterfaceEvidence executable (directory </> "Module.hi") Nothing id)
+    , AnyStep (RegisteredPluginLibrary directory executable (PluginLocation (directory </> "db") (UnitId "infector-plugin-0-inplace")) id)
+    ]
+
+-- | The run of the suite at this path in this directory, as 'RunSuite' starts it.
+suiteStep :: FilePath -> FilePath -> AnyStep
+suiteStep directory executable = AnyStep (RunSuite (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") id)
+
+-- | A run of the stand-in at this path in this directory, with a trace directory beside it.
+suiteRun :: FilePath -> FilePath -> SuiteRun
+suiteRun directory executable = SuiteRun executable [] directory (Map.fromList [("INFECTOR_TRACE", directory </> "trace")]) (directory </> "trace")
+
+-- | The signal of each case by its position, so five or more cases cover every signal.
+signalFor :: Int -> InterruptingSignal
+signalFor index = cycle [minBound .. maxBound] !! index
+
+-- | The signal of a request's answer under the supervisor, nothing for an answer of its own, or the fixed line.
+interruptionOf :: Supervisor -> AnyStep -> IO (Either String (Maybe InterruptingSignal))
+interruptionOf supervisor (AnyStep step) = either (Left . show) (Right . waited Just (const Nothing)) <$> performWithin supervisor step
+
+-- | Writes an executable stand-in at this path with these lines after its first.
+standIn :: FilePath -> [String] -> IO ()
+standIn path body = do
+    ByteString.writeFile path (encodeUtf8 (Text.pack (unlines ("#!/bin/sh" : body))))
+    permissions <- getPermissions path
+    setPermissions path (setOwnerExecutable True permissions)
+
+-- | A shell word that holds this text as it stands.
+quoted :: String -> String
+quoted text = "'" <> concatMap (\character -> if character == '\'' then "'\\''" else [character]) text <> "'"
+
+-- | The output of a compiler's @--info@ whose library directory sits in this directory, so the package tool beside the compiler is the one found.
+infoOutput :: FilePath -> String
+infoOutput directory = "printf '%s\\n' " <> quoted (show [("LibDir" :: String, directory </> "lib"), ("Project version", "9.14.2")])
+
+{- | Each request with the record set before it starts: the answer is the signal, and no stand-in started.
+The stand-in leaves a sentinel when it runs, so a missing sentinel shows that nothing started.
+-}
+beforeStart :: Assertion
+beforeStart = withBase $ \base -> exclusively $ do
+    let executable = base </> "sentinel-stand-in"
+        sentinel = base </> "started"
+        cases :: [(Int, AnyStep)]
+        cases = zip [0 ..] (waitingSteps base executable)
+    standIn executable [": > " <> quoted sentinel, infoOutput base]
+    answers <- traverse (\(index, step) -> newSupervisor >>= \supervisor -> recordSignal supervisor (signalFor index) >> within (interruptionOf supervisor step)) cases
+    ran <- doesPathExist sentinel
+    (answers, ran) @?= ([Just (Right (Just (signalFor index))) | (index, _) <- cases], False)
+
+-- | The project's lock with the record set: the answer is the signal, and the program's first request, which makes a directory, never runs.
+lockBeforeStart :: Assertion
+lockBeforeStart = withBase $ \base -> do
+    supervisor <- newSupervisor
+    _ <- recordSignal supervisor Terminate
+    answer <- within (interpretProjectWithin supervisor (request (MakeDirectories [base </> "made"] ())))
+    made <- doesPathExist (base </> "made")
+    (fmap (fmap (waited Just (const Nothing))) answer, made) @?= (Just (Right (Just Terminate)), False)
+
+{- | Starts the request in a thread of its own, waits for the stand-in's start line, and applies the action to the supervisor.
+It gives the start line, the request's answer, and whether the liveness pipe ended.
+A request that gives no answer within ten seconds, or that fails with an exception, gives its failure as text.
+-}
+blockedRequest :: Supervisor -> AnyStep -> StandInPipes -> IO () -> IO (Maybe String, Either String (Maybe InterruptingSignal), Bool)
+blockedRequest supervisor step pipes act = (\(line, answer, ended, _) -> (line, answer, ended)) <$> blockedWait (interruptionOf supervisor step) pipes act
+
+-- | Runs the wait as 'blockedRequest' runs a request, and also gives the seconds from the action's start to the wait's answer.
+blockedWait :: IO (Either String (Maybe InterruptingSignal)) -> StandInPipes -> IO () -> IO (Maybe String, Either String (Maybe InterruptingSignal), Bool, Double)
+blockedWait wait pipes act = do
+    answer <- newEmptyMVar
+    _ <- forkIO (try @SomeException wait >>= putMVar answer)
+    line <- startedWithin pipes
+    acted <- getMonotonicTime
+    act
+    result <- within (takeMVar answer)
+    answered <- getMonotonicTime
+    ended <- endedWithin pipes
+    pure (line, maybe (Left "no answer within ten seconds") (either (Left . show) id) result, ended, answered - acted)
+
+-- | The wait for a building child that the stand-in at this path starts, with the signal of an interruption, or nothing when the child ended.
+buildingWait :: Supervisor -> FilePath -> IO (Either String (Maybe InterruptingSignal))
+buildingWait supervisor executable =
+    Right . either (\(Interruption signal) -> Just signal) (const Nothing)
+        <$> try @Interruption (startChild supervisor TerminatedFirst (proc executable []) >>= awaitChild supervisor . snd)
+
+{- | A suite stand-in that ignores @SIGTERM@ under a grace of a minute for a building child.
+The record ends its group at once, so the answer arrives within ten seconds.
+-}
+suiteAtOnce :: Assertion
+suiteAtOnce = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> exclusively $ do
+    let executable = base </> "stand-in"
+    standIn executable ("trap '' TERM" : blockingLines "suite" pipes)
+    supervisor <- newSupervisorWithGrace 60000000
+    result <- blockedRequest supervisor (suiteStep base executable) pipes (void (recordSignal supervisor Terminate))
+    result @?= (Just "suite", Right (Just Terminate), True)
+
+{- | A building stand-in that ends by @SIGTERM@ and leaves a marker in its handler, under a grace of a minute.
+The answer within ten seconds and the marker show that @SIGTERM@ came first and ended the group.
+-}
+buildingTerminated :: Assertion
+buildingTerminated = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
+    let executable = base </> "stand-in"
+        marker = base </> "terminated"
+        handler = "trap " <> quoted ("printf '%s\\n' terminated > " <> quoted marker <> "; exit 143") <> " TERM"
+        (opening, waiting) = splitAt 2 (blockingLines "builder" pipes)
+    standIn executable (opening <> [handler] <> waiting)
+    supervisor <- newSupervisorWithGrace 60000000
+    (line, answer, ended, _) <- blockedWait (buildingWait supervisor executable) pipes (void (recordSignal supervisor Interrupt))
+    noted <- notedWithin marker
+    (line, answer, ended, noted) @?= (Just "builder", Right (Just Interrupt), True, Just ["terminated"])
+
+{- | A building stand-in whose group outlives @SIGTERM@, under a grace of three tenths of a second.
+The marker shows that @SIGTERM@ came first, and the group still ends, no sooner than the grace after the record.
+-}
+buildingAfterGrace :: Assertion
+buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
+    let executable = base </> "stand-in"
+        marker = base </> "terminated"
+    standIn executable (outlivingLines marker "builder" pipes)
+    supervisor <- newSupervisorWithGrace 300000
+    (line, answer, ended, seconds) <- blockedWait (buildingWait supervisor executable) pipes (void (recordSignal supervisor Hangup))
+    noted <- notedWithin marker
+    (line, answer, ended, noted) @?= (Just "builder", Right (Just Hangup), True, Just ["term"])
+    assertBool ("expected the group to end no sooner than the grace, but it ended after " <> show seconds <> " s") (seconds >= 0.3)
+
+{- | A building stand-in whose group outlives @SIGTERM@, under a grace of a minute.
+Once the marker shows the first signal's @SIGTERM@, ending every child's group as a second signal does ends the group within ten seconds.
+-}
+buildingSecondSignal :: Assertion
+buildingSecondSignal = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
+    let executable = base </> "stand-in"
+        marker = base </> "terminated"
+    standIn executable (outlivingLines marker "builder" pipes)
+    supervisor <- newSupervisorWithGrace 60000000
+    (line, answer, ended, _) <-
+        blockedWait (buildingWait supervisor executable) pipes $ do
+            _ <- recordSignal supervisor Terminate
+            notedWithin marker >>= (@?= Just ["term"])
+            endChildren supervisor
+    (line, answer, ended) @?= (Just "builder", Right (Just Terminate), True)
+
+{- | Each blocking request: the test waits for the stand-in's line, sets the record, and expects the signal as the answer and the end of the liveness pipe.
+The compiler of the last request answers @--info@, so the stand-in that blocks there is the package tool beside it.
+-}
+duringWait :: Assertion
+duringWait = withBase $ \base -> do
+    let names :: [String]
+        names = ["suite", "deadline-suite", "manifest-compiler", "evidence-compiler", "package-tool"]
+    results <- traverse (blockedCase base) (zip [0 ..] names)
+    results @?= [(Just name, Right (Just (signalFor index)), True) | (index, name) <- zip [0 ..] names]
+
+-- | One case of 'duringWait' in a directory of its own below the base.
+blockedCase :: FilePath -> (Int, String) -> IO (Maybe String, Either String (Maybe InterruptingSignal), Bool)
+blockedCase base (index, name) = do
+    let directory = base </> name
+        executable = directory </> "stand-in"
+    createDirectory directory
+    withStandInPipes directory name $ \pipes -> exclusively $ do
+        if name == "package-tool"
+            then standIn executable [infoOutput directory] >> standIn (directory </> "ghc-pkg") (blockingLines name pipes)
+            else standIn executable (blockingLines name pipes)
+        supervisor <- newSupervisor
+        blockedRequest supervisor (waitingSteps directory executable !! index) pipes (void (recordSignal supervisor (signalFor index)))
+
+{- | A process outside the compiler's group keeps its output open during the interface query or @--info@.
+The compiler ends at once or waits for that process, and the test sets the record once the process started.
+Each wait answers with the signal, and infector closes its end of the output, so the process's write after the test releases it fails.
+-}
+heldOutput :: Assertion
+heldOutput = withBase $ \base -> do
+    let cases :: [(Int, Bool)]
+        cases = [(index, waits) | index <- [3, 4], waits <- [False, True]]
+    results <- traverse (heldCase base) cases
+    results @?= [(Just "holder", Right (Just (signalFor index)), Just ["refused"]) | (index, _) <- cases]
+
+-- | One case of 'heldOutput' in a directory of its own below the base.
+heldCase :: FilePath -> (Int, Bool) -> IO (Maybe String, Either String (Maybe InterruptingSignal), Maybe [String])
+heldCase base (index, waits) = do
+    let directory = base </> (show index <> if waits then "-waiting" else "-ended")
+        executable = directory </> "stand-in"
+        marker = directory </> "written"
+    createDirectory directory
+    withStandInPipes directory "holder" $ \pipes -> exclusively $ do
+        standIn executable (holdingLines "holder" marker waits pipes)
+        supervisor <- newSupervisor
+        (line, answer, _) <- blockedRequest supervisor (waitingSteps directory executable !! index) pipes (void (recordSignal supervisor (signalFor index)))
+        pipesReleased pipes
+        (line,answer,) <$> notedWithin marker
+
+-- | The compiler blocks on @--info@ and the record ends it, so the package tool beside it, which would leave a sentinel, never starts.
+noLaterChild :: Assertion
+noLaterChild = withBase $ \base -> withStandInPipes base "compiler" $ \pipes -> exclusively $ do
+    let executable = base </> "stand-in"
+        sentinel = base </> "package-tool-started"
+    standIn executable (blockingLines "compiler" pipes)
+    standIn (base </> "ghc-pkg") [": > " <> quoted sentinel]
+    supervisor <- newSupervisor
+    result <- blockedRequest supervisor (waitingSteps base executable !! 4) pipes (void (recordSignal supervisor Interrupt))
+    toolStarted <- doesPathExist sentinel
+    (result, toolStarted) @?= ((Just "compiler", Right (Just Interrupt), True), False)
+
+{- | A suite blocks with an empty record.
+Ending every running child's group as a second signal does then ends the suite and its child.
+-}
+secondSignal :: Assertion
+secondSignal = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> exclusively $ do
+    let executable = base </> "stand-in"
+    standIn executable (blockingLines "suite" pipes)
+    supervisor <- newSupervisor
+    (line, _, ended) <- blockedRequest supervisor (suiteStep base executable) pipes (endChildren supervisor)
+    (line, ended) @?= (Just "suite", True)
+
+{- | Signals recorded under a clock that the test sets.
+The record takes the first one, and a later one less than a second after it or before its reading changes nothing.
+One a second or more after the first one is the second signal.
+The record keeps the first signal throughout.
+-}
+deliveryWindow :: Assertion
+deliveryWindow = do
+    now <- newIORef (MonotonicTime 5000000000)
+    supervisor <- newSupervisorWith 0 (readIORef now)
+    let deliveredAt :: Word64 -> InterruptingSignal -> IO Delivery
+        deliveredAt reading signal = writeIORef now (MonotonicTime reading) >> recordSignal supervisor signal
+    deliveries <-
+        sequence
+            [ deliveredAt 5000000000 Terminate
+            , deliveredAt 5999999999 Interrupt
+            , deliveredAt 4000000000 Hangup
+            , deliveredAt 6000000000 Quit
+            ]
+    recorded <- try @Interruption (interruptIfRecorded supervisor)
+    (deliveries, either (\(Interruption signal) -> Just signal) (const Nothing) recorded)
+        @?= ([FirstSignal, SameInterruption, SameInterruption, SecondSignal], Just Terminate)
+
+{- | Waits for a stand-in that ends itself by a signal while the record is empty, under a clock that the test sets.
+A child that @SIGTERM@ ended gets a wait for a late record, and a record set during that wait makes the answer the signal.
+Without one, the answer is the child's own ending once the clock passed a twentieth of a second.
+A child that @SIGKILL@ ended gets no such wait, so its answer comes under a clock that never moves.
+-}
+lateRecord :: Assertion
+lateRecord = withBase $ \base -> exclusively $ do
+    let terminated = base </> "terminated"
+        killed = base </> "killed"
+    standIn terminated ["kill -TERM $$"]
+    standIn killed ["kill -KILL $$"]
+    recordedLate <- do
+        (clock, read') <- frozenClock
+        supervisor <- newSupervisorWith 0 clock
+        answer <- newEmptyMVar
+        _ <- forkIO (endingOf supervisor terminated >>= putMVar answer)
+        _ <- within (takeMVar read')
+        _ <- recordSignal supervisor Terminate
+        within (takeMVar answer)
+    unrecorded <- do
+        readings <- newIORef 0
+        supervisor <- newSupervisorWith 0 (atomicModifyIORef' readings (\reading -> (reading + 20000000, MonotonicTime reading)))
+        within (endingOf supervisor terminated)
+    killedAtOnce <- do
+        (clock, read') <- frozenClock
+        supervisor <- newSupervisorWith 0 clock
+        answer <- within (endingOf supervisor killed)
+        (answer,) <$> tryTakeMVar read'
+    (recordedLate, unrecorded, killedAtOnce)
+        @?= (Just (Left Terminate), Just (Right (ExitFailure (-15))), (Just (Right (ExitFailure (-9))), Nothing))
+  where
+    frozenClock :: IO (IO MonotonicTime, MVar ())
+    frozenClock = do
+        read' <- newEmptyMVar
+        pure (MonotonicTime 0 <$ tryPutMVar read' (), read')
+
+    endingOf :: Supervisor -> FilePath -> IO (Either InterruptingSignal ExitCode)
+    endingOf supervisor executable =
+        either (\(Interruption signal) -> Left signal) Right
+            <$> try (startChild supervisor KilledAtOnce (proc executable []) >>= awaitChild supervisor . snd)
+
+-- | The platform's numbers of the signals equal the numbers that the core reports in an exit status.
+signalNumbers :: Assertion
+signalNumbers = map (fromIntegral . platformSignal) [minBound .. maxBound] @?= map signalNumber [minBound .. maxBound :: InterruptingSignal]
+
+{- | A registered plugin library in a directory whose name holds a semicolon, which the interpreter links below a temporary directory for the rest of the program.
+The program then runs a suite that notes the linked path and blocks.
+The test takes the write permission from the temporary directory, so its removal fails, and the record ends the suite's wait.
+The program's answer still names the signal, and the test then removes the temporary directory itself.
+-}
+linkedLibrary :: Assertion
+linkedLibrary = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> exclusively $ do
+    let compiler = base </> "ghc"
+        library = base </> "lib;plugin"
+        suite = base </> "suite"
+        noted = base </> "linked"
+        location = PluginLocation (base </> "db") (UnitId "infector-plugin-0-inplace")
+        program :: Waited (Either Text.Text FilePath) -> Program (Maybe InterruptingSignal)
+        program linked = case linked of
+            Answered (Right path) -> waited Just (const Nothing) <$> request (RunSuite (SuiteRun suite [path] base Map.empty (base </> "trace")) (base </> "stdout") (base </> "stderr") id)
+            _ -> pure Nothing
+    createDirectory library
+    ByteString.writeFile (library </> "libHSinfector-plugin-0-inplace-ghc9.14.2" <.> (if os == "darwin" then "dylib" else "so")) ""
+    standIn compiler [infoOutput base]
+    standIn (base </> "ghc-pkg") ["printf '%s\\n' " <> quoted (unlines ["name: infector-plugin", "version: 0", "id: infector-plugin-0-inplace", "key: infector-plugin-0-inplace", "dynamic-library-dirs: " <> library, "hs-libraries: HSinfector-plugin-0-inplace"])]
+    standIn suite (("printf '%s\\n' \"$1\" > " <> quoted noted) : blockingLines "suite" pipes)
+    supervisor <- newSupervisor
+    temporary <- newEmptyMVar
+    let interrupt = do
+            directory <- takeDirectory . takeDirectory . takeWhile (/= '\n') <$> readFile noted
+            putMVar temporary directory
+            setPermissions directory . setOwnerWritable False =<< getPermissions directory
+            void (recordSignal supervisor Interrupt)
+        answer = either (Left . Text.unpack) (Right . waited Just id) <$> interpretProjectWithin supervisor (request (RegisteredPluginLibrary base compiler location id) >>= program)
+    (line, result, _, _) <- blockedWait answer pipes interrupt
+    directory <- takeMVar temporary
+    setPermissions directory . setOwnerWritable True =<< getPermissions directory
+    removeDirectoryRecursive directory
+    (line, result) @?= (Just "suite", Right (Just Interrupt))

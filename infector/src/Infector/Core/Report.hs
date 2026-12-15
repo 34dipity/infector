@@ -22,6 +22,7 @@ module Infector.Core.Report (
     terminalReport,
     terminalReportWithRuns,
     terminalReportForRun,
+    summaryLine,
     CampaignProgress (..),
     progressLine,
 ) where
@@ -41,7 +42,7 @@ import Infector.Core.EnvironmentChange (
  )
 import Infector.Core.ExitStatus (ExitStatus, completedExitStatus, exitStatusCode)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
-import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), RunObservation, Summary, observationStatus, renderMutantStatus, summarize, summaryCount)
+import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Pending, Survived, Timeout), RunObservation, Summary, observationStatus, renderMutantStatus, summarize, summaryCount)
 import Infector.Core.Workspace (CampaignInput, MutantRunPaths (mutantRunStandardError, mutantRunStandardOutput), inputName)
 import Infector.Protocol.Json (Json (JsonArray, JsonNumber, JsonObject, JsonString), renderJson)
 import Infector.Protocol.Manifest (MutantRecord (mutantBoundaryOperand, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan, mutantVariant), RejectedCandidate, mutantKeyMembers, mutantOrder, mutantRecordId, reportedCandidateJson)
@@ -104,10 +105,8 @@ terminalReportForRun options executions sources reach report =
         , ReportedMutant record status <- sortOn (mutantOrder . reportedRecord) mutants
         , status `notElem` [Killed, Ignored] || Just (mutantRecordId path record) == optionMutant options
         ]
-        <> ["infector: " <> if null counts then "0 mutants selected" else Text.intercalate ", " counts]
+        <> [summaryLine (summarize [reportedStatus mutant | mutants <- Map.elems (reportFiles report), mutant <- mutants])]
   where
-    summary = summarize [reportedStatus mutant | mutants <- Map.elems (reportFiles report), mutant <- mutants]
-    counts = [number count <> " " <> renderMutantStatus status | status <- [minBound .. maxBound], let count = summaryCount status summary, count > 0]
     number :: Int -> Text
     number = Text.pack . show
     safe = inertText EscapeLineFeeds . Text.unpack
@@ -148,6 +147,15 @@ terminalReportForRun options executions sources reach report =
             (prefix, suffix) <- spanContext source site
             covered <- spanText source site
             if covered == original then Just (prefix <> original <> suffix, prefix <> replacement <> suffix) else Nothing
+
+{- | The last line of a campaign's report: each status's nonzero count beside the status, in the order of the statuses.
+A selection without mutants gives @0 mutants selected@ instead.
+-}
+summaryLine :: Summary -> Text
+summaryLine summary = "infector: " <> if null counts then "0 mutants selected" else Text.intercalate ", " counts
+  where
+    counts :: [Text]
+    counts = [Text.pack (show count) <> " " <> renderMutantStatus status | status <- [minBound .. maxBound], let count = summaryCount status summary, count > 0]
 
 -- | What a campaign has reached while it runs, which a line on standard error names before the terminal report.
 type CampaignProgress :: Type
@@ -232,11 +240,12 @@ diagnosticLabel status = case status of
     Ignored -> Nothing
     Equivalent -> Nothing
     Duplicate -> Nothing
+    Pending -> Nothing
 
 {- | The report as UTF-8 JSON in the format of @renderJson@.
 
 The output is one object with the keys @format@, @format-number@, @baseline@, @suites@, @summary@, and @files@, in that order.
-The value of @format@ is @infector-report@, and the value of @format-number@ is 2.
+The value of @format@ is @infector-report@, and the value of @format-number@ is the one that 'formatNumber' gives.
 
 The array @suites@ holds the suites in the ascending order of their ids.
 Each suite has @id@, @executable@, @working-directory@, @cabal-environment@, @cabal-search-paths@, and @cabal-removed@, in that order.
@@ -249,6 +258,7 @@ Each variable has one change, so a name never appears in two of the three member
 Names follow their ascending order in both objects and in the array.
 
 The object @summary@ counts each status, including @equivalent@.
+It counts @duplicate@ and @pending@ only when the report holds a mutant with that status.
 The score numerator counts kills and the denominator counts killed, surviving, and unreached mutants.
 The @exit-code@ member gives the outcome of the command.
 The encoder derives the counters from the statuses of the listed mutants, and the exit code from the exit status of a completed campaign with those statuses.
@@ -290,12 +300,21 @@ encodeReportWithDuplicates duplicates baseline sources failure rejected runs rep
     renderJson $
         JsonObject
             [ ("format", JsonString "infector-report")
-            , ("format-number", JsonNumber (if Map.null duplicates then 2 else 3))
+            , ("format-number", JsonNumber (formatNumber duplicates (foldMap (map reportedStatus) (reportFiles report))))
             , ("baseline", JsonString (case baseline of BaselinePassed -> "passed"; BaselineNotRun -> "not-run"))
             , ("suites", JsonArray [suiteJson suiteId suite | (suiteId, suite) <- Map.toAscList (reportSuites report)])
             , ("summary", summaryJson failure (foldMap (map reportedStatus) (reportFiles report)))
             , ("files", JsonArray [fileJson duplicates (Map.lookup path sources) runs path mutants (Map.findWithDefault [] path rejected) | (path, mutants) <- Map.toAscList (reportFiles report)])
             ]
+
+{- | The report's format number: 4 for a report with a @pending@ mutant, 3 for one with a skipped duplicate, and 2 otherwise.
+A reader of a number knows every member of the lower numbers, so a completed campaign's report keeps the number that it had before.
+-}
+formatNumber :: Map MutantId MutantId -> [MutantStatus] -> Int
+formatNumber duplicates statuses
+    | Pending `elem` statuses = 4
+    | Map.null duplicates = 2
+    | otherwise = 3
 
 -- | A suite with its id, how to run it outside cabal, and its changed variables split by their change.
 suiteJson :: Text -> SuiteRecord -> Json
@@ -370,6 +389,7 @@ encodeStrykerWithDuplicates duplicates sources report = do
             Ignored -> "Ignored"
             Equivalent -> "Ignored"
             Duplicate -> "Ignored"
+            Pending -> "Pending"
             NotActivated -> "RuntimeError"
             Timeout -> "RuntimeError"
             OutputLimit -> "RuntimeError"
@@ -379,7 +399,7 @@ encodeStrykerWithDuplicates duplicates sources report = do
 summaryJson :: Maybe ExitStatus -> [MutantStatus] -> Json
 summaryJson failure statuses =
     JsonObject $
-        [(renderMutantStatus status, JsonNumber (summaryCount status summary)) | status <- [minBound .. maxBound], status /= Duplicate || summaryCount Duplicate summary > 0]
+        [(renderMutantStatus status, JsonNumber (summaryCount status summary)) | status <- [minBound .. maxBound], status `notElem` [Duplicate, Pending] || summaryCount status summary > 0]
             <> [("score", JsonObject [("numerator", JsonNumber killed), ("denominator", JsonNumber (sum [summaryCount status summary | status <- [Killed, Survived, NotReached]]))])]
             <> [("exit-code", JsonNumber (exitStatusCode (fromMaybe (completedExitStatus summary) failure)))]
   where

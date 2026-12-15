@@ -21,6 +21,7 @@ module CampaignWorld (
     WorldCabal (..),
     SuiteAct (..),
     World (..),
+    Interruption (..),
     Event (..),
     RunView (..),
     interpret,
@@ -29,11 +30,13 @@ module CampaignWorld (
     entriesBelow,
     parentOf,
     cabalSpelling,
+    interfaceResponse,
     (</>),
 ) where
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.ByteString.Char8 qualified as Char8
 import Data.Kind (Type)
 import Data.List (intercalate, isPrefixOf, stripPrefix)
 import Data.Map.Strict (Map)
@@ -44,7 +47,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CampaignProgram (
-    InterfaceEvidence (UnknownInterface),
+    InterfaceEvidence (UnknownInterface, UsesManifest),
     Program (Finish, Perform),
     ProjectCompiler (ProjectCompiler),
     Step (
@@ -86,11 +89,13 @@ import Infector.Core.CampaignProgram (
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture, WriteFailureMarker), decideCapture, failureMarkerContent)
+import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
+import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy))
 import Infector.Core.ProcessEnding (ProcessEnding)
 import Infector.Core.Result (RunEnding (TimedOut))
-import Infector.Core.SuiteRun (SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), processRunEnding)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), deadlineRunEnding)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
-import Infector.Protocol.Digest (renderDigest)
+import Infector.Protocol.Digest (fingerprintOf, renderDigest)
 
 -- | One entry of the world's file system, by its absolute path.
 type Entry :: Type
@@ -162,9 +167,29 @@ data World = World
     {- ^ The bytes that the file at this path can hold, as on a full disk.
     An append past them puts the bytes that still fit and answers false.
     -}
+    , worldInterruption :: Maybe Interruption
+    -- ^ The signal that the world records during a request that waits, if any.
+    , worldWaits :: Int
+    -- ^ The number of requests that wait which the world answered so far.
     , worldLog :: [Event]
     -- ^ The requests in reverse order.
     }
+
+{- | A signal that the world records during one request that waits, as the interpreter records the first interrupting signal.
+That request and every later one that waits answer that the signal interrupted them, and every other request answers as usual.
+-}
+type Interruption :: Type
+data Interruption = Interruption
+    { interruptedWait :: Int
+    -- ^ The number of requests that wait before the one that the signal interrupts.
+    , interruptingSignal :: InterruptingSignal
+    , interruptedAfterActs :: Bool
+    {- ^ Whether the interrupted request's work happened before the signal, as when a killed child already wrote everything.
+    Otherwise the signal came before the request started, and the request changes nothing.
+    A later request that waits never starts.
+    -}
+    }
+    deriving stock (Eq, Show)
 
 -- | A run of a suite as the log shows it.
 type RunView :: Type
@@ -204,6 +229,8 @@ data Event
     | RanSuite RunView FilePath FilePath
     | -- | The lines that the program wrote to standard error at once.
       WroteProgress [Text]
+    | -- | A request that waits, by the name of its constructor, which answered that a signal interrupted it.
+      InterruptedWait String
     deriving stock (Eq, Show)
 
 {- | Runs the program in the world, and gives its result and the world at its end.
@@ -243,8 +270,8 @@ answer world step = case step of
     RegularFilesIn directory continue -> do
         requireDirectory world "list the regular files in" directory
         pure (continue [name | (path, name) <- children world directory, isRegular world path], logged (ListedRegularFiles directory) world)
-    InterfaceUsesManifest _ path bytes continue -> pure (continue (Map.lookup (resolved world path) (worldEntries world) == Just (RegularFile bytes)), world)
-    ReadInterfaceEvidence _ _ _ continue -> pure (continue UnknownInterface, world)
+    InterfaceUsesManifest _ path bytes continue -> waitFor "InterfaceUsesManifest" continue (pure (Map.lookup (resolved world path) (worldEntries world) == Just (RegularFile bytes), world))
+    ReadInterfaceEvidence _ interface witness continue -> waitFor "ReadInterfaceEvidence" continue (pure (interfaceEvidence world interface witness, world))
     ReadFileBytes path continue -> case Map.lookup (resolved world path) (worldEntries world) of
         Just (RegularFile bytes) -> pure (continue (Just bytes), logged (ReadBytes path) world)
         Just _ -> pure (continue Nothing, logged (ReadBytes path) world)
@@ -277,9 +304,11 @@ answer world step = case step of
         pure (next, logged (RemovedRuns directory names) (foldl (\state name -> removeBelow (directory </> name) state) world names))
     WriteFileAtomically path bytes continue -> do
         requireDirectory world ("write " <> path <> " into") (parentOf path)
+        -- The write first removes a temporary file that an earlier write left, and its own goes as well, since a failure removes it and a rename moves it.
+        let cleared = removeBelow (temporaryPath path) world
         if Set.member path (worldUnwritable world) || Map.lookup path (worldEntries world) == Just Directory
-            then pure (continue False, logged (Wrote path bytes False) world)
-            else pure (continue True, logged (Wrote path bytes True) (insert path (RegularFile bytes) world))
+            then pure (continue False, logged (Wrote path bytes False) cleared)
+            else pure (continue True, logged (Wrote path bytes True) (insert path (RegularFile bytes) cleared))
     WriteFileDurably path bytes continue -> do
         requireDirectory world ("write " <> path <> " into") (parentOf path)
         -- The temporary file goes in either case, since a failure removes it and a rename moves it.
@@ -303,14 +332,14 @@ answer world step = case step of
             (False, Nothing) -> pure (appendAfter "")
             (False, Just (RegularFile earlier)) -> pure (appendAfter earlier)
             _ -> pure (continue False, logged (Appended path bytes False) world)
-    ProvisionPlugin{} -> Left "the scenario expected an explicit plugin registration"
+    ProvisionPlugin _ _ continue -> waitFor "ProvisionPlugin" continue (Left "the scenario expected an explicit plugin registration")
     -- The world's cabal reports a toolchain that the bundled plugin doesn't serve, so only an explicit plugin gets past it.
-    ReadProjectCompiler _ continue -> pure (continue (Just (ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.8.4" "3.18.2.0") (cabalAbiTag (worldCabal world)))), world)
-    RegisteredPluginLibrary _ _ _ continue -> pure (continue (Right "/toolchain/libHSinfector-plugin.so"), world)
-    RunCabal arguments environment directory continue -> do
+    ReadProjectCompiler _ continue -> waitFor "ReadProjectCompiler" continue (pure (Just (ProjectCompiler "/toolchain/ghc" (Toolchain "ghc-9.8.4" "3.18.2.0") (cabalAbiTag (worldCabal world))), world))
+    RegisteredPluginLibrary _ _ _ continue -> waitFor "RegisteredPluginLibrary" continue (pure (Right "/toolchain/libHSinfector-plugin.so", world))
+    RunCabal arguments environment directory continue -> waitFor "RunCabal" continue $ do
         let event = RanCabal arguments (Map.toList environment) directory
         later <- runCabal world arguments environment directory
-        pure (continue (cabalEnding (worldCabal world)), logged event later)
+        pure (cabalEnding (worldCabal world), logged event later)
     DirectoryEntries directory continue -> do
         -- A missing path or a regular file ends the run, so the world refuses the request.
         requireDirectory world "list the entries of" directory
@@ -328,49 +357,69 @@ answer world step = case step of
     RegularFilesInSubtrees directory outputs continue ->
         answer world (RegularFilesBelow directory (continue . filter (\path -> any (\output -> (output <> "/") `isPrefixOf` path) outputs)))
     RefreshCabalRegistration _ _ _ _ next -> pure (next, world)
-    ResolveGitCommit{} -> Left "the scenario supplied no Git revision"
-    ReadChangedLines{} -> Left "the scenario supplied no Git changes"
+    ResolveGitCommit _ _ continue -> waitFor "ResolveGitCommit" continue (Left "the scenario supplied no Git revision")
+    ReadChangedLines _ _ _ continue -> waitFor "ReadChangedLines" continue (Left "the scenario supplied no Git changes")
     MonotonicNanoseconds continue -> case worldClock world of
         [] -> pure (continue (toInteger (length (worldLog world)) + worldElapsed world), world)
         now : later -> pure (continue now, world{worldClock = later})
-    RunWithDeadline deadline run stdout stderr continue -> do
+    RunWithDeadline deadline run stdout stderr continue -> waitFor "RunWithDeadline" continue $ do
         let limit = 1000 * toInteger deadline
             took = maybe 0 (\active -> Map.findWithDefault 0 active (worldDurations world)) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
-            ending started = if took >= limit then TimedOut else processRunEnding started
-        (next, later) <- answer world{worldDeadlines = deadline : worldDeadlines world} (RunSuite run stdout stderr (continue . fmap ending))
-        pure (next, later{worldElapsed = worldElapsed later + min took limit})
+            ending started = if took >= limit then RunEndedAs TimedOut else deadlineRunEnding started
+        (started, later) <- runSuite world{worldDeadlines = deadline : worldDeadlines world} run stdout stderr
+        pure (fmap ending started, later{worldElapsed = worldElapsed later + min took limit})
     WriteProgress written next -> pure (next, logged (WroteProgress written) world)
-    RunSuite run standardOutput standardError continue -> do
-        let environment = runEnvironment run
-            view = RunView (runExecutable run) (runArguments run) (runWorkingDirectory run) (Map.toList environment) (runTraceDirectory run)
-        trace <- maybe (Left "a suite run without INFECTOR_TRACE") Right (Map.lookup "INFECTOR_TRACE" environment)
-        if runTraceDirectory run == trace then Right () else Left ("the run's trace directory " <> runTraceDirectory run <> " differs from its INFECTOR_TRACE " <> trace)
-        -- The capture recorded each suite's arguments and working directory, so a run must repeat them.
-        case [(options, package) | (executable, options, package) <- cabalSuites (worldCabal world), executable == lexical (runExecutable run)] of
-            [(options, package)]
-                | (options, package) == (runArguments run, runWorkingDirectory run) -> Right ()
-                | otherwise -> Left ("the run of " <> runExecutable run <> " has other arguments or another working directory than its capture")
-            _ -> Left ("cabal ran no suite with the executable " <> runExecutable run)
-        if trace `elem` [viewTrace earlier | RanSuite earlier _ _ <- worldLog world] then Left ("the trace directory " <> trace <> " was one that an earlier suite run used") else Right ()
-        requireDirectory world "run a suite with the trace directory" trace
-        if null (children world trace) then Right () else Left ("the trace directory " <> trace <> " isn't empty when its suite starts")
-        requireDirectory world "put a suite's standard output in" (parentOf standardOutput)
-        requireDirectory world "put a suite's standard error in" (parentOf standardError)
-        SuiteAct traced ending <-
-            maybe
-                (Left ("no scenario expects a run of " <> runExecutable run <> " with INFECTOR_ACTIVE " <> show (Map.lookup "INFECTOR_ACTIVE" environment)))
-                Right
-                (Map.lookup (lexical (runExecutable run)) (worldSuites world) >>= lookup (Map.lookup "INFECTOR_ACTIVE" environment))
-        -- A failure before the process exists means that the suite didn't start: a missing working directory, or an output file that the interpreter can't create.
-        let started :: Maybe ProcessEnding
-            started
-                | not (isDirectory world (runWorkingDirectory run)) || any uncreatable [standardOutput, standardError] = Nothing
-                | otherwise = ending
-            ran =
-                if null started
-                    then world
-                    else foldl (\state name -> insert (trace </> name) (RegularFile "") state) (insert standardError (RegularFile "") (insert standardOutput (RegularFile "") world)) traced
-        pure (continue started, logged (RanSuite view standardOutput standardError) ran)
+    RunSuite run standardOutput standardError continue -> waitFor "RunSuite" continue (runSuite world run standardOutput standardError)
+  where
+    {- The answer of a request that waits, given the name of its constructor and its own answer with the world after its work.
+    The world's interruption replaces the answer from its request that waits on, and the work stays only when it happened before the signal.
+    -}
+    waitFor :: String -> (Waited a -> next) -> Either String (a, World) -> Either String (next, World)
+    waitFor name continue own = case worldInterruption world of
+        Just (Interruption at signal acted)
+            | worldWaits world >= at -> do
+                before <- if acted && worldWaits world == at then snd <$> own else pure world
+                pure (continue (InterruptedBy signal), counted (logged (InterruptedWait name) before))
+        _ -> (\(value, later) -> (continue (Answered value), counted later)) <$> own
+
+    counted :: World -> World
+    counted later = later{worldWaits = worldWaits world + 1}
+
+{- | The ending of a run of a suite and the world after it, or nothing when the suite didn't start.
+The world checks the run's trace directory, its capture, and the rest of what the run assumes.
+-}
+runSuite :: World -> SuiteRun -> FilePath -> FilePath -> Either String (Maybe ProcessEnding, World)
+runSuite world run standardOutput standardError = do
+    let environment = runEnvironment run
+        view = RunView (runExecutable run) (runArguments run) (runWorkingDirectory run) (Map.toList environment) (runTraceDirectory run)
+    trace <- maybe (Left "a suite run without INFECTOR_TRACE") Right (Map.lookup "INFECTOR_TRACE" environment)
+    if runTraceDirectory run == trace then Right () else Left ("the run's trace directory " <> runTraceDirectory run <> " differs from its INFECTOR_TRACE " <> trace)
+    -- The capture recorded each suite's arguments and working directory, so a run must repeat them.
+    case [(options, package) | (executable, options, package) <- cabalSuites (worldCabal world), executable == lexical (runExecutable run)] of
+        [(options, package)]
+            | (options, package) == (runArguments run, runWorkingDirectory run) -> Right ()
+            | otherwise -> Left ("the run of " <> runExecutable run <> " has other arguments or another working directory than its capture")
+        _ -> Left ("cabal ran no suite with the executable " <> runExecutable run)
+    if trace `elem` [viewTrace earlier | RanSuite earlier _ _ <- worldLog world] then Left ("the trace directory " <> trace <> " was one that an earlier suite run used") else Right ()
+    requireDirectory world "run a suite with the trace directory" trace
+    if null (children world trace) then Right () else Left ("the trace directory " <> trace <> " isn't empty when its suite starts")
+    requireDirectory world "put a suite's standard output in" (parentOf standardOutput)
+    requireDirectory world "put a suite's standard error in" (parentOf standardError)
+    SuiteAct traced ending <-
+        maybe
+            (Left ("no scenario expects a run of " <> runExecutable run <> " with INFECTOR_ACTIVE " <> show (Map.lookup "INFECTOR_ACTIVE" environment)))
+            Right
+            (Map.lookup (lexical (runExecutable run)) (worldSuites world) >>= lookup (Map.lookup "INFECTOR_ACTIVE" environment))
+    -- A failure before the process exists means that the suite didn't start: a missing working directory, or an output file that the interpreter can't create.
+    let started :: Maybe ProcessEnding
+        started
+            | not (isDirectory world (runWorkingDirectory run)) || any uncreatable [standardOutput, standardError] = Nothing
+            | otherwise = ending
+        ran =
+            if null started
+                then world
+                else foldl (\state name -> insert (trace </> name) (RegularFile "") state) (insert standardError (RegularFile "") (insert standardOutput (RegularFile "") world)) traced
+    pure (started, logged (RanSuite view standardOutput standardError) ran)
   where
     uncreatable :: FilePath -> Bool
     uncreatable path = Set.member path (worldUnwritable world) || isDirectory world path
@@ -512,6 +561,19 @@ A path below the package becomes the package's directory, @/./@, and the rest, a
 -}
 cabalSpelling :: FilePath -> FilePath -> FilePath
 cabalSpelling package executable = maybe executable (\rest -> package <> "/./" <> rest) (stripPrefix (package <> "/") executable)
+
+-- | The compiler's response for an interface with the given dependencies and no source fingerprint.
+interfaceResponse :: [(FilePath, ByteString)] -> ByteString
+interfaceResponse witnesses = Char8.pack (show (Nothing :: Maybe String, [(path, show (fingerprintOf bytes)) | (path, bytes) <- witnesses]))
+
+-- | Only a matching path and fingerprint in one file record supply the witness.
+interfaceEvidence :: World -> FilePath -> Maybe (FilePath, ByteString) -> InterfaceEvidence
+interfaceEvidence world interface witness = case (Map.lookup (resolved world interface) (worldEntries world), witness) of
+    (Just (RegularFile response), Just (path, bytes))
+        | Just (InterfaceUsage _ files) <- readInterfaceUsage (Char8.unpack response)
+        , Set.member (resolved world path, fingerprintOf bytes) files ->
+            UsesManifest
+    _ -> UnknownInterface
 
 -- | The directory that holds a path.
 parentOf :: FilePath -> FilePath

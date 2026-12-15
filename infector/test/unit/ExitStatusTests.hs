@@ -1,4 +1,4 @@
--- | The exit statuses of @infector@ and the status of a completed campaign.
+-- | The exit statuses of @infector@, how the process ends with one, and the status of a completed campaign.
 module ExitStatusTests (exitStatusTests) where
 
 import Hedgehog (forAll, property, (===))
@@ -6,9 +6,14 @@ import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.ExitStatus (
     ExitStatus (BaselineFailed, BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError),
+    ProcessEnd (EndBySignal, ExitWithStatus),
+    ProcessPlace (AnyOtherProcess, FirstProcess),
     completedExitStatus,
     exitStatusCode,
+    processEnd,
+    processPlace,
  )
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate))
 import Infector.Core.Result (MutantStatus (Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), summarize)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
@@ -18,8 +23,8 @@ exitStatusTests :: TestTree
 exitStatusTests =
     testGroup
         "exit status"
-        [ testCase "gives each status its code" $
-            [(status, exitStatusCode status) | status <- [GatePassed, UndetectedMutants, InconclusiveResults, BaselineFailed, BuildFailed, InfrastructureError, UsageError, Interrupted]]
+        [ testCase "gives each status its code, and an interruption 128 plus its signal's number" $
+            [(status, exitStatusCode status) | status <- [GatePassed, UndetectedMutants, InconclusiveResults, BaselineFailed, BuildFailed, InfrastructureError, UsageError] <> map Interrupted [minBound .. maxBound]]
                 @?= [ (GatePassed, 0)
                     , (UndetectedMutants, 1)
                     , (InconclusiveResults, 2)
@@ -27,9 +32,34 @@ exitStatusTests =
                     , (BuildFailed, 4)
                     , (InfrastructureError, 5)
                     , (UsageError, 64)
-                    , (Interrupted, 130)
+                    , (Interrupted Hangup, 129)
+                    , (Interrupted Interrupt, 130)
+                    , (Interrupted Quit, 131)
+                    , (Interrupted Terminate, 143)
                     ]
+        , processEndTests
         , completedTests
+        ]
+
+-- | How the process ends, from its place, the recorded signal, and the status.
+processEndTests :: TestTree
+processEndTests =
+    testGroup
+        "process end"
+        [ testCase "takes process 1 by its id alone" $
+            map processPlace [1, 0, 2, 4194304] @?= [FirstProcess, AnyOtherProcess, AnyOtherProcess, AnyOtherProcess]
+        , testCase "exits with the status when no signal came, in either place" $
+            [processEnd place Nothing status | place <- [AnyOtherProcess, FirstProcess], status <- [GatePassed, UndetectedMutants, InfrastructureError]]
+                @?= map ExitWithStatus [0, 1, 5, 0, 1, 5]
+        , testCase "ends an interrupted campaign by its own signal, whatever the record holds" $
+            [processEnd AnyOtherProcess recorded (Interrupted Interrupt) | recorded <- [Nothing, Just Interrupt, Just Terminate]]
+                @?= replicate 3 (EndBySignal Interrupt)
+        , testCase "ends by the recorded signal after a campaign whose own status names none" $
+            [processEnd AnyOtherProcess (Just Quit) status | status <- [GatePassed, UndetectedMutants, InfrastructureError]]
+                @?= replicate 3 (EndBySignal Quit)
+        , testCase "exits as process 1 with 128 plus the number of the signal that ends any other process" $
+            [processEnd FirstProcess recorded status | (recorded, status) <- [(Nothing, Interrupted Hangup), (Just Quit, GatePassed), (Just Terminate, Interrupted Interrupt)]]
+                @?= map ExitWithStatus [129, 131, 130]
         ]
 
 -- | The status of a completed campaign, from the statuses of its mutants.

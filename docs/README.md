@@ -6,6 +6,7 @@ Status 0 covers an empty selection or a report containing only `killed`, `equiva
 Exit status 1 means at least one mutation survived or no suite reached it.
 Exit status 2 means a result was inconclusive and the run found no undetected mutation.
 A failing baseline exits with status 3, a failing build with status 4, and an infrastructure error with status 5.
+An interrupted campaign ends by its signal, as [Resume an interrupted campaign](#resume-an-interrupted-campaign) describes.
 Use `infector run --mutant ID` to rerun one change after adding an assertion.
 The CLI builds its bundled plugin automatically.
 The bundled plugin serves any release of GHC 9.10, 9.12, or 9.14.
@@ -70,13 +71,38 @@ A journaled run survives a killed `infector`, and after a power loss the newest 
 A later `infector run` runs both baselines again and takes each journaled run whose inputs still match instead of running it again.
 The inputs are the `infector` executable, the plugin, the compiler, the build's units and manifests, the mutable sources, each suite's captured invocation, and the suite's executable.
 If `cabal path` reports a different `abi-tag` for the compiler or stops reporting one, `infector` measures the mutants again even when you supply the plugin.
+Keep the directories in `PATH` in the same order between runs.
+Changing the order can make Cabal reconfigure packages even when the journal still supplies every mutant result.
 A journaled run also needs a time within the suite's new deadline, or for a run that timed out, a deadline at least as long.
 The selection isn't an input, so `--mutant` and `--since` keep the journal.
 `--mutate-package` decides which packages the build instruments, so in a project of more than one package, another package selection reuses nothing.
 Standard error names how many measured mutants the journal decides, which inputs or suite executables changed since the journal, and each suite executable that `infector` can't read.
 `--mutant ID` always runs its mutant again.
 Use `--fresh` to reuse nothing and start another journal after a change to a file that a suite reads at run time or to a variable that it inherits.
-A killed `infector` leaves the suite of its last run running, and nothing ends a mutant that loops forever, so stop that suite before the next campaign.
+
+`SIGINT`, `SIGQUIT`, `SIGTERM`, and `SIGHUP` end the running suite or other child at once, and `infector` then reports what it decided.
+Cabal and its compilers get `SIGTERM` first and up to two seconds to remove their unfinished files.
+Cabal runs without the terminal, so a `source-repository-package` that needs a password or a passphrase can't ask for it.
+Let a credential helper or an SSH agent supply the credential instead.
+Before the first mutant runs, it prints one line, such as `infector: interrupted by SIGTERM before the first mutant ran`, and writes no report.
+Among the mutants' runs, it prints the counts and the mutants left, such as the following two lines.
+
+```text
+infector: 20 killed, 1 survived, 44 not-reached, 24 pending
+infector: interrupted by SIGINT with 24 of the 45 mutants to measure left, and the same command continues from the journal
+```
+
+Each requested report then lists those mutants as `pending`, and the run that the signal cut leaves no record.
+With `--fresh`, the second line says that the same command without `--fresh` continues from the journal.
+`infector` then ends by the signal, so a shell reports 130 for `SIGINT`, 131 for `SIGQUIT`, 143 for `SIGTERM`, and 129 for `SIGHUP`.
+As process 1 in a container, it exits with that number instead.
+A signal that comes after the last run still lets the campaign write its lines and reports, and `infector` then ends by that signal.
+Another signal less than a second after the first belongs to the same interruption and changes nothing.
+A second signal a second or more after the first ends `infector` and every child at once.
+A `SIGHUP` or `SIGTERM` that `infector` started with ignored, as under `nohup`, stays ignored.
+`SIGTSTP` stops `infector` alone, and the running suite or cabal goes on until `infector` continues.
+While another campaign holds the project, `infector` prints `infector: waiting for another campaign in this project to end` and waits.
+`SIGKILL` gives `infector` no chance to end the suite of its last run, and nothing ends a mutant that loops forever, so stop that suite before the next campaign.
 
 ## Export reports
 
@@ -85,6 +111,9 @@ Each format includes the source used to check the manifest and the same mutant I
 The native report records each suite's outcome under the mutant's `runs` field.
 Stryker reports use schema version `"2"` and display thresholds of 60 and 80.
 The campaign exit code depends on the native results.
+When an interruption leaves undecided mutants, the native report uses format 4 and counts them as `pending` in its `summary`.
+The Stryker report shows each undecided mutant as `Pending`.
+The native report of an interrupted campaign records 128 plus the signal number as its `exit-code`.
 
 ## Verify the source distributions
 

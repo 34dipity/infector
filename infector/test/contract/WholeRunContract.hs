@@ -16,7 +16,26 @@ A check that fails exits with its own status, which the run's standard error the
 The synthetic search path holds only directories of the per-test root, and no system directory.
 Expectation files, which may hold markers, sit outside the project.
 -}
-module WholeRunContract (wholeRunTests) where
+module WholeRunContract (
+    wholeRunTests,
+    Project (..),
+    withProject,
+    Scenario (..),
+    prepare,
+    standardScenario,
+    campaignArguments,
+    layoutPath,
+    layoutSource,
+    suiteRecord,
+    digitsOf,
+    describeEnd,
+    endsWith,
+    completesWithReport,
+    reportIs,
+    reportWith,
+    journalMutants,
+    writeScript,
+) where
 
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (filterM, unless, when)
@@ -42,6 +61,7 @@ import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFa
 import Infector.Core.CampaignProgram (Step (MakeDirectories), abortLine)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (NoCommand), replayCommand)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (ComposedOf, Removed, SetTo), composition)
+import Infector.Core.ExitStatus (ExitStatus)
 import Infector.Core.InertText (steersTerminal)
 import Infector.Core.Pipeline (RunOutcome (CampaignStopped, UsageFailed), outcomeExit, standardErrorBytes)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
@@ -238,11 +258,13 @@ layoutSource = "module Layout where\n\nadd :: Int -> Int\nadd x = x + 1\n\nsub :
 layoutPath :: IO SourcePath
 layoutPath = either (assertFailure . show) pure (parseSourcePath "src/Layout.hs")
 
--- | Four mutants of @src/Layout.hs@, one at each line that adds.
+{- | Four mutants of @src/Layout.hs@, one at the plus sign of each line that adds.
+The Stryker report needs each span to hold the mutant's original text.
+-}
 fourMutants :: IO [MutantRecord]
 fourMutants = do
     operator <- either (assertFailure . show) pure (parseOperatorId "arithmetic-operator")
-    spans <- traverse (\line -> either (assertFailure . show) pure (sourceSpan line 9 line 10)) [4, 7, 10, 13]
+    spans <- traverse (\line -> either (assertFailure . show) pure (sourceSpan line 11 line 12)) [4, 7, 10, 13]
     pure [MutantRecord operator "plus-to-minus" siteSpan "+" "-" ("add" :| []) 1 Nothing | siteSpan <- spans]
 
 -- | The digits of a mutant's id, as a suite traces it and as @INFECTOR_ACTIVE@ names it.
@@ -392,6 +414,7 @@ The writer stops once its reader does, so the check can't hang, and it records t
 When the expectations hold a named pipe for its value of @INFECTOR_ACTIVE@, it writes its parent's process id and its own there, which waits until the test reads them.
 When the expectations hold a gate for its value of @INFECTOR_ACTIVE@, or @baseline@, it waits until the test opens the gate.
 It checks 300 times, a tenth of a second apart, and gives 118 when the gate stays shut.
+When the expectations hold the pipes of a held stand-in for its value of @INFECTOR_ACTIVE@, it waits until the test releases it, as 'heldLines' says.
 It then appends the value of @INFECTOR_ACTIVE@ that it got, or @baseline@, to the log that its @--log@ argument names.
 Last, it traces the names of its act and ends with the act's status, or by a signal of its own.
 -}
@@ -424,17 +447,38 @@ suiteStandIn project spelled actsFile =
     , "    sleep 0.1"
     , "  done"
     , "fi"
-    , "printf '%s\\n' \"$active\" >> \"$log\""
-    , "while read -r key status names; do"
-    , "  if [ \"$key\" = \"$active\" ]; then"
-    , "    for name in $names; do : > \"$INFECTOR_TRACE/$name\"; done"
-    , "    printf 'suite output\\n'"
-    , "    printf 'suite errors\\n' 1>&2"
-    , "    [ \"$status\" = kill ] && kill -KILL $$"
-    , "    exit \"$status\""
-    , "  fi"
-    , "done < " <> quoted actsFile
-    , "exit 0"
+    ]
+        <> heldLines "$active"
+        <> [ "printf '%s\\n' \"$active\" >> \"$log\""
+           , "while read -r key status names; do"
+           , "  if [ \"$key\" = \"$active\" ]; then"
+           , "    for name in $names; do : > \"$INFECTOR_TRACE/$name\"; done"
+           , "    printf 'suite output\\n'"
+           , "    printf 'suite errors\\n' 1>&2"
+           , "    [ \"$status\" = kill ] && kill -KILL $$"
+           , "    exit \"$status\""
+           , "  fi"
+           , "done < " <> quoted actsFile
+           , "exit 0"
+           ]
+
+{- | The lines of a stand-in that waits while the expectations hold the pipes of "StandInPipes" for this key, a shell word.
+It and two children of its own hold the liveness pipe, and only the first child reads the release pipe.
+It writes the key into the start pipe and waits for the children, which end at the release.
+It then closes both pipes and goes on.
+When the expectations also hold the file @outlives-@ with the key, its group outlives @SIGTERM@ as 'StandInPipes.outlivingLines' says, with the marker @terminated-@ and the key.
+-}
+heldLines :: String -> [String]
+heldLines key =
+    [ "if [ -p \"$e/started-" <> key <> "\" ]; then"
+    , "  [ -e \"$e/outlives-" <> key <> "\" ] && trap '' TERM"
+    , "  exec 3> \"$e/alive-" <> key <> "\" 4< \"$e/release-" <> key <> "\""
+    , "  read -r line <&4 | read -r line &"
+    , "  [ -e \"$e/outlives-" <> key <> "\" ] && trap 'printf \"%s\\\\n\" term >> \"$e/terminated-" <> key <> "\"' TERM"
+    , "  printf '%s\\n' \"" <> key <> "\" > \"$e/started-" <> key <> "\""
+    , "  wait \"$!\"; while [ \"$?\" -gt 128 ]; do wait \"$!\"; done"
+    , "  exec 3>&- 4<&-"
+    , "fi"
     ]
 
 {- | The cabal stand-in.
@@ -444,6 +488,7 @@ Infector's own standard input holds a line, so a cabal that inherited it fails t
 Third, it checks by behaviour that it started with the default disposition of the broken-pipe signal, as the suite stand-in does, and gives 211 otherwise.
 It then checks its working directory, its arguments, and the session file, with the statuses 202 to 204.
 Last, it checks the capture directory's place and emptiness, the salt, and the inherited list, with the statuses 205 to 208.
+When the expectations hold the pipes of a held stand-in for the key @cabal@, it then waits until the test releases it, as 'heldLines' says.
 The check of the environment leaves out the three variables of the capture and the names that the shell or the platform adds on its own.
 The shell replaces a working-directory variable that names another directory, so the stand-in can't check that value and takes it from an expectation file.
 It then changes the environment as cabal does and calls the wrapper for each suite in the package's directory, without the names that its own shell added.
@@ -490,30 +535,32 @@ cabalStandIn project =
     , "case \"$INFECTOR_CAPTURE_SALT\" in *[!0-9a-f]*) exit 207 ;; esac"
     , "[ ${#INFECTOR_CAPTURE_SALT} -eq 32 ] || exit 207"
     , "[ -n \"${INFECTOR_CAPTURE_INHERITED-}\" ] || exit 208"
-    , "export " <> addedName <> "=\"$(cat \"$e/added-value\")\""
-    , "suite_path=\"$(cat \"$e/added-segment\"):$received_path\""
-    , "unset " <> removedName
-    , "package=$(cat \"$e/root\")"
-    , "without_salt="
-    , "[ -f \"$e/marker\" ] && without_salt='-u INFECTOR_CAPTURE_SALT'"
-    , "while read -r executable options; do"
-    , "  case \"$executable\" in \"$package\"/*) spelled=\"$package/./${executable#\"$package\"/}\" ;; *) spelled=$executable ;; esac"
-    , "  if [ -f \"$e/pwd\" ]; then"
-    , "    (cd \"$package\" && PATH=$suite_path PWD=\"$(/bin/cat \"$e/pwd\")\" /usr/bin/env -u _ -u OLDPWD -u SHLVL $without_salt \"$wrapper\" \"$spelled\" $options)"
-    , "  else"
-    , "    (cd \"$package\" && PATH=$suite_path /usr/bin/env -u _ -u PWD -u OLDPWD -u SHLVL $without_salt \"$wrapper\" \"$spelled\" $options)"
-    , "  fi"
-    , "done < \"$e/suites\""
-    , "mkdir -p \"$builddir\""
-    , "cp -R \"$(dirname \"$e\")/prepared/.\" \"$builddir/\""
-    , "if [ -f \"$e/noise\" ]; then"
-    , "  yes cabal-output-line | head -c 1048576"
-    , "  yes cabal-error-line | head -c 1048576 1>&2"
-    , "fi"
-    , "ending=$(cat \"$e/ending\")"
-    , "[ \"$ending\" = kill ] && kill -KILL $$"
-    , "exit \"$ending\""
     ]
+        <> heldLines "cabal"
+        <> [ "export " <> addedName <> "=\"$(cat \"$e/added-value\")\""
+           , "suite_path=\"$(cat \"$e/added-segment\"):$received_path\""
+           , "unset " <> removedName
+           , "package=$(cat \"$e/root\")"
+           , "without_salt="
+           , "[ -f \"$e/marker\" ] && without_salt='-u INFECTOR_CAPTURE_SALT'"
+           , "while read -r executable options; do"
+           , "  case \"$executable\" in \"$package\"/*) spelled=\"$package/./${executable#\"$package\"/}\" ;; *) spelled=$executable ;; esac"
+           , "  if [ -f \"$e/pwd\" ]; then"
+           , "    (cd \"$package\" && PATH=$suite_path PWD=\"$(/bin/cat \"$e/pwd\")\" /usr/bin/env -u _ -u OLDPWD -u SHLVL $without_salt \"$wrapper\" \"$spelled\" $options)"
+           , "  else"
+           , "    (cd \"$package\" && PATH=$suite_path /usr/bin/env -u _ -u PWD -u OLDPWD -u SHLVL $without_salt \"$wrapper\" \"$spelled\" $options)"
+           , "  fi"
+           , "done < \"$e/suites\""
+           , "mkdir -p \"$builddir\""
+           , "cp -R \"$(dirname \"$e\")/prepared/.\" \"$builddir/\""
+           , "if [ -f \"$e/noise\" ]; then"
+           , "  yes cabal-output-line | head -c 1048576"
+           , "  yes cabal-error-line | head -c 1048576 1>&2"
+           , "fi"
+           , "ending=$(cat \"$e/ending\")"
+           , "[ \"$ending\" = kill ] && kill -KILL $$"
+           , "exit \"$ending\""
+           ]
 
 -- | The bytes of a mebibyte of this line, repeated.
 mebibyteOf :: ByteString -> ByteString
@@ -621,12 +668,18 @@ runScenario infector project scenario = do
 
 -- | Expects the report of a completed campaign with these suites and these mutants of @src/Layout.hs@ with their statuses.
 reportIs :: Project -> [Text] -> [(MutantRecord, MutantStatus, [(Text, MutantStatus)])] -> Assertion
-reportIs project names statuses = do
+reportIs = reportWith Nothing
+
+{- | Expects the report of a campaign whose baselines passed, with these suites and these mutants of @src/Layout.hs@ with their statuses.
+The report records the given status of a campaign that ended early, or else the status that the mutants derive.
+-}
+reportWith :: Maybe ExitStatus -> Project -> [Text] -> [(MutantRecord, MutantStatus, [(Text, MutantStatus)])] -> Assertion
+reportWith ended project names statuses = do
     path <- layoutPath
     records <- traverse (\name -> (,) ("layout:test:" <> name) <$> suiteRecord project name) names
     report <- expectedBytes (projectReport project)
     let runs = Map.fromList [(mutantRecordId path mutant, Map.fromList [("layout:test:" <> name, verdict) | (name, verdict) <- suites]) | (mutant, _, suites) <- statuses]
-    report @?= encodeReportWithSources (Map.mapMaybe sourceText (Map.singleton path layoutSource)) Nothing Map.empty runs (Report (Map.fromList records) (Map.singleton path [ReportedMutant mutant status | (mutant, status, _) <- statuses]))
+    report @?= encodeReportWithSources (Map.mapMaybe sourceText (Map.singleton path layoutSource)) ended Map.empty runs (Report (Map.fromList records) (Map.singleton path [ReportedMutant mutant status | (mutant, status, _) <- statuses]))
 
 -- | The standard error of a run that ends with this campaign failure.
 failureBytes :: CampaignFailure -> ByteString

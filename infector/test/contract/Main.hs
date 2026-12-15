@@ -42,8 +42,10 @@ import Infector.Core.EnvironmentChange (
  )
 import InterfaceUsageContract (interfaceUsageTests)
 import InterpreterFileContract (interpreterFileTests)
+import InterpreterInterruptionContract (interpreterInterruptionTests)
 import InterpreterProgramContract (interpreterProgramTests)
 import InterpreterRunContract (interpreterRunTests)
+import InterruptedRunContract (interruptedRunTests)
 import System.Directory (
     canonicalizePath,
     createDirectory,
@@ -87,8 +89,9 @@ main = do
             , workingDirectoryTest infector
             , unexpectedFailureTest infector
             , runtimeOptionTests infector
-            , testGroup "campaign interpreter" [interpreterFileTests, interpreterRunTests, interpreterProgramTests, interfaceUsageTests]
+            , testGroup "campaign interpreter" [interpreterFileTests, interpreterRunTests, interpreterProgramTests, interfaceUsageTests, interpreterInterruptionTests]
             , wholeRunTests infector
+            , interruptedRunTests infector
             ]
 
 modeTests :: FilePath -> TestTree

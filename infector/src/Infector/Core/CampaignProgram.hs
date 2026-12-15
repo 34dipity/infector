@@ -29,9 +29,9 @@ import Infector.Core.BuildPlan (UnitId)
 import Infector.Core.CaptureProtocol (RunId)
 import Infector.Core.CommandLine (PluginLocation)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
+import Infector.Core.Interruption (Waited)
 import Infector.Core.ProcessEnding (ProcessEnding)
-import Infector.Core.Result (RunEnding)
-import Infector.Core.SuiteRun (SuiteRun (runExecutable))
+import Infector.Core.SuiteRun (DeadlineRunEnding, SuiteRun (runExecutable))
 import Infector.Core.Toolchain (Toolchain)
 import Infector.Protocol.Digest (Digest)
 import Infector.Protocol.MutantIdentity (SourcePath)
@@ -81,6 +81,10 @@ A request answers what it can't do in one of two ways.
 The failures that a constructor's documentation names as answers come back in the answer, and the program decides what follows.
 Any other failure of input or output, of any request but @WriteProgress@, ends the run with the status 5 and the fixed line that 'abortLine' gives for the request.
 An exception that's no failure of input or output escapes the interpreter.
+
+Each request that waits for a process or for a lock answers through 'Waited'.
+It answers 'InterruptedBy' when the interpreter recorded an interrupting signal before the request started or while it waited, and it ends its process first.
+Every other request finishes as usual after a signal, and the next request that waits answers with the signal.
 -}
 type Step :: Type -> Type
 
@@ -100,10 +104,10 @@ data Step next
       RegularFilesIn FilePath ([FilePath] -> next)
     | -- | The bytes of the file at this path, or nothing when the interpreter can't read them, which the program decides on.
       ReadFileBytes FilePath (Maybe ByteString -> next)
-    | -- | Whether the current GHC interface records the path and fingerprint of these manifest bytes.
-      InterfaceUsesManifest FilePath FilePath ByteString (Bool -> next)
-    | -- | Check a second compilation for its companion manifest or identify the source it compiled.
-      ReadInterfaceEvidence FilePath FilePath (Maybe (FilePath, ByteString)) (InterfaceEvidence -> next)
+    | -- | Whether the current GHC interface records the path and fingerprint of these manifest bytes, which the compiler's own process reads.
+      InterfaceUsesManifest FilePath FilePath ByteString (Waited Bool -> next)
+    | -- | Check a second compilation for its companion manifest or identify the source it compiled, which the compiler's own process reads.
+      ReadInterfaceEvidence FilePath FilePath (Maybe (FilePath, ByteString)) (Waited InterfaceEvidence -> next)
     | {- | Which of these paths, relative to this directory, name regular files, following symbolic links.
       The answer holds a subset of the paths as given.
       A candidate that leads nowhere stays out: a missing component, a component that's no directory, and a loop of links all mean that nothing is there.
@@ -123,9 +127,14 @@ data Step next
       A failure ends the run.
       -}
       EnvironmentEntries ([(String, String)] -> next)
-    | ProvisionPlugin FilePath Text (Either Text PluginLocation -> next)
-    | ReadProjectCompiler FilePath (Maybe ProjectCompiler -> next)
-    | RegisteredPluginLibrary FilePath FilePath PluginLocation (Either Text FilePath -> next)
+    | {- | Build the bundled plugin for this compiler and the tag of its binary interface with cabal, or take the build that the cache already holds.
+      Either way the request waits for the cache's lock.
+      -}
+      ProvisionPlugin FilePath Text (Waited (Either Text PluginLocation) -> next)
+    | -- | The compiler that @cabal path@ names for the project at this root.
+      ReadProjectCompiler FilePath (Waited (Maybe ProjectCompiler) -> next)
+    | -- | The shared library of the registered plugin, which the compiler's @--info@ and its @ghc-pkg@ locate.
+      RegisteredPluginLibrary FilePath FilePath PluginLocation (Waited (Either Text FilePath) -> next)
     | {- | This many random bytes from the operating system's source of randomness.
       A negative count is a failure, and a failure ends the run.
       -}
@@ -151,16 +160,16 @@ data Step next
       It has no answer, so any failure ends the run.
       -}
       RemoveRuns FilePath [RunId] next
-    | {- | Write these bytes to the file at this path atomically, and answer whether that worked, which the program decides on.
+    | {- | Write these bytes to the file at this path atomically through the temporary file that 'temporaryPath' names, and answer whether that worked, which the program decides on.
       Every failure to write answers 'False', a path that names a directory included, and the request then leaves the path unchanged.
-      A write that worked and one that failed both leave no temporary file behind, and the temporary file sits in the target's directory.
+      The request first removes a temporary file that an earlier write left when its process died, and it never follows a symbolic link at the temporary file's path.
+      A write that worked and one that failed both leave no temporary file behind.
       A symbolic link at the path gets replaced by the written file, and the link's target keeps its bytes.
       The written file has the permissions that a plain creation of the file gives under the process's umask, and never the narrower permissions of a temporary file.
       -}
       WriteFileAtomically FilePath ByteString (Bool -> next)
-    | {- | Write these bytes to the file at this path as @WriteFileAtomically@ does, through the temporary file that 'temporaryPath' names, and answer whether that worked.
-      The request first removes a temporary file that an earlier write left, and it never follows a symbolic link at the temporary file's path.
-      It syncs the temporary file before the rename and the directory after it.
+    | {- | Write these bytes to the file at this path as @WriteFileAtomically@ does, and answer whether that worked.
+      It also syncs the temporary file before the rename and the directory after it.
       The answer thus comes after the new bytes and the new entry reached the storage that @fsync@ reaches.
       A failure before the rename leaves the path unchanged, and a sync of the directory that failed after it leaves the new bytes in place.
       -}
@@ -190,10 +199,13 @@ data Step next
       Cabal's bytes thus arrive in the order in which cabal wrote them, and before any line that infector writes after cabal ended.
       The answer is cabal's ending, or nothing when cabal didn't start, which the program decides on.
       A @cabal@ that the search path doesn't hold is one that didn't start.
-      When an exception interrupts the wait for cabal, the interpreter terminates and reaps the process and passes the exception on, so no zombie remains.
+      Cabal starts in a session of its own, so a signal to infector's group reaches infector alone.
+      An interruption sends @SIGTERM@ to cabal's group, so cabal and its compilers can remove what they wrote half, and the answer comes once cabal ended.
+      A cabal that outlives a grace of two seconds gets @SIGKILL@ for its group.
+      When an exception interrupts the wait for cabal, the interpreter ends cabal's group in the same way and reaps cabal and passes the exception on, so no zombie remains.
       Cabal gets its three standard streams and no other descriptor of infector.
       -}
-      RunCabal [String] (Map String String) FilePath (Maybe ProcessEnding -> next)
+      RunCabal [String] (Map String String) FilePath (Waited (Maybe ProcessEnding) -> next)
     | {- | The names of the entries directly in this directory, in any order.
       The directory must exist: a path that doesn't exist or isn't a directory is a failure that ends the run.
       A trace directory or the capture directory that vanished after the program made it thus ends the run, and never reads as a directory without entries.
@@ -222,16 +234,20 @@ data Step next
       Every failure before the process exists means that the suite didn't start.
       That covers a missing or non-executable executable, a missing working directory, and an output file that the interpreter can't create.
       After a suite that didn't start, each output file is absent or empty.
-      When an exception interrupts the wait for the process, the interpreter terminates and reaps the process and passes the exception on, so no zombie remains.
+      The suite starts in a process group of its own, which an interruption kills with @SIGKILL@ before the answer.
+      When an exception interrupts the wait for the process, the interpreter kills the group and reaps the process and passes the exception on, so no zombie remains.
       The process gets its three standard streams and no other descriptor of infector.
       -}
-      RunSuite SuiteRun FilePath FilePath (Maybe ProcessEnding -> next)
-    | ResolveGitCommit FilePath String (Maybe GitCommit -> next)
+      RunSuite SuiteRun FilePath FilePath (Waited (Maybe ProcessEnding) -> next)
+    | -- | The commit that Git resolves this reference to in the project at this root.
+      ResolveGitCommit FilePath String (Waited (Maybe GitCommit) -> next)
     | -- | Inclusive working tree line intervals for each source compared with the resolved commit.
-      ReadChangedLines FilePath GitCommit [SourcePath] (Map SourcePath [(Int, Int)] -> next)
+      ReadChangedLines FilePath GitCommit [SourcePath] (Waited (Map SourcePath [(Int, Int)]) -> next)
     | MonotonicNanoseconds (Integer -> next)
-    | -- | Start a suite in a process group and bound its runtime in microseconds.
-      RunWithDeadline Int SuiteRun FilePath FilePath (Maybe RunEnding -> next)
+    | {- | Start a suite in a process group and bound its runtime in microseconds, where the deadline and an interruption both end the group.
+      The answer names the interrupting signal that ended the suite's process, if one did, as 'deadlineRunEnding' takes it from the process's ending.
+      -}
+      RunWithDeadline Int SuiteRun FilePath FilePath (Waited (Maybe DeadlineRunEnding) -> next)
     | {- | Write these lines to infector's standard error, each with a line feed, and flush them before the next request.
       A standard error that can't take them is no failure, and the request drops the lines then.
       It has no answer, and nothing about it ends the run.
@@ -243,7 +259,7 @@ data Step next
 request :: Step a -> Program a
 request step = Perform (fmap Finish step)
 
--- | The temporary file of a @WriteFileDurably@ of the file at this path: a full stop, the file's name, and @.tmp@, in the file's directory.
+-- | The temporary file of a @WriteFileAtomically@ or a @WriteFileDurably@ of the file at this path: a full stop, the file's name, and @.tmp@, in the file's directory.
 temporaryPath :: FilePath -> FilePath
 temporaryPath path = case break (== '/') (reverse path) of
     (name, directory) -> reverse directory <> "." <> reverse name <> ".tmp"

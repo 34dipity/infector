@@ -1,5 +1,4 @@
 {-# LANGUAGE CApiFFI #-}
-{-# LANGUAGE InterruptibleFFI #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 {- | The interpreter of the campaign program, which answers each request with the real file system and real processes.
@@ -12,25 +11,34 @@ Only @WriteProgress@ differs: it drops its lines when standard error can't take 
 An exception that's no @IOException@ escapes to the caller, so an interruption still reaches it.
 A child process whose wait such an exception interrupts ends before the exception goes on.
 
+Every request that waits for a process, and the wait for the project's lock, run under a supervisor.
+Each child leads a process group of its own, and cabal a session of its own.
+A request that waits notices the supervisor's record of an interrupting signal before it starts and while it waits.
+It then ends its child's group and answers with the recorded signal, so every later request that waits answers so before it starts.
+Cabal's group gets @SIGTERM@ first and @SIGKILL@ only after the supervisor's grace, and every other child's group gets @SIGKILL@ at once.
+A request that doesn't wait never looks at the record.
+
 Four requests read the state of the process itself: @CanonicalWorkingDirectory@, @EnvironmentEntries@, @ExecutablePath@, and @RunCabal@.
 @CanonicalWorkingDirectory@ gives the canonical path of the process's working directory.
 @EnvironmentEntries@ gives the process's environment in the operating system's order, with every repeated name kept.
 @ExecutablePath@ gives the canonical absolute path of the running executable, since cabal's arguments must be identical between runs.
 @RunCabal@ starts the program @cabal@ that the process's own search path names.
 Cabal gets a standard input at its end from the start, and both of its output streams go to the process's standard error.
-An exception that interrupts the wait for cabal ends cabal first.
+An exception that interrupts the wait for cabal ends cabal's group first.
 The contract suite performs these four only through whole runs of the executable, never inside its own process.
 A request that inspects an interface also passes the process's environment to the compiler, with one variable that names the interface.
 -}
 module Infector.Adapter.CampaignInterpreter (
     perform,
+    performWithin,
     interpret,
     interpretProject,
+    interpretProjectWithin,
 ) where
 
-import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, bracket, bracketOnError, evaluate, mask, onException, try, tryJust)
+import Control.Exception (IOException, bracket, catch, evaluate, mask, onException, throwIO, try, tryJust)
 import Control.Monad (filterM, guard, unless, void, when, (>=>))
+import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Either (fromRight)
@@ -44,7 +52,7 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Distribution.InstalledPackageInfo (importDirs, installedUnitId, libraryDirs, parseInstalledPackageInfo)
 import Distribution.Types.UnitId (unUnitId)
-import Foreign.C.Error (Errno (Errno), eLOOP, eNOTDIR, throwErrnoIfMinus1Retry_)
+import Foreign.C.Error (Errno (Errno), eINTR, eLOOP, eNOTDIR, eWOULDBLOCK, getErrno, throwErrno)
 import Foreign.C.Types (CInt (CInt))
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Fingerprint (Fingerprint, getFileHash)
@@ -53,6 +61,7 @@ import GHC.IO.Handle (hDuplicate)
 import Infector.Adapter.GitDiff (changedLines, resolveCommit)
 import Infector.Adapter.InterfaceQuery (interfaceCommand)
 import Infector.Adapter.PluginBuild (provisionPlugin, readProjectCompiler, registeredPluginLibrary)
+import Infector.Adapter.Supervisor (Child, Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, capturedText, endChild, exitCodeNumber, interruptIfRecorded, newSupervisor, retryUntil, startChild, watchChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
@@ -97,44 +106,51 @@ import Infector.Core.CampaignProgram (
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
-import Infector.Core.Pipeline (outputBytes)
+import Infector.Core.Interruption (Waited (Answered, InterruptedBy), waited)
+import Infector.Core.Pipeline (outputBytes, projectLockWaitLine)
 import Infector.Core.ProcessEnding (ProcessEnding, endingOfCode)
 import Infector.Core.Result (RunEnding (TimedOut))
-import Infector.Core.SuiteRun (SuiteRun (runArguments, runEnvironment, runExecutable, runWorkingDirectory), processRunEnding)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runWorkingDirectory), deadlineRunEnding)
 import Infector.Protocol.Digest (fingerprintOf, renderDigest)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, findExecutable, getCurrentDirectory, listDirectory, makeAbsolute, removeDirectoryRecursive, removeFile, renameFile)
 import System.Environment (getEnvironment, getExecutablePath)
-import System.Exit (ExitCode (ExitFailure, ExitSuccess))
+import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (dropExtension, equalFilePath, isRelative, makeRelative, normalise, splitDirectories, takeDirectory, takeFileName, (</>))
-import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, openBinaryTempFileWithDefaultPermissions, stderr, withBinaryFile)
+import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, stderr, withBinaryFile)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Directory (closeDirStream, openDirStream)
 import System.Posix.Files (FileStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, isRegularFile)
 import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (append, cloexec, creat, exclusive, nofollow), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, openFd, setFdOption)
 import System.Posix.IO.ByteString qualified as ByteStringIO
-import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Posix.Temp (mkdtemp)
 import System.Posix.Types (Fd (Fd))
 import System.Posix.Unistd (fileSynchronise)
-import System.Process (CreateProcess (close_fds, create_group, cwd, env, std_err, std_in, std_out), ProcessHandle, StdStream (UseHandle), createProcess, getPid, getProcessExitCode, proc, readCreateProcessWithExitCode, terminateProcess, waitForProcess)
+import System.Process (CreateProcess (cwd, env, new_session, std_err, std_in, std_out), StdStream (UseHandle), proc)
 
 {- | The answer to one request, or the request's fixed line when the interpreter can't answer it.
 Each request's own handling gives the answers that its documentation names, and one wrapper turns any other @IOException@ into the fixed line.
 -}
 perform :: forall next. Step next -> IO (Either Text next)
-perform = performWith inspectInterface
+perform step = newSupervisor >>= (`performWithin` step)
 
-performWith :: forall next. (FilePath -> FilePath -> IO InterfaceUsage) -> Step next -> IO (Either Text next)
-performWith inspect step = case step of
+{- | The answer to one request as 'perform' gives it, where every request that waits for a process waits under this supervisor.
+Such a request answers with the recorded signal when the record held one before the request or got one during the wait.
+Its child's group has ended by then.
+-}
+performWithin :: forall next. Supervisor -> Step next -> IO (Either Text next)
+performWithin supervisor = performWith supervisor (inspectInterface supervisor)
+
+performWith :: forall next. Supervisor -> (FilePath -> FilePath -> IO InterfaceUsage) -> Step next -> IO (Either Text next)
+performWith supervisor inspect step = case step of
     CanonicalWorkingDirectory continue -> answered (continue <$> (canonicalizePath =<< getCurrentDirectory))
     RegularFilesIn directory continue -> answered (continue <$> (filterM (isRegularPath . (directory </>)) =<< listDirectory directory))
     ReadFileBytes path continue -> answered (continue <$> fileBytes path)
-    InterfaceUsesManifest compiler path bytes continue -> answered $ do
+    InterfaceUsesManifest compiler path bytes continue -> answered . fmap continue . wait $ do
         absolute <- canonicalizePath path
         evidence <- readInterfaceEvidence inspect compiler (dropExtension (dropExtension absolute)) (Just (absolute, bytes))
-        pure (continue (evidence == UsesManifest))
+        pure (evidence == UsesManifest)
     ReadInterfaceEvidence compiler path manifest continue ->
-        Right . continue . either (\(_ :: IOException) -> UnknownInterface) id <$> try (readInterfaceEvidence inspect compiler path manifest)
+        Right . continue <$> wait (either (\(_ :: IOException) -> UnknownInterface) id <$> try (readInterfaceEvidence inspect compiler path manifest))
     ExistingRegularFiles directory candidates continue -> answered (continue <$> existingRegularFiles directory candidates)
     ResolveReportDestination path continue -> answered (continue <$> canonicalizePath path)
     CanonicalPath path continue -> answered (continue <$> existingCanonicalPath path)
@@ -148,21 +164,21 @@ performWith inspect step = case step of
     WriteFileDurably path bytes continue -> answered (continue <$> writeDurably path bytes)
     RemoveTemporary path next -> answered (next <$ (requireDirectory (takeDirectory path) >> removeEntry (temporaryPath path)))
     AppendDurably path bytes continue -> answered (continue <$> appendDurably path bytes)
-    ProvisionPlugin compiler abi continue -> answered (continue <$> provisionPlugin compiler abi)
-    ReadProjectCompiler root continue -> answered (continue <$> readProjectCompiler root)
-    RegisteredPluginLibrary root compiler location continue -> answered (continue <$> registeredPluginLibrary root compiler location)
-    RunCabal arguments environment directory continue -> answered (continue <$> runCabal arguments environment directory)
+    ProvisionPlugin compiler abi continue -> answered (continue <$> wait (provisionPlugin supervisor compiler abi))
+    ReadProjectCompiler root continue -> answered (continue <$> wait (readProjectCompiler supervisor root))
+    RegisteredPluginLibrary root compiler location continue -> answered (continue <$> wait (registeredPluginLibrary supervisor root compiler location))
+    RunCabal arguments environment directory continue -> answered (continue <$> wait (runCabal supervisor arguments environment directory))
     DirectoryEntries directory continue -> answered (continue <$> listDirectory directory)
     DirectoriesIn directory continue -> answered (continue <$> directoriesIn directory)
     RegularFilesBelow directory continue -> answered (continue <$> regularFilesBelow directory)
     RegularFilesInSubtrees root directories continue -> answered (continue <$> regularFilesInSubtrees root directories)
     RefreshCabalRegistration root compiler unit directory next -> answered (next <$ refreshCabalRegistration root compiler unit directory)
-    ResolveGitCommit root reference continue -> answered (continue <$> resolveCommit root reference)
-    ReadChangedLines root commit paths continue -> answered (continue <$> changedLines root commit paths)
+    ResolveGitCommit root reference continue -> answered (continue <$> wait (resolveCommit supervisor root reference))
+    ReadChangedLines root commit paths continue -> answered (continue <$> wait (changedLines supervisor root commit paths))
     MonotonicNanoseconds continue -> answered (continue . toInteger <$> getMonotonicTimeNSec)
-    RunSuite run output errors continue -> answered (continue <$> childEnding reapedEnding (startSuite False run output errors))
-    RunWithDeadline deadline run output errors continue -> answered (continue <$> childEnding (waitWithDeadline deadline) (startSuite True run output errors))
-    WriteProgress progress next -> Right next <$ (try (ByteString.hPut stderr (outputBytes progress) >> hFlush stderr) :: IO (Either IOException ()))
+    RunSuite run output errors continue -> answered (continue <$> wait (childEnding (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (startSuite supervisor run output errors)))
+    RunWithDeadline deadline run output errors continue -> answered (continue <$> wait (childEnding (deadlineEnding supervisor deadline) (startSuite supervisor run output errors)))
+    WriteProgress progress next -> Right next <$ writeProgress progress
   where
     aborted :: Either Text next
     aborted = Left (abortLine step)
@@ -171,55 +187,109 @@ performWith inspect step = case step of
     answered :: IO next -> IO (Either Text next)
     answered action = either (\(_ :: IOException) -> aborted) Right <$> try action
 
+    wait :: IO a -> IO (Waited a)
+    wait = waiting supervisor
+
+-- | The answer of a request that waits, or the recorded signal when the record held one before the wait or ended it.
+waiting :: Supervisor -> IO a -> IO (Waited a)
+waiting supervisor action = either (\(Interruption signal) -> InterruptedBy signal) Answered <$> try (interruptIfRecorded supervisor >> action)
+
+-- | Writes the lines to standard error at once, and drops them when standard error can't take them.
+writeProgress :: [Text] -> IO ()
+writeProgress progress = void (try @IOException (ByteString.hPut stderr (outputBytes progress) >> hFlush stderr))
+
 {- | The program's value after its requests in order, or the fixed line of the first request that the interpreter couldn't answer.
 No request runs after that one.
 -}
 interpret :: Program a -> IO (Either Text a)
-interpret program = do
+interpret program = newSupervisor >>= (`interpretWithin` program)
+
+-- | The program's value as 'interpret' gives it, where every request that waits for a process waits under this supervisor.
+interpretWithin :: Supervisor -> Program a -> IO (Either Text a)
+interpretWithin supervisor program = do
     cache <- newIORef Map.empty
-    let run :: Program b -> IO (Either Text b)
+    let inspect :: FilePath -> FilePath -> IO InterfaceUsage
+        inspect = cachedInterface (inspectInterface supervisor) cache
+
+        run :: Program b -> IO (Either Text b)
         run current = case current of
             Finish value -> pure (Right value)
             Perform step@(RegisteredPluginLibrary root compiler location continue) -> do
-                library <- performWith (cachedInterface cache) (RegisteredPluginLibrary root compiler location id)
+                library <- performWith supervisor inspect (RegisteredPluginLibrary root compiler location id)
                 case library of
-                    Right (Right path) | ';' `elem` path -> do
+                    Right (Answered (Right path)) | ';' `elem` path -> do
                         -- GHC treats semicolons as field separators and accepts no escape in the library path.
-                        result <- try $ bracket (mkdtemp "/tmp/infector-plugin-XXXXXX") removeDirectoryRecursive $ \temporary -> do
+                        result <- try $ bracket (mkdtemp "/tmp/infector-plugin-XXXXXX") removeLinkDirectory $ \temporary -> do
                             let directory = temporary </> "lib"
                             createDirectoryLink (takeDirectory path) directory
-                            run (continue (Right (directory </> takeFileName path)))
+                            run (continue (Answered (Right (directory </> takeFileName path))))
                         pure (either (\(_ :: IOException) -> Left (abortLine step)) id result)
                     _ -> either (pure . Left) (run . continue) library
-            Perform step -> performWith (cachedInterface cache) step >>= either (pure . Left) run
+            Perform step -> performWith supervisor inspect step >>= either (pure . Left) run
     run program
+  where
+    {- The rest of the program runs below the link, so a failed removal of its directory ends the program with the request's line.
+    Once the record holds a signal, the failure goes unreported instead, since that line would hide the interruption.
+    -}
+    removeLinkDirectory :: FilePath -> IO ()
+    removeLinkDirectory temporary =
+        removeDirectoryRecursive temporary `catch` \(failure :: IOException) -> do
+            recorded <- try @Interruption (interruptIfRecorded supervisor)
+            either (const (pure ())) (const (throwIO failure)) recorded
 
 -- | Serialize campaigns sharing a checkout before Cabal plans or writes its build.
 interpretProject :: Program a -> IO (Either Text a)
-interpretProject program = case program of
-    Finish value -> pure (Right value)
+interpretProject program = do
+    supervisor <- newSupervisor
+    either Left (waited (const (Left lockFailure)) Right) <$> interpretProjectWithin supervisor program
+
+{- | Runs the program as 'interpretWithin' does while it holds the project's lock, which serializes campaigns that share a checkout before cabal plans or writes its build.
+A program that performs no request takes no lock.
+While another campaign holds the lock, the interpreter writes the core's line about the wait once and polls the lock as it polls a child.
+The record ends that wait as it ends the wait for a child, and the program then performs no request.
+-}
+interpretProjectWithin :: Supervisor -> Program a -> IO (Either Text (Waited a))
+interpretProjectWithin supervisor program = case program of
+    Finish value -> pure (Right (Answered value))
     Perform _ -> do
         result <- try $ bracket (openFd "." ReadOnly defaultFileFlags) closeFd $ \descriptor -> do
             setFdOption descriptor CloseOnExec True
-            throwErrnoIfMinus1Retry_ "lock project" (flock descriptor exclusiveLock)
-            interpret program
-        pure (either (\(_ :: IOException) -> Left "infector: can't lock the project directory") id result)
+            locked <- waiting supervisor (retryUntil supervisor (writeProgress [projectLockWaitLine]) (tryLock descriptor))
+            waited (pure . InterruptedBy) (const (Answered <$> interpretWithin supervisor program)) locked
+        pure (either (\(_ :: IOException) -> Left lockFailure) (waited (Right . InterruptedBy) (fmap Answered)) result)
 
-foreign import capi interruptible "sys/file.h flock" flock :: Fd -> CInt -> IO CInt
+-- | The fixed line of a project directory that the interpreter can't lock.
+lockFailure :: Text
+lockFailure = "infector: can't lock the project directory"
+
+-- | Whether the descriptor took the exclusive lock at once, where a lock that another process holds answers 'False'.
+tryLock :: Fd -> IO Bool
+tryLock descriptor = do
+    status <- flock descriptor (exclusiveLock .|. withoutWaiting)
+    if status == 0
+        then pure True
+        else do
+            errno <- getErrno
+            if errno == eWOULDBLOCK then pure False else if errno == eINTR then tryLock descriptor else throwErrno "lock project"
+
+foreign import capi unsafe "sys/file.h flock" flock :: Fd -> CInt -> IO CInt
 foreign import capi unsafe "sys/file.h value LOCK_EX" exclusiveLock :: CInt
+foreign import capi unsafe "sys/file.h value LOCK_NB" withoutWaiting :: CInt
 
--- | Reuse an inspection within a campaign while the complete interface fingerprint still matches.
-cachedInterface :: IORef (Map (FilePath, FilePath) (Fingerprint, InterfaceUsage)) -> FilePath -> FilePath -> IO InterfaceUsage
-cachedInterface cache compiler interface = do
+{- | Reuse an inspection within a campaign while the complete interface fingerprint still matches.
+An inspection that the record interrupted gives no usage, so the cache never holds one.
+-}
+cachedInterface :: (FilePath -> FilePath -> IO InterfaceUsage) -> IORef (Map (FilePath, FilePath) (Fingerprint, InterfaceUsage)) -> FilePath -> FilePath -> IO InterfaceUsage
+cachedInterface inspect cache compiler interface = do
     before <- try @IOException (getFileHash interface)
     case before of
-        Left _ -> inspectInterface compiler interface
+        Left _ -> inspect compiler interface
         Right fingerprint -> do
             known <- Map.lookup (compiler, interface) <$> readIORef cache
             case known of
                 Just (previous, header) | previous == fingerprint -> pure header
                 _ -> do
-                    header <- inspectInterface compiler interface
+                    header <- inspect compiler interface
                     after <- try @IOException (getFileHash interface)
                     if after == Right fingerprint
                         then header <$ modifyIORef' cache (Map.insert (compiler, interface) (fingerprint, header))
@@ -236,10 +306,10 @@ readInterfaceEvidence inspect compiler interface witness = do
         pure (absolute, fingerprintOf bytes)
 
 -- | A failed compiler or a malformed response gives no evidence.
-inspectInterface :: FilePath -> FilePath -> IO InterfaceUsage
-inspectInterface compiler interface = do
+inspectInterface :: Supervisor -> FilePath -> FilePath -> IO InterfaceUsage
+inspectInterface supervisor compiler interface = do
     command <- interfaceCommand compiler interface
-    (status, response, _) <- readCreateProcessWithExitCode command ""
+    (status, response) <- capturedText supervisor KilledAtOnce command
     evaluate $ case (status, readInterfaceUsage response) of
         (ExitSuccess, Just usage) -> usage
         _ -> InterfaceUsage Nothing Set.empty
@@ -349,86 +419,67 @@ refreshCabalRegistration root compiler (UnitId unit) directory =
             pure (null paths || any (isRelative . makeRelative output) paths)
         Right _ -> pure False
 
-{- | Runs the suite with exactly the run's executable, arguments, working directory, and environment, and answers the process's ending.
+{- | Runs the suite with exactly the run's executable, arguments, working directory, and environment in a process group of its own, and answers the process's ending.
 Its two output streams go to the two files, and the interpreter creates or truncates each of them.
 An output file that the interpreter can't open is a failure before the process exists, so the suite didn't start.
 -}
-startSuite :: Bool -> SuiteRun -> FilePath -> FilePath -> IO (Maybe ProcessHandle)
-startSuite grouped run standardOutput standardError =
+startSuite :: Supervisor -> SuiteRun -> FilePath -> FilePath -> IO (Maybe Child)
+startSuite supervisor run standardOutput standardError =
     withBinaryFile standardOutput WriteMode $ \output ->
-        withBinaryFile standardError WriteMode (fmap Just . startChild suite output)
+        withBinaryFile standardError WriteMode (fmap Just . startWithStreams supervisor KilledAtOnce suite output)
   where
     suite :: CreateProcess
-    suite = (proc (runExecutable run) (runArguments run)){create_group = grouped, cwd = Just (runWorkingDirectory run), env = Just (Map.toList (runEnvironment run))}
+    suite = (proc (runExecutable run) (runArguments run)){cwd = Just (runWorkingDirectory run), env = Just (Map.toList (runEnvironment run))}
 
--- | The leader keeps its process group ID until the wait reaps it.
-waitWithDeadline :: Int -> ProcessHandle -> IO RunEnding
-waitWithDeadline microseconds process = mask $ \restore -> do
-    leader <- getPid process
-    let stop = do
-            case leader of
-                Just group -> do
-                    _ <- tryJust (guard . isDoesNotExistError) (signalProcessGroup sigKILL group)
-                    pure ()
-                Nothing -> terminateProcess process
-            waitForProcess process
+{- | The ending of a suite's run with a deadline in microseconds from the run's start.
+A run past its deadline ends its group with @SIGKILL@ and timed out.
+-}
+deadlineEnding :: Supervisor -> Int -> Child -> IO DeadlineRunEnding
+deadlineEnding supervisor microseconds child = do
     start <- toInteger <$> getMonotonicTimeNSec
-    let expires = start + 1000 * toInteger microseconds
-        poll = do
-            result <- getProcessExitCode process
-            case result of
-                Just code -> pure (processRunEnding (endingOfCode (exitCodeNumber code)))
-                Nothing -> do
-                    now <- toInteger <$> getMonotonicTimeNSec
-                    if now >= expires
-                        then TimedOut <$ stop
-                        else restore (threadDelay (fromInteger (min 10000 ((expires - now + 999) `div` 1000)))) >> poll
-    poll `onException` stop
+    let expires :: Integer
+        expires = start + 1000 * toInteger microseconds
+
+        expired :: IO (Maybe DeadlineRunEnding)
+        expired = do
+            now <- toInteger <$> getMonotonicTimeNSec
+            if now >= expires then Just (RunEndedAs TimedOut) <$ endChild supervisor child else pure Nothing
+    watchChild supervisor child expired (deadlineRunEnding . endingOfCode . exitCodeNumber)
 
 {- | Runs the program @cabal@ that infector's own search path names, with exactly these arguments, this environment, and this working directory, and answers its ending.
 A search path without @cabal@ answers that cabal didn't start.
 An unset @PATH@ makes the search fail with an IO error, which also answers that cabal didn't start.
 A relative or an empty entry of the search path names a file relative to infector's own working directory, so the start takes the found path made absolute.
 Both of cabal's output streams get a duplicate of infector's standard error, since the start closes the handles that it gets, and the interpreter relays nothing.
+Cabal starts in a session of its own, so the record's signals reach the compilers and linkers that it started together with it.
+The record gives that group @SIGTERM@, so cabal and GHC can remove their unfinished files, and @SIGKILL@ only when cabal outlives the supervisor's grace.
+A member of the group that outlives cabal's reap gets no further signal.
+Its writes to a terminal never stop for the terminal's job control.
 -}
-runCabal :: [String] -> Map String String -> FilePath -> IO (Maybe ProcessEnding)
-runCabal arguments environment directory = childEnding reapedEnding (findExecutable "cabal" >>= traverse (makeAbsolute >=> start))
+runCabal :: Supervisor -> [String] -> Map String String -> FilePath -> IO (Maybe ProcessEnding)
+runCabal supervisor arguments environment directory = childEnding (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (findExecutable "cabal" >>= traverse (makeAbsolute >=> start))
   where
-    start :: FilePath -> IO ProcessHandle
+    start :: FilePath -> IO Child
     start cabal =
         bracket (hDuplicate stderr) hClose $ \output ->
             bracket (hDuplicate stderr) hClose $
-                startChild (proc cabal arguments){cwd = Just directory, env = Just (Map.toList environment)} output
+                startWithStreams supervisor TerminatedFirst (proc cabal arguments){cwd = Just directory, env = Just (Map.toList environment), new_session = True} output
 
 {- | The ending of the child process that this action starts, or nothing when the action starts none.
 Every failure before the process exists, a start that fails included, answers that the process didn't start.
 A missing executable and a missing working directory both make the start fail.
-A failure while the interpreter waits for the process reaches the caller.
+A failure while the interpreter waits for the process reaches the caller, after the child's group ended.
 -}
-childEnding :: (ProcessHandle -> IO ending) -> IO (Maybe ProcessHandle) -> IO (Maybe ending)
+childEnding :: (Child -> IO ending) -> IO (Maybe Child) -> IO (Maybe ending)
 childEnding wait start = mask $ \restore -> try start >>= either (\(_ :: IOException) -> pure Nothing) (traverse (restore . wait))
 
-{- | The ending of a started child process.
-An exception that interrupts the wait terminates the process and waits for it again, so no zombie remains, and then goes on.
--}
-reapedEnding :: ProcessHandle -> IO ProcessEnding
-reapedEnding process = endingOfCode . exitCodeNumber <$> (waitForProcess process `onException` (terminateProcess process >> waitForProcess process))
-
-{- | Starts a child process with these two handles as its standard output and standard error.
+{- | Starts a supervised child process with these two handles as its standard output and standard error.
 Its standard input is @\/dev\/null@ and immediately reaches end of file.
-The child inherits only the three standard streams.
 -}
-startChild :: CreateProcess -> Handle -> Handle -> IO ProcessHandle
-startChild child output errors =
+startWithStreams :: Supervisor -> Ending -> CreateProcess -> Handle -> Handle -> IO Child
+startWithStreams supervisor ending child output errors =
     withBinaryFile "/dev/null" ReadMode $ \input ->
-        (\(_, _, _, process) -> process)
-            <$> createProcess child{std_in = UseHandle input, std_out = UseHandle output, std_err = UseHandle errors, close_fds = True}
-
--- | The number of an exit code as the operating system gives it, where a signal that ended the process is the signal's number negated.
-exitCodeNumber :: ExitCode -> Int
-exitCodeNumber code = case code of
-    ExitSuccess -> 0
-    ExitFailure number -> number
+        snd <$> startChild supervisor ending child{std_in = UseHandle input, std_out = UseHandle output, std_err = UseHandle errors}
 
 -- | Fails unless the path leads to a directory, since opening a directory's stream fails for a missing path and for any other entry.
 requireDirectory :: FilePath -> IO ()
@@ -450,43 +501,44 @@ leadsNowhere failure = isDoesNotExistError failure || (Errno <$> ioe_errno failu
 fileBytes :: FilePath -> IO (Maybe ByteString)
 fileBytes path = either (\(_ :: IOException) -> Nothing) Just <$> try (ByteString.readFile path)
 
-{- | Writes the bytes to a temporary file in the target's directory and renames it over the target, and answers whether that worked.
-The temporary file has the permissions of a plain creation under the umask, and its name starts with a full stop and ends with @.tmp@.
-A failed step removes it.
+{- | Writes the bytes through the temporary file that 'temporaryPath' names and renames it over the target, as 'replaceThroughTemporary' does, and answers whether that worked.
+It first removes a temporary file that an earlier write left, so a write that a signal's default action cut off leaves at most that one file behind.
 Every failure answers 'False' and leaves the target unchanged, a target that names a directory included.
 -}
 writeAtomically :: FilePath -> ByteString -> IO Bool
 writeAtomically path bytes =
     either (\(_ :: IOException) -> False) (const True)
-        <$> try
-            ( bracketOnError
-                (openBinaryTempFileWithDefaultPermissions (takeDirectory path) ("." <> takeFileName path <> ".tmp"))
-                (\(temporary, handle) -> hClose handle >> removeFile temporary)
-                (\(temporary, handle) -> ByteString.hPut handle bytes >> hClose handle >> renameFile temporary path)
-            )
+        <$> try (removeEntry (temporaryPath path) >> replaceThroughTemporary path bytes (const (pure ())))
 
-{- | Writes the bytes to the temporary file that 'temporaryPath' names, syncs it, renames it over the target, syncs the target's directory, and answers whether every step worked.
+{- | Writes the bytes through the temporary file that 'temporaryPath' names with a sync before the rename, as 'replaceThroughTemporary' does, syncs the target's directory, and answers whether every step worked.
 It first removes a temporary file that an earlier write left.
-It then creates the temporary file anew without following a symbolic link, with the permissions of a plain creation under the umask.
 The directory opens before the temporary file, so a directory that the process can't open leaves everything unchanged.
-A failure before the rename removes the temporary file and leaves the target unchanged, a target that names a directory included.
+A failure before the rename leaves the target unchanged, a target that names a directory included.
 A failed sync of the directory after the rename leaves the new bytes in place.
 -}
 writeDurably :: FilePath -> ByteString -> IO Bool
 writeDurably path bytes = either (\(_ :: IOException) -> False) (const True) <$> try write
   where
-    temporary :: FilePath
-    temporary = temporaryPath path
-
     write :: IO ()
     write = do
-        removeEntry temporary
+        removeEntry (temporaryPath path)
         bracket (openFd (takeDirectory path) ReadOnly defaultFileFlags{cloexec = True}) closeFd $ \parent -> do
-            ( bracket (openFd temporary WriteOnly defaultFileFlags{creat = Just 0o666, exclusive = True, nofollow = True, cloexec = True}) closeFd (\descriptor -> writeAll descriptor bytes >> fileSynchronise descriptor)
-                    >> renameFile temporary path
-                )
-                `onException` removeEntry temporary
+            replaceThroughTemporary path bytes fileSynchronise
             fileSynchronise parent
+
+{- | Creates the temporary file that 'temporaryPath' names anew, writes the bytes, finishes the file with the action, closes it, and renames it over the target.
+The creation never follows a symbolic link and gives the permissions of a plain creation under the umask.
+A failure before the rename removes the temporary file.
+-}
+replaceThroughTemporary :: FilePath -> ByteString -> (Fd -> IO ()) -> IO ()
+replaceThroughTemporary path bytes finish =
+    ( bracket (openFd temporary WriteOnly defaultFileFlags{creat = Just 0o666, exclusive = True, nofollow = True, cloexec = True}) closeFd (\descriptor -> writeAll descriptor bytes >> finish descriptor)
+        >> renameFile temporary path
+    )
+        `onException` removeEntry temporary
+  where
+    temporary :: FilePath
+    temporary = temporaryPath path
 
 {- | Appends the bytes at the file's end through a descriptor opened for appending, syncs the file, and answers whether the append and the sync worked.
 A missing file gets created with the permissions of a plain creation under the umask.

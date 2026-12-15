@@ -14,15 +14,19 @@ import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.EnvironmentChange (VariableChange (SetTo))
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate))
 import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
 import Infector.Core.SuiteRun (
+    DeadlineRunEnding (RunEndedAs, RunEndedBySignal),
     ProcessEnding (ExitedWith, KilledBy),
     SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory),
     SuiteSetup (SuiteSetup, setupArguments, setupChanges, setupEnvironment, setupExecutable, setupWorkingDirectory),
     baselineRun,
     deadlineMicroseconds,
+    deadlineRunEnding,
     mutantRun,
     observeMutantRun,
+    runEndingOf,
  )
 import Infector.Protocol.MutantIdentity (MutantId, parseMutantId, renderMutantId)
 import Test.Tasty (TestTree, testGroup)
@@ -33,7 +37,18 @@ suiteRunTests :: TestTree
 suiteRunTests =
     testGroup
         "suite runs"
-        [ testCase "runs the baseline with the suite's command, private trace, temporary, and coverage paths" $
+        [ testCase "names the interrupting signal that ended a run with a deadline, and fails the run as any signal does" $
+            [(ending, runEndingOf ending) | ending <- map deadlineRunEnding [ExitedWith 0, ExitedWith 2, KilledBy 1, KilledBy 2, KilledBy 3, KilledBy 6, KilledBy 9, KilledBy 15]]
+                @?= [ (RunEndedAs Passed, Passed)
+                    , (RunEndedAs Failed, Failed)
+                    , (RunEndedBySignal Hangup, Failed)
+                    , (RunEndedBySignal Interrupt, Failed)
+                    , (RunEndedBySignal Quit, Failed)
+                    , (RunEndedAs Failed, Failed)
+                    , (RunEndedAs Failed, Failed)
+                    , (RunEndedBySignal Terminate, Failed)
+                    ]
+        , testCase "runs the baseline with the suite's command, private trace, temporary, and coverage paths" $
             runView (baselineRun (setupWith staleEnvironment) "/work/run/baseline/1")
                 @?= ( "/work/layout/layout-test"
                     , ["--hide-successes"]

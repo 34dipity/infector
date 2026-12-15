@@ -2,10 +2,11 @@
 
 {- | The only ways that the contract suite starts @infector run@ as a whole executable.
 One helper runs it plainly, a sibling gives it a broken standard error, and a third gives it a standard error that the test reads while infector runs.
+A fourth starts it as the leader of a process group of its own, which the test may signal while it reads that standard error.
 The program derives every path that it writes from its working directory, so a wrong working directory could reach outside the test's own tree.
 Each helper refuses a working directory that sits less than two levels below the per-test root.
 It checks the path as given and again after its links.
-All three helpers make the same check, and the process gets exactly the stated environment, holds the process-wide lock, and has a deadline.
+All four helpers make the same check, and the process gets exactly the stated environment, holds the process-wide lock, and has a deadline.
 Its standard input is a regular file of the per-test root with a known line, so a cabal that inherited it would read a byte at once.
 The helpers start infector with the default disposition of the broken-pipe signal, and the whole runs rely on that.
 Their stand-ins check that disposition by behaviour, since infector passes the disposition that it started with on to every child.
@@ -14,6 +15,7 @@ module InfectorRun (
     runInfector,
     runInfectorWithBrokenError,
     runInfectorReadingError,
+    runInfectorInterruptible,
     deepEnough,
 ) where
 
@@ -21,7 +23,7 @@ import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.List (stripPrefix)
-import ExactEnvironment (Run, runExactlyFrom, runExactlyIntoClosedPipe, runExactlyReadingError)
+import ExactEnvironment (Interruptible, Run, StartingSignals, runExactlyFrom, runExactlyInterruptible, runExactlyIntoClosedPipe, runExactlyReadingError)
 import System.Directory (canonicalizePath)
 import System.FilePath ((</>))
 import System.IO (Handle)
@@ -47,6 +49,13 @@ Its standard error is a pipe that this action reads while infector runs, and the
 -}
 runInfectorReadingError :: (Handle -> IO ByteString) -> FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run
 runInfectorReadingError reader = checkedRun (runExactlyReadingError reader)
+
+{- | Runs @infector@ as 'runInfector' does, with the same checks, the same environment, the lock, and the deadline, as the leader of a process group of its own.
+It starts with these dispositions of the hang-up and termination signals, and the action may signal it and its group while it runs.
+The action gets the process id and drains the socket that carries standard error.
+-}
+runInfectorInterruptible :: StartingSignals -> (Interruptible -> IO ByteString) -> FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run
+runInfectorInterruptible signals action = checkedRun (runExactlyInterruptible signals action)
 
 -- | Runs @infector@ through this way of starting it, after the check of the working directory's depth and with the input file and the deadline.
 checkedRun :: (FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run) -> FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run
