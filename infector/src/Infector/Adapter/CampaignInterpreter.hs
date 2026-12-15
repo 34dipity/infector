@@ -19,6 +19,7 @@ Four requests read the state of the process itself: @CanonicalWorkingDirectory@,
 Cabal gets a standard input at its end from the start, and both of its output streams go to the process's standard error.
 An exception that interrupts the wait for cabal ends cabal first.
 The contract suite performs these four only through whole runs of the executable, never inside its own process.
+A request that inspects an interface also passes the process's environment to the compiler, with one variable that names the interface.
 -}
 module Infector.Adapter.CampaignInterpreter (
     perform,
@@ -34,16 +35,12 @@ import Data.ByteString qualified as ByteString
 import Data.Either (fromRight)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.Kind (Type)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Data.Text.Lazy qualified as LazyText
-import Data.Text.Lazy.IO qualified as LazyTextIO
 import Distribution.InstalledPackageInfo (importDirs, installedUnitId, libraryDirs, parseInstalledPackageInfo)
 import Distribution.Types.UnitId (unUnitId)
 import Foreign.C.Error (Errno (Errno), eLOOP, eNOTDIR, throwErrnoIfMinus1Retry_)
@@ -53,6 +50,7 @@ import GHC.Fingerprint (Fingerprint, getFileHash)
 import GHC.IO.Exception (IOException (ioe_errno))
 import GHC.IO.Handle (hDuplicate)
 import Infector.Adapter.GitDiff (changedLines, resolveCommit)
+import Infector.Adapter.InterfaceQuery (interfaceCommand)
 import Infector.Adapter.PluginBuild (provisionPlugin, readProjectCompiler, registeredPluginLibrary)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
@@ -91,10 +89,11 @@ import Infector.Core.CampaignProgram (
     abortLine,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
+import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
 import Infector.Core.ProcessEnding (ProcessEnding, endingOfCode)
 import Infector.Core.Result (RunEnding (TimedOut))
 import Infector.Core.SuiteRun (SuiteRun (runArguments, runEnvironment, runExecutable, runWorkingDirectory), processRunEnding)
-import Infector.Protocol.Digest (Digest, fingerprintOf, parseDigest, renderDigest)
+import Infector.Protocol.Digest (fingerprintOf, renderDigest)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, findExecutable, getCurrentDirectory, listDirectory, makeAbsolute, removeDirectoryRecursive, removeFile, renameFile)
 import System.Environment (getEnvironment, getExecutablePath)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
@@ -107,7 +106,7 @@ import System.Posix.IO (FdOption (CloseOnExec), OpenMode (ReadOnly), closeFd, de
 import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Posix.Temp (mkdtemp)
 import System.Posix.Types (Fd (Fd))
-import System.Process (CreateProcess (close_fds, create_group, cwd, env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, NoStream, UseHandle), createProcess, getPid, getProcessExitCode, proc, terminateProcess, waitForProcess, withCreateProcess)
+import System.Process (CreateProcess (close_fds, create_group, cwd, env, std_err, std_in, std_out), ProcessHandle, StdStream (UseHandle), createProcess, getPid, getProcessExitCode, proc, readCreateProcessWithExitCode, terminateProcess, waitForProcess)
 
 {- | The answer to one request, or the request's fixed line when the interpreter can't answer it.
 Each request's own handling gives the answers that its documentation names, and one wrapper turns any other @IOException@ into the fixed line.
@@ -115,7 +114,7 @@ Each request's own handling gives the answers that its documentation names, and 
 perform :: forall next. Step next -> IO (Either Text next)
 perform = performWith inspectInterface
 
-performWith :: forall next. (FilePath -> FilePath -> IO InterfaceHeader) -> Step next -> IO (Either Text next)
+performWith :: forall next. (FilePath -> FilePath -> IO InterfaceUsage) -> Step next -> IO (Either Text next)
 performWith inspect step = case step of
     CanonicalWorkingDirectory continue -> answered (continue <$> (canonicalizePath =<< getCurrentDirectory))
     RegularFilesIn directory continue -> answered (continue <$> (filterM (isRegularPath . (directory </>)) =<< listDirectory directory))
@@ -194,12 +193,8 @@ interpretProject program = case program of
 foreign import capi interruptible "sys/file.h flock" flock :: Fd -> CInt -> IO CInt
 foreign import capi unsafe "sys/file.h value LOCK_EX" exclusiveLock :: CInt
 
--- | The source fingerprint and the exact file dependencies printed in GHC's interface header.
-type InterfaceHeader :: Type
-data InterfaceHeader = InterfaceHeader !(Maybe Digest) !(Set Text)
-
 -- | Reuse an inspection within a campaign while the complete interface fingerprint still matches.
-cachedInterface :: IORef (Map (FilePath, FilePath) (Fingerprint, InterfaceHeader)) -> FilePath -> FilePath -> IO InterfaceHeader
+cachedInterface :: IORef (Map (FilePath, FilePath) (Fingerprint, InterfaceUsage)) -> FilePath -> FilePath -> IO InterfaceUsage
 cachedInterface cache compiler interface = do
     before <- try @IOException (getFileHash interface)
     case before of
@@ -213,33 +208,26 @@ cachedInterface cache compiler interface = do
                     after <- try @IOException (getFileHash interface)
                     if after == Right fingerprint
                         then header <$ modifyIORef' cache (Map.insert (compiler, interface) (fingerprint, header))
-                        else pure (InterfaceHeader Nothing Set.empty)
+                        else pure (InterfaceUsage Nothing Set.empty)
 
-readInterfaceEvidence :: (FilePath -> FilePath -> IO InterfaceHeader) -> FilePath -> FilePath -> Maybe (FilePath, ByteString) -> IO InterfaceEvidence
+readInterfaceEvidence :: (FilePath -> FilePath -> IO InterfaceUsage) -> FilePath -> FilePath -> Maybe (FilePath, ByteString) -> IO InterfaceEvidence
 readInterfaceEvidence inspect compiler interface witness = do
     expected <- traverse dependency witness
-    InterfaceHeader source entries <- inspect compiler interface
-    pure $ if maybe False (`Set.member` entries) expected then UsesManifest else maybe UnknownInterface UnattestedSource source
+    InterfaceUsage source files <- inspect compiler interface
+    pure $ if maybe False (`Set.member` files) expected then UsesManifest else maybe UnknownInterface UnattestedSource source
   where
     dependency (path, bytes) = do
         absolute <- canonicalizePath path
-        pure (Text.pack ("addDependentFile \"" <> absolute <> "\" " <> show (fingerprintOf bytes)))
+        pure (absolute, fingerprintOf bytes)
 
-inspectInterface :: FilePath -> FilePath -> IO InterfaceHeader
-inspectInterface compiler interface =
-    withCreateProcess command $ \_ output _ _ -> maybe (pure (InterfaceHeader Nothing Set.empty)) scan output
-  where
-    command = (proc compiler ["--show-iface", interface]){std_out = CreatePipe, std_err = NoStream, close_fds = True}
-    scan handle = do
-        rendered <- LazyTextIO.hGetContents handle
-        let header = map LazyText.toStrict (takeWhile (not . LazyText.isPrefixOf "exports:") (LazyText.lines rendered))
-            usages = takeWhile (not . Text.isPrefixOf "  orphan hash:") (dropWhile (not . Text.isPrefixOf "  usages:") header)
-            entry line = Text.dropWhileEnd (\c -> c == ',' || c == ']') (Text.strip (fromMaybe line (Text.stripPrefix "  usages: [" line)))
-            files = Set.fromList [field | line <- usages, let field = entry line, "addDependentFile " `Text.isPrefixOf` field]
-            source = case [hash | line <- header, Just hash <- [Text.stripPrefix "  src hash: " line]] of
-                [hash] | (high, low) <- Text.splitAt 16 hash, Right digest <- parseDigest high, Right _ <- parseDigest low -> Just digest
-                _ -> Nothing
-        evaluate (InterfaceHeader source files)
+-- | A failed compiler or a malformed response gives no evidence.
+inspectInterface :: FilePath -> FilePath -> IO InterfaceUsage
+inspectInterface compiler interface = do
+    command <- interfaceCommand compiler interface
+    (status, response, _) <- readCreateProcessWithExitCode command ""
+    evaluate $ case (status, readInterfaceUsage response) of
+        (ExitSuccess, Just usage) -> usage
+        _ -> InterfaceUsage Nothing Set.empty
 
 {- | The candidates, relative to this directory, that lead to regular files after their symbolic links, each as given.
 The directory must exist, so a missing directory or another entry in its place reaches the caller as a failure.

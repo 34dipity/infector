@@ -320,11 +320,11 @@ prepare infector project scenario = do
         sidecar = interface <> ".infector.json"
         absolute = directory </> "dist-infector" </> sidecar
         encoded = encodeManifest manifest
-        usage = "  usages: [addDependentFile \"" <> absolute <> "\" " <> show (fingerprintOf encoded) <> "]"
+        response = show (Nothing :: Maybe String, [(absolute, show (fingerprintOf encoded))])
     ByteString.writeFile (projectPrepared project </> sidecar) encoded
-    writeFile (projectPrepared project </> interface) usage
+    writeFile (projectPrepared project </> interface) response
     let settings = [("LibDir", projectRoot project </> "lib"), ("Project version", projectVersion)] :: [(String, String)]
-    writeScript (projectBin project </> "ghc") ["if [ \"$1\" = --info ]; then printf '%s\\n' " <> quoted (show settings) <> "; exit 0; fi", "[ \"$1\" = --show-iface ] || exit 1", "exec /bin/cat \"$2\""]
+    writeScript (projectBin project </> "ghc") ["if [ \"$1\" = --info ]; then printf '%s\\n' " <> quoted (show settings) <> "; exit 0; fi", "[ \"$1\" = -ignore-dot-ghci ] || exit 1", "exec /bin/cat \"$INFECTOR_INTERFACE\""]
     let compiler = object ["id" .= compilerId, "abi-tag" .= (compilerId <> "-test"), "path" .= (projectBin project </> "ghc")]
     Lazy.writeFile (projectExpect project </> "compiler.json") (encode (object ["cabal-version" .= cabalVersion, "compiler" .= compiler]))
     traverse_ (prepareSuite project) (scenarioSuites scenario)
@@ -748,6 +748,7 @@ workspaceOnFile infector = withProject $ \project -> do
 {- | A start through a symbolic link to the project's directory and through one to the executable, with a name that the environment repeats.
 The environment's working-directory variable names another directory of the per-test root, so a working directory taken from that variable fails the run.
 Cabal gets the canonical root as its working directory and in @--builddir@, the canonical executable in @--test-wrapper@, and the first entry of the repeated name.
+The compiler gets infector's own value of the variable that names an interface, whatever value the environment holds.
 
 A known limit of this platform: the system calls for the working directory and the executable's path already give physical paths here.
 An interpreter that skips the canonicalization of either thus passes the two link cases on macOS, and no test here can fail it.
@@ -763,7 +764,7 @@ processState infector = withProject $ \project -> do
     createDirectoryIfMissing True elsewhere
     createFileLink real linkedExecutable
     (scenario, statuses) <- standardScenario project
-    let environment = ("REPEATED", "first") : ("PWD", elsewhere) : plainEnvironment project <> [("REPEATED", "second")]
+    let environment = ("REPEATED", "first") : ("INFECTOR_INTERFACE", "/work/inherited.hi") : ("PWD", elsewhere) : plainEnvironment project <> [("REPEATED", "second")]
     _ <- prepare infector project scenario{scenarioEnvironment = environment}
     run <- runInfector linkedExecutable (projectRoot project) linkedDirectory (campaignArguments project) environment
     completesWithReport (ExitFailure 1) run

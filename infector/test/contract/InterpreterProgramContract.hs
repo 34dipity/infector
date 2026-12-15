@@ -16,6 +16,7 @@ import Infector.Core.CampaignProgram (
  )
 import Infector.Protocol.Digest (fingerprintOf)
 import InterpreterTree (namesIn, withBase)
+import System.Directory (createDirectory)
 import System.FilePath ((</>))
 import System.Posix.Files (setFileMode)
 import Test.Tasty (TestTree, testGroup)
@@ -28,30 +29,66 @@ interpreterProgramTests =
         [ testCase "performs a program's requests in order and finishes with its value" programInOrder
         , testCase "stops at a request that it can't answer with that request's line, and performs no later request" programStops
         , testCase "reads both witnesses from one compiler invocation and reopens a changed interface" interfaceReads
+        , testCase "accepts no evidence from a compiler that prints a complete response and fails" failedInterfaceRead
         ]
+
+{- | A compiler stand-in that records each call beside the interface, prints the interface's bytes as its response, and ends with this status.
+It fails before that when an argument names the interface, since only the environment may carry the path.
+-}
+writeCompiler :: FilePath -> Int -> IO ()
+writeCompiler compiler status = do
+    writeFile compiler . unlines $
+        [ "#!/bin/sh"
+        , "for argument in \"$@\"; do case \"$argument\" in *\"$INFECTOR_INTERFACE\"*) exit 2 ;; esac; done"
+        , "echo read >> \"$INFECTOR_INTERFACE.reads\""
+        , "/bin/cat \"$INFECTOR_INTERFACE\""
+        , "exit " <> show status
+        ]
+    setFileMode compiler 0o700
+
+-- | The response of a compiler for an interface with these file dependencies and no source fingerprint.
+responseOf :: [(FilePath, ByteString)] -> ByteString
+responseOf files = Bytes.pack (show (Nothing :: Maybe String, [(path, show (fingerprintOf bytes)) | (path, bytes) <- files]))
 
 interfaceReads :: Assertion
 interfaceReads = withBase $ \base -> do
     let compiler = base </> "ghc"
-        interface = base </> "Module.hi"
+        directory = base </> "a \"quoted\"\npath"
+        interface = directory </> "Module.hi"
         manifest = interface <> ".infector.json"
         rules = interface <> ".infector-rules"
-        entry path bytes = "           addDependentFile \"" <> path <> "\" " <> show (fingerprintOf bytes)
-        header = unlines ["  usages: [", entry manifest "edits" <> ",", entry rules "rules" <> "]", "  orphan hash: end", "exports:"]
-    writeFile compiler (unlines ["#!/bin/sh", "echo read >> \"$2.reads\"", "exec /bin/cat \"$2\""])
-    setFileMode compiler 0o700
-    writeFile interface header
+        spanning path = "/tmp/other\n" <> Bytes.unpack (responseOf [(path, "rules")])
+    writeCompiler compiler 0
+    createDirectory directory
+    Bytes.writeFile interface (responseOf [(spanning rules, "other"), (manifest, "edits"), (rules, "rules")])
     Bytes.writeFile manifest "edits"
     Bytes.writeFile rules "rules"
     result <- interpret $ do
         edits <- request (InterfaceUsesManifest compiler manifest "edits" id)
         scope <- request (ReadInterfaceEvidence compiler interface (Just (rules, "rules")) id)
-        _ <- request (WriteFileAtomically interface "exports:\n" id)
+        _ <- request (WriteFileAtomically interface (responseOf [(spanning rules, "other")]) id)
         changed <- request (ReadInterfaceEvidence compiler interface (Just (rules, "rules")) id)
         pure (edits, scope, changed)
     result @?= Right (True, UsesManifest, UnknownInterface)
     invocations <- Bytes.readFile (interface <> ".reads")
     Bytes.lines invocations @?= ["read", "read"]
+
+failedInterfaceRead :: Assertion
+failedInterfaceRead = withBase $ \base -> do
+    let compiler = base </> "ghc"
+        interface = base </> "Module.hi"
+        manifest = interface <> ".infector.json"
+        evidence = interpret $ do
+            edits <- request (InterfaceUsesManifest compiler manifest "edits" id)
+            scope <- request (ReadInterfaceEvidence compiler interface (Just (manifest, "edits")) id)
+            pure (edits, scope)
+    Bytes.writeFile interface (responseOf [(manifest, "edits")])
+    Bytes.writeFile manifest "edits"
+    writeCompiler compiler 0
+    accepted <- evidence
+    writeCompiler compiler 1
+    rejected <- evidence
+    (accepted, rejected) @?= (Right (True, UsesManifest), Right (False, UnknownInterface))
 
 {- | A program that makes a directory, a new directory below it, writes a file there, reads the file back, and asks for the new directory again.
 Its value holds each answer in order, so a request performed twice or out of order changes it.

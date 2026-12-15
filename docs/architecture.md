@@ -641,12 +641,54 @@ The adapter checks GHC's dictionary bindings and literal conversions.
 The checker compares first demands and affine coefficients and tests whether the greatest common divisor of the coefficients divides the constant difference.
 Format 4 records the two specializations of a condition and the switch positions for each ID.
 Each consuming interface attests its compilation flags and dependencies before the CLI accepts a certificate involving rewrite rules.
-The CLI reads each interface header once per campaign and checks that it contains both dependency fingerprints.
-Reusing the header requires the same compiler, interface path, and fingerprint of the complete interface file.
+The CLI reads the usage entries of each interface once per campaign and checks that they contain both dependency fingerprints.
+Reusing the entries requires the same compiler, interface path, and fingerprint of the complete interface file.
 Each term has at most 64 nodes, and the absolute value of each integer literal fits in 256 bits.
 Rocq checks the semantics of the projected terms and the scheduler.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
 The [switch coverage decision](adr/check-every-switch-before-skipping-tests.md) extends the [Boolean equivalence decision](adr/prove-boolean-equivalence-before-running-a-mutant.md).
+
+The project compiler reads each binary interface with `readBinIface`, the same reader that [GHC uses for `--show-iface`](https://github.com/ghc/ghc/blob/ghc-9.14.2-release/compiler/GHC/Iface/Load.hs#L1107-L1114).
+The CLI passes a fixed expression to `ghc -e` and supplies the interface path in the child process's `INFECTOR_INTERFACE` variable.
+The expression returns the source fingerprint and a list of path and fingerprint pairs from `UsageFile` records.
+GHC 9.10 and 9.12 store both fields directly, and GHC 9.14 makes them optional.
+Haskell's `show` preserves quotes and line feeds in a path by escaping them.
+A manifest or rule witness counts only when one record matches its canonical path and full fingerprint.
+The [decision to read binary interfaces](adr/read-file-dependencies-from-binary-interfaces.md) explains why the displayed text can't establish that match.
+
+The function `readInterfaceUsage` in `Infector.Core.InterfaceUsage` decodes one complete response.
+Each fingerprint has 32 lowercase hexadecimal digits, and the first 16 digits of the source fingerprint form the source digest.
+A failed query or a malformed response gives no evidence.
+
+The responses in `infector/fixtures/interface-usage` cover all three supported GHC series.
+A plugin registers `witness.txt` and a second file whose path includes quotes and a line feed for the module `Registered`.
+The module `Forged` has rule names that resemble file entries and no file dependencies.
+Run the commands below from the repository root on macOS with arm64 to regenerate the responses in a fresh directory.
+The fixture paths include the absolute directory name.
+
+```sh
+set -eu
+query=$(mise x -- ghc -ignore-dot-ghci -package-env - -XGHC2021 -e 'putStr interfaceQuery' infector/src/Infector/Adapter/InterfaceQuery.hs)
+mkdir -m 700 /tmp/infector-interface-usage
+cp infector/fixtures/interface-usage/*.hs infector/fixtures/interface-usage/witness.txt /tmp/infector-interface-usage/
+cd /tmp/infector-interface-usage
+cp Helper.hs "$(printf 'a "quoted"\npath.txt')"
+for v in 9.10.3 9.12.4 9.14.2; do
+  mkdir -p build-$v
+  mise x ghc@ref:$v -- ghc -dynamic -shared -fPIC -package ghc -this-unit-id witness-plugin \
+    -outputdir build-$v/plugin -o build-$v/libwitness-plugin.dylib WitnessPlugin.hs
+  mise x ghc@ref:$v -- ghc --make -no-link -O1 -outputdir build-$v/registered \
+    "-fplugin-library=$PWD/build-$v/libwitness-plugin.dylib;witness-plugin;WitnessPlugin;"'["/tmp/infector-interface-usage/witness.txt","/tmp/infector-interface-usage/a \"quoted\"\npath.txt"]' \
+    Registered.hs
+  mise x ghc@ref:$v -- ghc -c -O1 -outputdir build-$v/forged Forged.hs
+  for module in Registered Forged; do
+    name=$(printf '%s' "$module" | tr '[:upper:]' '[:lower:]')
+    INFECTOR_INTERFACE="$PWD/build-$v/$name/$module.hi" mise x ghc@ref:$v -- ghc \
+      -ignore-dot-ghci -package-env - -no-user-package-db -hide-all-packages -package base -package ghc \
+      -e "$query" > "$name-ghc-$v.txt"
+  done
+done
+```
 
 A mutable module ends with the status `instrumented` or `internal-error`.
 The manifest of an instrumented module lists `mutants`, `rejected`, and `skipped-regions`.

@@ -1,0 +1,1 @@
+(Just "05e26617245b8b144ff6e0cd8ce3f194",[("/tmp/infector-interface-usage/witness.txt","c2395ae2ebff580df8a8ca3b0039e44a"),("/tmp/infector-interface-usage/a \"quoted\"\npath.txt","170852187ac5416593bbfcdbb94d7d8b")])
