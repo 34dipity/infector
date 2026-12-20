@@ -146,37 +146,37 @@ url = "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/ly
 url_api = "https://api.github.com/repos/lycheeverse/lychee/releases/assets/409957951"
 
 [[tools.osv-scanner]]
-version = "2.7.1"
+version = "2.8.0"
 backend = "aqua:google/osv-scanner"
-specifiers = ["2.7.1"]
+specifiers = ["2.8.0"]
 
 [tools.osv-scanner."platforms.linux-x64"]
-checksum = "sha256:fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
+checksum = "sha256:8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494"
 checksum_source = "mise-versions"
-url = "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64"
-url_api = "https://api.github.com/repos/google/osv-scanner/releases/assets/726165286"
+url = "https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_linux_amd64"
+url_api = "https://api.github.com/repos/google/osv-scanner/releases/assets/893654807"
 
 [tools.osv-scanner."platforms.macos-arm64"]
-checksum = "sha256:b22c02877a811c8f78956e8643efa554932b7378f590d13f8e97d4e9448a29f3"
+checksum = "sha256:43dae2cfd45e3ccddeef50218a098a89b35e6f72aad500b94095cea58fad3ee8"
 checksum_source = "mise-versions"
-url = "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_darwin_arm64"
-url_api = "https://api.github.com/repos/google/osv-scanner/releases/assets/726165290"
+url = "https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_darwin_arm64"
+url_api = "https://api.github.com/repos/google/osv-scanner/releases/assets/893654673"
 
 [[tools.syft]]
-version = "1.57.2"
+version = "1.58.0"
 backend = "aqua:anchore/syft"
-specifiers = ["1.57.2"]
+specifiers = ["1.58.0"]
 
 [tools.syft."platforms.linux-x64"]
-checksum = "sha256:ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
-url = "https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/anchore/syft/releases/assets/756262255"
+checksum = "sha256:8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8"
+url = "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/anchore/syft/releases/assets/892125890"
 provenance = "cosign"
 
 [tools.syft."platforms.macos-arm64"]
-checksum = "sha256:38afbcc03a9d9afac2d7572432fd2c435e051e03930582ea90f4710ffb515224"
-url = "https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_darwin_arm64.tar.gz"
-url_api = "https://api.github.com/repos/anchore/syft/releases/assets/756262237"
+checksum = "sha256:24818be31c9473ad791e80802412e0942da8a2747facb53432b0c3053a699053"
+url = "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/anchore/syft/releases/assets/892125861"
 provenance = "cosign"
 
 [[tools.zizmor]]

@@ -6,10 +6,10 @@ cabal = "3.18.2.0"
 "github:tfausak/cabal-gild" = "1.8.4.2"
 actionlint = "1.7.12"
 zizmor = "1.33.1"
-osv-scanner = "2.7.1"
+osv-scanner = "2.8.0"
 lychee = "0.24.2"
 jsonschema = "17.3.3"
-syft = "1.57.2"
+syft = "1.58.0"
 cyclonedx = "0.33.1"
 
 [tools.hlint]
