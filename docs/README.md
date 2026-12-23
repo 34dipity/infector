@@ -230,6 +230,7 @@ If the compiler supplies an interface without HTML, the driver links to the matc
 ## Run a campaign from Haskell
 
 Add the library and its matching test wrapper to the executable or test suite that runs the campaign.
+The library exposes the module `Infector` alone, and its version bounds cover the exports of that module.
 
 <!-- x-release-please-start-version -->
 ```cabal
@@ -244,10 +245,7 @@ For an installed program, pass the installed CLI's path or add its directory to 
 The wrapper captures the test suites, and the caller receives their mutation counts.
 
 ```haskell
-import Infector.Adapter.CampaignInterpreter (interpretProject)
-import Infector.Core.CommandLine (RunOptions(..))
-import Infector.Core.Pipeline (RunOutcome(CampaignCompleted))
-import Infector.Core.RunCampaign (runCampaignWithWrapper)
+import Infector (RunOptions(..), RunOutcome(CampaignCompleted), interpretProject, runCampaignWithWrapper)
 import System.Directory (findExecutable)
 import System.FilePath (searchPathSeparator)
 
@@ -269,9 +267,7 @@ To replay an ID from a report, add `text` to `build-depends` and pass the select
 
 ```haskell
 import Data.Text (Text)
-import Infector.Core.CommandLine (RunOptions(..))
-import Infector.Protocol.Digest (DigestRejection)
-import Infector.Protocol.MutantIdentity (parseMutantId)
+import Infector (DigestRejection, RunOptions(..), parseMutantId)
 
 selectMutation :: Text -> RunOptions -> Either DigestRejection RunOptions
 selectMutation token options = do
