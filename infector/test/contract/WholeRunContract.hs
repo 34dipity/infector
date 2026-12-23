@@ -152,7 +152,7 @@ wholeRunTests infector =
             , testCase "ends a cabal that died of a signal with the status 5" (cabalEnds infector "kill" (ExitFailure 5) (CabalKilledBy 9))
             , testCase "ends a failure marker beside cabal's status 0 with the status 5" (failureMarker infector)
             , testCase "ends a run without cabal on the search path with the status 5" (cabalMissing infector)
-            , testCase "ends a report destination in a missing directory with the status 5 before the workspace exists" (missingReportDirectory infector)
+            , testCase "ends a report destination in a missing directory with the status 5 before the dry run of a project file makes the workspace" (missingReportDirectory infector)
             , testCase "relays the end of the standard error of a failed build of the bundled plugin before the provision's line" (failedPluginBuild infector)
             , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
             , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
@@ -843,13 +843,15 @@ cabalMissing infector = withProject $ \project -> do
     endsWith (ExitFailure 5) run
     (runStandardError run, runStandardOutput run) @?= (failureBytes CabalDidNotStart, "")
 
-{- | The standard scenario with a relative report destination whose directory doesn't exist.
+{- | The standard scenario with a project file and a relative report destination whose directory doesn't exist.
 The run ends with the destination's fixed line before it makes the workspace, so it starts no cabal and provisions no plugin.
+The project file asks for cabal's dry run, whose stand-in would make the workspace, so the missing workspace shows that no dry run started.
 -}
 missingReportDirectory :: FilePath -> Assertion
 missingReportDirectory infector = withProject $ \project -> do
     (scenario, _) <- standardScenario project
     _ <- prepare infector project scenario
+    ByteString.writeFile (projectDirectory project </> "cabal.project") "packages: .\n"
     let arguments = take 5 (campaignArguments project) <> ["--report", "json=missing/report.json"]
         line = abortLine (ResolveReportDestination (projectDirectory project </> "missing/report.json") id)
     run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
