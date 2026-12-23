@@ -144,7 +144,7 @@ wholeRunTests infector =
         , testCase "ends a campaign with its report and its status also when its standard error can't be written" (closedStandardError infector)
         , testCase "names the build of the bundled plugin on standard error before the build starts, which waits until the test has read the line" (pluginBuildLine infector)
         , testCase "selects mutants by a diff with a byte beyond ASCII under LANG=C and completes the campaign" (nonAsciiDiff infector)
-        , testCase "writes nothing of the standard error of cabal path, git, ghc --info, and ghc-pkg when each ends with 0" (quietHelpers infector)
+        , testCase "writes nothing of the standard error of cabal path, git, ghc --info, and ghc-pkg when each ends with 0, also beyond what a pipe holds" (quietHelpers infector)
         , testCase "writes the report to dist-infector/report.json in a project without a workspace" (reportInWorkspace infector)
         , testGroup
             "failures"
@@ -963,6 +963,7 @@ nonAsciiDiff infector = withProject $ \project -> do
 
 {- | The standard scenario with @--since@, where each helper notes its start, writes a line on standard error, and then ends with 0 as its stand-in does.
 Cabal does so for its @path@ command alone, since the user gets the standard error of cabal's test command.
+Git writes 2000 lines of 64 bytes instead, more than a pipe holds, so it ends only because infector reads them while it runs.
 None of those lines reaches the user, and the campaign ends with the standard scenario's counts.
 -}
 quietHelpers :: FilePath -> Assertion
@@ -971,12 +972,15 @@ quietHelpers infector = withProject $ \project -> do
     _ <- prepare infector project scenario
     gitStandIn project "printf '@@ -1,0 +1,100 @@\\n'"
     let started = projectExpect project </> "helpers-started"
-        withNoise :: (String, String) -> IO ()
-        withNoise (tool, condition) = do
+        oneLine, beyondPipe :: String
+        oneLine = "printf 'noise of a helper that ends with 0\\n' >&2"
+        beyondPipe = "i=0; while [ \"$i\" -lt 2000 ]; do i=$((i + 1)); printf 'noise of a helper that ends with 0, line %022d\\n' \"$i\" >&2; done"
+        withNoise :: (String, String, String) -> IO ()
+        withNoise (tool, condition, noise) = do
             let quiet = projectBin project </> "quiet-" <> tool
             renameFile (projectBin project </> tool) quiet
-            writeScript (projectBin project </> tool) ["if " <> condition <> "; then", "  printf '%s\\n' " <> quoted tool <> " >> " <> quoted started, "  printf 'noise of a helper that ends with 0\\n' >&2", "fi", "exec " <> quoted quiet <> " \"$@\""]
-    traverse_ withNoise [("cabal", "[ \"$1\" = path ]"), ("git", "true"), ("ghc", "[ \"$1\" = --info ]"), ("ghc-pkg", "true")]
+            writeScript (projectBin project </> tool) ["if " <> condition <> "; then", "  printf '%s\\n' " <> quoted tool <> " >> " <> quoted started, "  " <> noise, "fi", "exec " <> quoted quiet <> " \"$@\""]
+    traverse_ withNoise [("cabal", "[ \"$1\" = path ]", oneLine), ("git", "true", beyondPipe), ("ghc", "[ \"$1\" = --info ]", oneLine), ("ghc-pkg", "true", oneLine)]
     run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
     helpers <- Set.fromList . lines <$> readFile started
     let written = Char8.lines (runStandardError run)
