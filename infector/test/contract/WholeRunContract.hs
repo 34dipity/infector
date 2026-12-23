@@ -154,7 +154,7 @@ wholeRunTests infector =
             , testCase "ends a run without cabal on the search path with the status 5" (cabalMissing infector)
             , testCase "ends a report destination in a missing directory with the status 5 before the dry run of a project file makes the workspace" (missingReportDirectory infector)
             , testCase "leaves an empty dist-infector where one report destination lies in it and the directory of another is missing" (emptyWorkspaceAfterRefusal infector)
-            , testCase "relays the end of the standard error of a failed build of the bundled plugin before the provision's line" (failedPluginBuild infector)
+            , testCase "relays the end of a failed plugin build's standard error, which is more than a pipe holds, before the provision's line" (failedPluginBuild infector)
             , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
             , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
             , testCase "relays the standard error of a failed ghc --info and of a failed ghc-pkg before the line of the registration" (failedRegistrationHelpers infector)
@@ -1023,7 +1023,8 @@ gitStandIn project diff = writeScript (projectBin project </> "git") ["[ \"$1\" 
 standInCommit :: String
 standInCommit = "0123456789abcdef0123456789abcdef01234567"
 
-{- | A campaign without an explicit plugin, whose stand-in for the plugin's build fails after 100 lines of 64 bytes on standard error and a line on standard output.
+{- | A campaign without an explicit plugin, whose stand-in for the plugin's build fails after 2000 lines of 64 bytes on standard error and a line on standard output.
+Those 128000 bytes are more than a pipe holds, so the build ends only because infector reads them while the build runs.
 The last 4096 bytes of that standard error reach the user, the last 64 lines, between the line that names the build and the provision's line.
 Nothing of the build's standard output does.
 -}
@@ -1031,9 +1032,9 @@ failedPluginBuild :: FilePath -> Assertion
 failedPluginBuild infector = withProject $ \project -> do
     (scenario, _) <- standardScenario project
     _ <- prepare infector project scenario
-    bundledPluginCabal project ["i=0", "while [ \"$i\" -lt 100 ]; do i=$((i + 1)); printf 'build error %051d\\n' \"$i\" >&2; done", "printf 'build output\\n'", "exit 1"]
+    bundledPluginCabal project ["i=0", "while [ \"$i\" -lt 2000 ]; do i=$((i + 1)); printf 'build error %051d\\n' \"$i\" >&2; done", "printf 'build output\\n'", "exit 1"]
     run <- runInfector infector (projectRoot project) (projectDirectory project) (bundledArguments project) (bundledEnvironment project scenario)
-    let relayed = Char8.unlines [Char8.pack ("build error " <> replicate (51 - length (show number)) '0' <> show number) | number <- [37 .. 100 :: Int]]
+    let relayed = Char8.unlines [Char8.pack ("build error " <> replicate (51 - length (show number)) '0' <> show number) | number <- [1937 .. 2000 :: Int]]
     (runStandardError run, runStandardOutput run, runExitCode run)
         @?= ("infector: building the bundled plugin, or reusing its cached build\n" <> relayed <> failureBytes (PluginProvisionFailed "the offline build of lib:infector-plugin failed"), "", ExitFailure 4)
 
