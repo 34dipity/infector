@@ -247,6 +247,8 @@ pipelineTests =
                 relayedError (ByteString.concat (replicate 50 line)) @?= ByteString.concat (replicate 40 line)
                 relayedError ("first\n" <> lastLine) @?= lastLine
                 relayedError (ByteString.replicate 5000 120) @?= ByteString.replicate relayedErrorLimit 120 <> "\n"
+            , testCase "starts a helper's standard error at a whole character where one line alone is longer than the limit" $
+                relayedError (ByteString.concat (replicate 1366 "\xE3\x81\x82")) @?= ByteString.concat (replicate 1365 "\xE3\x81\x82") <> "\n"
             , testProperty "relays the same end of a helper's standard error from its last bytes beyond the limit, an end of whole lines within the limit" $ property $ do
                 written <- forAll (ByteString.pack <$> Gen.list (Range.linear 0 9000) (Gen.frequency [(1, pure 10), (60, pure 120)]))
                 let end = relayedError written

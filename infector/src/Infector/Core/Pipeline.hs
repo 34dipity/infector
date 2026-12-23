@@ -41,6 +41,7 @@ module Infector.Core.Pipeline (
 ) where
 
 import Data.Bifunctor (first)
+import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Containers.ListUtils (nubOrd)
@@ -294,7 +295,9 @@ relayedErrorLimit = 4096
 
 {- | The end of a failed helper's standard error as the user gets it, from all of that text or from its last bytes beyond the limit.
 At most the last 'relayedErrorLimit' bytes stay.
-A cut inside a line drops the rest of that line, unless nothing would stay, so the end starts where a line starts.
+A cut inside a line drops the rest of that line, so the end starts where a line starts.
+Where the last line alone is longer than the limit, nothing would stay, so the end starts inside that line instead.
+It then starts at a character of UTF-8, since up to three continuation bytes go from its start.
 An end without a last line feed gets one, so infector's next line starts a line, and an empty text stays empty.
 -}
 relayedError :: ByteString -> ByteString
@@ -304,7 +307,11 @@ relayedError written
   where
     (before, cut) = ByteString.splitAt (ByteString.length written - relayedErrorLimit) written
     afterCutLine = ByteString.drop 1 (ByteString.dropWhile (/= 10) cut)
-    end = if ByteString.null before || "\n" `ByteString.isSuffixOf` before || ByteString.null afterCutLine then cut else afterCutLine
+    (cutCharacter, afterCutCharacter) = ByteString.splitAt 3 cut
+    end
+        | ByteString.null before || "\n" `ByteString.isSuffixOf` before = cut
+        | ByteString.null afterCutLine = ByteString.dropWhile (\byte -> byte .&. 0xC0 == 0x80) cutCharacter <> afterCutCharacter
+        | otherwise = afterCutLine
 
 {- | The line and the status of a run that a synchronous exception ended outside the interpreter's answers.
 The line never changes, so no text of the exception reaches the output, and the status is @InfrastructureError@, the status 5.
