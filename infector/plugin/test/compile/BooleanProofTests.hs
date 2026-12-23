@@ -4,7 +4,10 @@ module BooleanProofTests (booleanProofTests) where
 
 import BooleanTermModel (Term (And, Input, Not, Or), agree, genPair, notation)
 import Control.Monad (forM)
+import Data.Foldable (for_, traverse_)
+import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as Text
 import Data.Text.IO qualified as TextIO
 import GHC.Builtin.Types (falseDataCon, trueDataCon, trueDataConId)
@@ -20,16 +23,45 @@ import Infector.Ghc.BooleanRegion (booleanRegion, regionInputs)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
 import Infector.Protocol.MutantIdentity (parseMutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
-import System.Exit (ExitCode (ExitSuccess))
+import System.Directory (copyFile, createDirectoryIfMissing, getPermissions, listDirectory, makeAbsolute, setOwnerExecutable, setPermissions)
+import System.Environment (getEnvironment)
+import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
-import System.Process (callProcess, readProcessWithExitCode)
+import System.Process (CreateProcess (cwd, env), callProcess, proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
 
 booleanProofTests :: TestTree
-booleanProofTests = testGroup "Boolean proofs" (jointTest : referenceTest : testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : map directTest ["-O0", "-O1"])
+booleanProofTests = testGroup "Boolean proofs" (jointTest : referenceTest : auditTest : testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : map directTest ["-O0", "-O1"])
+
+{- | The proof check on a copy of the proof sources, with stand-ins for the container and the formatter.
+The container's stand-in prints one closed context for each of the 24 audit commands, as Rocq does for the shipped sources.
+The check accepts the shipped sources and refuses a copy whose extraction file audits one theorem twice in place of another.
+-}
+auditTest :: TestTree
+auditTest = testCase "refuses proof sources that audit one theorem in place of another" . withWorkspace $ \workspace -> do
+    let root = workspaceRoot workspace
+        tools = root </> "tools"
+        extraction = root </> "proof" </> "Extract.v"
+    script <- makeAbsolute (".." </> ".." </> "proof" </> "Check.hs")
+    traverse_ (createDirectoryIfMissing True) [tools, root </> "proof", root </> "infector" </> "plugin" </> "protocol" </> "Infector" </> "Protocol"]
+    sources <- filter (".v" `isSuffixOf`) <$> listDirectory (".." </> ".." </> "proof")
+    for_ sources $ \source -> copyFile (".." </> ".." </> "proof" </> source) (root </> "proof" </> source)
+    writeFile (root </> "audit") (unlines (replicate 24 "Closed under the global context" <> ["* Axioms: <none>", "module BooleanKernel where", "kernel = ()"]))
+    for_ [("docker", "cat " <> (root </> "audit")), ("fourmolu", "cat")] $ \(tool, command) -> do
+        writeFile (tools </> tool) ("#!/bin/sh\n" <> command <> "\n")
+        setPermissions (tools </> tool) . setOwnerExecutable True =<< getPermissions (tools </> tool)
+    environment <- getEnvironment
+    let path = tools <> ":" <> fromMaybe "" (lookup "PATH" environment)
+        check = do
+            (code, _, _) <- readCreateProcessWithExitCode (proc "runghc" [script, "--write"]){cwd = Just root, env = Just (("PATH", path) : filter ((/= "PATH") . fst) environment)} ""
+            pure code
+    shipped <- check
+    TextIO.writeFile extraction . Text.replace "Print Assumptions equivalent_sound." "Print Assumptions normal_correct." =<< TextIO.readFile extraction
+    swapped <- check
+    (shipped, swapped) @?= (ExitSuccess, ExitFailure 1)
 
 -- | The reference evaluator on two pairs: a law that keeps the order of the demands, and a swap of operands that changes which failure comes first.
 referenceTest :: TestTree
