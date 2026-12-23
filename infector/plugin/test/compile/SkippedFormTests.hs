@@ -10,7 +10,7 @@ import Data.ByteString qualified as ByteString
 import Data.Foldable (for_, toList)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text (Text)
-import Harness.Session (Harness, Optimisation (O0), PluginUse (WithPlugin), compileWithPackages)
+import Harness.Session (Harness, Optimisation (O0, O1), PluginUse (WithPlugin), compileWithPackages)
 import Harness.Workspace (withWorkspace)
 import Infector.Protocol.Manifest (SkippedRegion (SkippedRegion), parseSkipReason, renderSkipReason)
 import Outcomes (assertCompiled)
@@ -29,7 +29,7 @@ import SwitchPrograms (
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, testCase, (@?=))
 
 skippedFormTests :: Harness -> TestTree
 skippedFormTests harness =
@@ -41,13 +41,8 @@ skippedFormTests harness =
             compileWithPackages ["template-haskell"] harness (plainRequest workspace O0 notations) >>= assertCompiled
             run <- runProgram workspace []
             run @?= printing (programBaseline notations)
-        , testCase "switches the plus sign below a negation and below a pragma" . withWorkspace $ \workspace -> do
-            session <- programSession workspace notations (programModules notations)
-            compileWithPackages ["template-haskell"] harness (instrumentedRequest WithPlugin workspace O0 notations session) >>= assertCompiled
-            for_ enclosedPluses $ \site -> do
-                mutant <- siteId site
-                run <- runProgram workspace (activeEnvironment mutant)
-                run @?= printing (activeLines notations site)
+        , testCase "switches the plus sign below a negation and below a pragma" (switchesEnclosed harness O0)
+        , testCase "switches the plus sign below either form with optimisation" (switchesEnclosed harness O1)
         , testCase "lists an unexpanded do block as a skipped region beside the enclosed plus signs" . withWorkspace $ \workspace -> do
             session <- programSession workspace notations (programModules notations)
             result <- compileWithPackages ["template-haskell"] harness (instrumentedRequest WithPlugin workspace O0 notations session)
@@ -72,6 +67,16 @@ skippedFormTests harness =
             written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Notations"
             written @?= expected
         ]
+
+-- | Each plus sign below a negation or a pragma has a mutant, whose activation changes the line of that plus sign alone.
+switchesEnclosed :: Harness -> Optimisation -> Assertion
+switchesEnclosed harness optimisation = withWorkspace $ \workspace -> do
+    session <- programSession workspace notations (programModules notations)
+    compileWithPackages ["template-haskell"] harness (instrumentedRequest WithPlugin workspace optimisation notations session) >>= assertCompiled
+    for_ enclosedPluses $ \site -> do
+        mutant <- siteId site
+        run <- runProgram workspace (activeEnvironment mutant)
+        run @?= printing (activeLines notations site)
 
 -- | The skipped region of the occurrence, with the reason that manifests spell as this code.
 skippedAs :: Text -> Occurrence -> IO [SkippedRegion]
