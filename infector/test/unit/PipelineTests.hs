@@ -252,6 +252,8 @@ pipelineTests =
                 relayedError (ByteString.concat (replicate 100 line)) @?= ByteString.concat (replicate 64 line)
             , testCase "starts a helper's standard error at a whole character where one line alone is longer than the limit" $
                 relayedError (ByteString.concat (replicate 1366 "\xE3\x81\x82")) @?= ByteString.concat (replicate 1365 "\xE3\x81\x82") <> "\n"
+            , testCase "drops the three continuation bytes of a character of four bytes from the start of a helper's standard error" $
+                relayedError (ByteString.concat (replicate 1025 "\xF0\x9F\x98\x80") <> "x") @?= ByteString.concat (replicate 1023 "\xF0\x9F\x98\x80") <> "x\n"
             , testProperty "relays the same end of a helper's standard error from its last bytes beyond the limit, an end of whole lines within the limit" $ property $ do
                 written <- forAll (ByteString.pack <$> Gen.list (Range.linear 0 9000) (Gen.frequency [(1, pure 10), (60, pure 120)]))
                 let end = relayedError written
