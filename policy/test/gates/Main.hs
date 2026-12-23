@@ -45,6 +45,7 @@ import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, ghc
 import Infector.Policy.Run (runGate)
 import ReleaseAssetsTests (releaseAssetsTests)
 import ReportTests (reportTests)
+import SelectionTests (selectionTests)
 import StagedPlanTests (stagedPlanTests)
 import SuiteListTests (suiteListTests)
 import SuiteRunTests (suiteRunTests)
@@ -83,6 +84,7 @@ main =
             , commandTests
             , stagedPlanTests
             , reportTests
+            , selectionTests
             , repairTests
             , restrictionRunTests
             ]
