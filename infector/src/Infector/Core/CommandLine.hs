@@ -24,6 +24,8 @@ module Infector.Core.CommandLine (
     UsageError (..),
     renderUsageError,
     usageText,
+    requestsVersion,
+    versionLine,
 ) where
 
 import Control.Monad (foldM)
@@ -35,11 +37,13 @@ import Data.Maybe (catMaybes, maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
+import Data.Version (showVersion)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.EnvironmentChange (unicodeText)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText, steersTerminal)
 import Infector.Protocol.MutantIdentity (MutantId, parseMutantId, renderMutantId)
 import Numeric (showOct)
+import PackageInfo_infector (version)
 
 -- | What the command line asks @infector@ to do.
 type Command :: Type
@@ -430,6 +434,16 @@ renderUsageError failure = case failure of
     -- The error's line, which names the argument as inert text on the one line.
     naming :: Text -> String -> Text
     naming what argument = "infector: " <> what <> ": " <> inertText EscapeLineFeeds argument
+
+{- | Whether these arguments ask for the version, which @--version@ alone does.
+The executable answers that request itself before it reads a command, so 'parseCommandLine' never gets it.
+-}
+requestsVersion :: [String] -> Bool
+requestsVersion = (== ["--version"])
+
+-- | The line that answers a request for the version: the executable's name and the version of the @infector@ package.
+versionLine :: Text
+versionLine = "infector " <> Text.pack (showVersion version)
 
 -- | The usage of @infector@, which names the command and each of its options.
 usageText :: Text

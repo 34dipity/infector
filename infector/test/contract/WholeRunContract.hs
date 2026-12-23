@@ -98,6 +98,7 @@ import Infector.Protocol.Session (encodeSession, requireModuleOption, session, s
 import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (deepEnough, runInfector, runInfectorInterruptible, runInfectorReadingError, runInfectorWithBrokenError)
 import InterpreterTree (expectedBytes)
+import PackageInfo_infector (version)
 import StandInPipes (StandInPipes (pipesAlive, pipesReleased), endedWithin, startedWithin, withStandInPipes, within)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, setOwnerExecutable, setPermissions)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
@@ -129,6 +130,11 @@ wholeRunTests infector =
                         runStandardError run @?= ""
                         assertBool "help lists the supported operations" (all (`ByteString.isInfixOf` runStandardOutput run) ["infector run", "--mutant", "--since", "--report", "--help"])
                 mapM_ check [["--help"], ["-h"], ["help"], ["help", "run"], ["run", "--help"], ["run", "--mutant", "invalid", "-h"]]
+                doesPathExist (projectDirectory project </> "dist-infector") >>= (@?= False)
+        , testCase "prints the version of the package to stdout before looking for Cabal or a project" $
+            withProject $ \project -> do
+                run <- runInfector infector (projectRoot project) (projectDirectory project) ["--version"] [("PATH", "/nonexistent")]
+                (runExitCode run, runStandardOutput run, runStandardError run) @?= (ExitSuccess, Char8.pack ("infector " <> showVersion version <> "\n"), "")
                 doesPathExist (projectDirectory project </> "dist-infector") >>= (@?= False)
         , testCase "ends a usage error with the status 64 also when its standard error can't be written" (brokenStandardError infector)
         , testCase "reports a killed, a survived, and a not-reached mutant with the status 1, the suite's record, and cabal's output on standard error" (oneSuite infector)
