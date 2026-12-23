@@ -248,6 +248,7 @@ campaignScenarioTests =
             , testCase "ends a completed campaign whose report can't be written with the status 5" unwritableReport
             , testCase "writes to every report target after a failed write and names the first target that failed" everyReportTarget
             , testCase "ends a completed campaign whose report path names a directory with the status 5, and leaves the directory" reportOntoDirectory
+            , testCase "asks for a report destination before the salt's random bytes, and the world refuses one in a missing directory" missingReportDirectory
             , testCase "ends a plan that doesn't decode, a session that the protocol refuses, and an environment without variables with the status 5" protocolFailures
             , testCase "refuses a root and a mutable file whose canonical paths aren't valid Unicode, naming each path" pathsNotUnicode
             , testCase "refuses a root and a mutable file whose canonical paths aren't absolute, naming each path" pathsNotAbsolute
@@ -1698,6 +1699,16 @@ reportOntoDirectory = do
     values <- either assertFailure pure fixture
     (outcome, world) <- campaign (withEntry "/work/report.json" (Just Directory) (layoutWorld values)) arguments
     (outcome, Map.lookup "/work/report.json" (worldEntries world)) @?= (stopped (UnwritableFile "/work/report.json"), Just Directory)
+
+{- | A report destination below a directory that the world doesn't hold, in a world without random bytes.
+The world refuses the destination as the interpreter does.
+The program asks for it before the salt's random bytes, which come before the compiler, the plugin, and cabal's test command.
+-}
+missingReportDirectory :: Assertion
+missingReportDirectory = do
+    values <- either assertFailure pure fixture
+    let refusal = fst <$> interpret (layoutWorld values){worldRandom = []} (runCampaign ':' (reportingTo ["/work/missing/report.json"]))
+    refusal @?= Left "the program tried to resolve a report destination in /work/missing, which isn't a directory"
 
 {- | A root whose package description is a symbolic link to a file elsewhere, beside a directory named like a package description.
 The request for the root's regular files follows the link, as cabal does, and never lists the directory.
