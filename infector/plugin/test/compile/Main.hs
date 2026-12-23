@@ -7,6 +7,7 @@ import AbsorbedFailureTests (absorbedFailureTests)
 import ActivationTests (activationTests)
 import BaselineTests (baselineTests)
 import BooleanProofTests (booleanProofTests)
+import BooleanRegionTests (booleanRegionTests)
 import CoverageTests (coverageTests)
 import FatalFailureTests (fatalFailureTests)
 import FixedSeed (fixedSeed)
@@ -43,6 +44,7 @@ main = do
             , baselineTests harness
             , coverageTests harness
             , booleanProofTests
+            , booleanRegionTests harness
             , manifestTests harness
             , moduleIdentityTests harness
             , fatalFailureTests harness
