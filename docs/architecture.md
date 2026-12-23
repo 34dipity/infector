@@ -439,7 +439,8 @@ It looks up the span using [GHC's filename spelling](https://github.com/ghc/ghc/
 It matches the token and its adjacent characters, then runs the module's preprocessor on a temporary copy with the replacement.
 The output must match the expected edit, including the locations of the other emitted lines.
 A mismatch gives `span-text-mismatch` and records the failed position or replacement check.
-A replay that throws, such as a preprocessor that no longer starts, gives `validation-exception` with the exception's text.
+A preprocessor that runs on the edited copy and exits with a failure refuses the edit, which counts as a mismatch of the replacement.
+A replay that throws otherwise, such as a preprocessor that no longer starts, gives `validation-exception` with the exception's text.
 Only the original preprocessing pass writes warnings and errors to the compiler log.
 The [preprocessing decision](adr/verify-patches-through-the-c-preprocessor.md) describes the cost.
 
@@ -2586,6 +2587,7 @@ The notations program holds plus signs below a negation and below a cost-center 
 Its manifest lists the unexpanded `do` block, the arrow notation, the quote, and the static form as skipped regions without a candidate.
 Two tests of the validation pin `validation-exception` with the name of the failed step.
 One gives a preprocessed module a preprocessor that removes itself after its first run, and the other gives the desugarer `fromIntegral` in place of `+` under `-Widentities`.
+A third keeps `span-text-mismatch` for a replacement that a function-like macro intercepts, where the preprocessor exits with a failure.
 A helper plugin gives `lookupEnv` another result type before the plugin builds the probe, and the module then compiles unchanged with an `internal-error` manifest.
 The positions program holds plus signs after tabs, in a file with a byte order mark, and after characters beyond ASCII on their own lines and on earlier lines.
 Each of them stays a mutant.
