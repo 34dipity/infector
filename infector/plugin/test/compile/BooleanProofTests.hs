@@ -2,6 +2,7 @@
 
 module BooleanProofTests (booleanProofTests) where
 
+import BooleanTermModel (Term (And, Input, Not, Or), agree, genPair, notation)
 import Control.Monad (forM)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
@@ -14,8 +15,9 @@ import GHC.Parser.Annotation (HasAnnotation, noAnnSrcSpan)
 import GHC.Types.SrcLoc (GenLocated (L), generatedSrcSpan, mkGeneralSrcSpan)
 import GHC.Types.Var (varName)
 import Harness.Workspace (Workspace (workspaceRoot), withWorkspace)
+import Hedgehog (Property, cover, forAll, property, withTests, (===))
 import Infector.Ghc.BooleanRegion (booleanRegion, regionInputs)
-import Infector.Protocol.BooleanProof (ProofInput, certifies)
+import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
 import Infector.Protocol.MutantIdentity (parseMutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
 import System.Exit (ExitCode (ExitSuccess))
@@ -24,9 +26,34 @@ import System.Process (callProcess, readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
+import Test.Tasty.Hedgehog (testProperty)
 
 booleanProofTests :: TestTree
-booleanProofTests = testGroup "Boolean proofs" (jointTest : map directTest ["-O0", "-O1"])
+booleanProofTests = testGroup "Boolean proofs" (jointTest : referenceTest : testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : map directTest ["-O0", "-O1"])
+
+-- | The reference evaluator on two pairs: a law that keeps the order of the demands, and a swap of operands that changes which failure comes first.
+referenceTest :: TestTree
+referenceTest = testCase "equates a conjunction with its De Morgan form and separates it from its swapped form" $ do
+    let conjunction = And (Input 0) (Input 1)
+    agree conjunction (Not (Or (Not (Input 0)) (Not (Input 1)))) @?= True
+    agree conjunction (And (Input 1) (Input 0)) @?= False
+    map (\after -> certifies 1 [ProofInput 1 "&01" after]) ["!|!0!1", "&10"] @?= [True, False]
+
+{- | The checker of proof inputs, which parses the notation and asks the extracted kernel, against the reference evaluator.
+A term of more than 64 characters is outside the notation, so the checker certifies no pair that holds one.
+Both shapes of a proof input for one occurrence give the same answer.
+-}
+kernelDecision :: Property
+kernelDecision = withTests 400 . property $ do
+    (left, right) <- forAll (genPair 4)
+    let expected = all ((<= 64) . length . notation) [left, right] && agree left right
+        before = Text.pack (notation left)
+        after = Text.pack (notation right)
+    cover 15 "terms that the reference evaluator equates" expected
+    cover 15 "terms that the reference evaluator separates" (not expected)
+    cover 1 "a term outside the notation" (any ((> 64) . length . notation) [left, right])
+    certifies 1 [ProofInput 1 before after] === expected
+    certifies 1 [LocatedProof [1] before after] === expected
 
 jointTest :: TestTree
 jointTest = testCase "specializes two switches with one identity simultaneously" $ do
