@@ -239,6 +239,7 @@ test-suite infector-plugin-compile-test
     TraceTests
     TraversalTests
     UncoveredTests
+    ValidationExceptionTests
 
   ghc-options: -threaded
   build-depends:
