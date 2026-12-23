@@ -117,7 +117,8 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
                         assertBool transcript ((verdict <> " " <> mutant) `isInfixOf` transcript)
                         assertEqual
                             transcript
-                            ( [ "infector: checking the build's mutants"
+                            ( [ "infector: building the bundled plugin, or reusing its cached build"
+                              , "infector: checking the build's mutants"
                               , "infector: running 1 suite twice without a mutation"
                               , "infector: baseline eligibility:test:ages T s, deadline T s"
                               , "infector: 1 mutant selected: 1 to measure"
