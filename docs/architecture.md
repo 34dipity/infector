@@ -132,6 +132,7 @@ One shared handler gives a request's fixed line for each `IOException` that the 
 A regular file is what a status that follows symbolic links calls one, so a directory, a dangling link, and a loop of links never count.
 A path leads to no entry when its check fails for a missing entry, a part of the path that's no directory, or a loop of links.
 A directory that a request needs must open as a directory stream, so a missing path and any other entry there give the fixed line.
+The directory of a report destination is the exception: the request takes its status, which must name a directory, and opens no stream there.
 The removal of a run takes each entry's own status, follows no link, and never changes a permission.
 An atomic write first removes the temporary file that an earlier write left, under the one name that `temporaryPath` gives in the target's directory.
 It then creates that file with a plain file's permissions and without following a link there, renames it over the target, and removes it after a failed step.
@@ -1881,9 +1882,13 @@ Both formats record the source used to validate the manifest and the same mutant
 When the two formats resolve to the same path, the CLI exits with status 64 before the build.
 The CLI resolves every report destination before the plugin's provision and before every cabal command, and the directory of each destination must exist.
 It makes `dist-infector` before that check when a destination lies directly in that directory, so `--report json=dist-infector/report.json` works in a fresh checkout.
-The check takes the directory's status, so the directory needs write and search permission and no read permission.
+That step reads the destination as spelled, so one that reaches `dist-infector` through `..`, a symbolic link, or another spelling of the working directory gets no early make.
+On macOS, an absolute destination below `/tmp` is such a spelling for a project there, since the working directory resolves to `/private/tmp`.
+The check takes the directory's status alone and tests no permission of that directory.
+The later write of the report needs write and search permission for that directory, and no read permission.
 A destination in a missing directory ends the run with status 5 and the line `infector: can't resolve the report destination PATH`.
-Such a run leaves at most an empty `dist-infector`, since the campaign writes the `.gitignore` of that directory later.
+The early step writes nothing into `dist-infector`, so every end of the run before cabal or the campaign writes there leaves that directory empty.
+A refused destination ends the run that way, and so does the usage error of two formats at one path.
 
 `--mutate-package PACKAGE` limits mutable files to the chosen local Cabal package while running all local test suites.
 A second component compiling a selected file uses its canonical project-relative path and the same mutant ID.
@@ -2286,7 +2291,7 @@ The runs pin the report of three statuses, two suites with a not-activated mutan
 Others pin thirteen failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
 Six of those failures pin a report destination in a missing directory and the relayed standard error of each failed helper.
 The project of the missing directory holds a `cabal.project`, so the run shows that the check comes before cabal's dry run.
-A second destination in `dist-infector` shows that such a run leaves that directory empty.
+A Stryker destination in `dist-infector` beside a refused native one shows that such a run leaves that directory empty.
 The failed build of the plugin writes more standard error than a pipe holds, and so does a Git stand-in that ends with 0.
 Further runs pin the line of the bundled plugin's build before the build starts, a diff with bytes beyond ASCII under `LANG=C`, and the silence of helpers that end with 0.
 One run writes its report to `dist-infector/report.json` in a project without a workspace.
