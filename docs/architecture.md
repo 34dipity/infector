@@ -122,7 +122,9 @@ Every child leads a process group of its own, and cabal a session of its own, as
 Five helper commands answer other requests: `cabal path`, each `git` command, the build of the bundled plugin, `ghc --info`, and `ghc-pkg describe`.
 The interpreter reads a helper's standard output through a pipe and decodes it as UTF-8 under any locale, where a byte that isn't UTF-8 becomes a lone surrogate.
 A second pipe takes the helper's standard error, and the interpreter keeps the last bytes of it.
-When a helper ends with a status other than 0, `relayedError` cuts those bytes to the last 4096 from the start of a line.
+When a helper ends with a status other than 0, `relayedError` cuts those bytes to the last 4096.
+That end starts where a line starts, since the cut drops the rest of a line that it falls in.
+Where the last line alone is longer than 4096 bytes, the end starts inside that line, at a character of UTF-8.
 The interpreter writes that end to standard error before the request's own line, and a helper that ends with 0 adds nothing.
 The compiler's read of an interface still gets `/dev/null` as its standard error, since a failed read answers the request.
 The other twelve requests act on the real file system and real processes.
@@ -1762,8 +1764,9 @@ The first campaign's report takes each suite's executable, working directory, an
 ## Reports
 
 While a campaign runs, standard error shows its progress before the terminal report, one line for each event.
-A campaign that names no plugin registration first writes `infector: building the bundled plugin, or reusing its cached build`.
+A campaign that names no plugin registration writes `infector: building the bundled plugin, or reusing its cached build`.
 That line comes before the provision of the bundled plugin, whose first build for a compiler takes the longest.
+Other output can precede it: the line of a wait for the project's lock, the output of cabal's dry run, and the line of a journal that can't be read.
 After cabal's test command, `infector: checking the build's mutants` starts the inspection of the build.
 A campaign with a mutant to measure names the number of suites before its two baseline passes.
 After them, it names each suite's longer baseline and its deadline, in ascending order of the suites' ids.
@@ -1876,8 +1879,11 @@ A sign, exponent, percent sign, or repeated option gives status 64 before a buil
 `--report` accepts `json=PATH` for native JSON and `stryker=PATH` for a Stryker viewer.
 Both formats record the source used to validate the manifest and the same mutant IDs.
 When the two formats resolve to the same path, the CLI exits with status 64 before the build.
-The CLI resolves every report destination before it makes the workspace, and the directory of each destination must exist.
+The CLI resolves every report destination before the plugin's provision and before every cabal command, and the directory of each destination must exist.
+It makes `dist-infector` before that check when a destination lies directly in that directory, so `--report json=dist-infector/report.json` works in a fresh checkout.
+The check takes the directory's status, so the directory needs write and search permission and no read permission.
 A destination in a missing directory ends the run with status 5 and the line `infector: can't resolve the report destination PATH`.
+Such a run leaves at most an empty `dist-infector`, since the campaign writes the `.gitignore` of that directory later.
 
 `--mutate-package PACKAGE` limits mutable files to the chosen local Cabal package while running all local test suites.
 A second component compiling a selected file uses its canonical project-relative path and the same mutant ID.
@@ -2277,9 +2283,13 @@ It spells each suite's executable as the real cabal does, with `/./` after the p
 The suite stand-ins act by `INFECTOR_ACTIVE`, record each value that they get, and check the replayed environment.
 Each suite stand-in first checks that its own name is exactly cabal's spelling, and it fails with its own status otherwise.
 The runs pin the report of three statuses, two suites with a not-activated mutant, and no leak of a marker with a positive control.
-Others pin twelve failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
-Five of those failures pin a report destination in a missing directory and the relayed standard error of each failed helper.
+Others pin thirteen failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
+Six of those failures pin a report destination in a missing directory and the relayed standard error of each failed helper.
+The project of the missing directory holds a `cabal.project`, so the run shows that the check comes before cabal's dry run.
+A second destination in `dist-infector` shows that such a run leaves that directory empty.
+The failed build of the plugin writes more standard error than a pipe holds, and so does a Git stand-in that ends with 0.
 Further runs pin the line of the bundled plugin's build before the build starts, a diff with bytes beyond ASCII under `LANG=C`, and the silence of helpers that end with 0.
+One run writes its report to `dist-infector/report.json` in a project without a workspace.
 Tests send `SIGKILL` to infector alone during a Git query, a build, a baseline, and a mutant's run.
 A stand-in announces its start through a named pipe, so the test can send the signal without relying on a clock.
 The test waits for the stand-in's group to end before it releases the stand-in.

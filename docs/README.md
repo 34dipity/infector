@@ -195,6 +195,7 @@ Cleanup can't reach a process that left the group or a command whose guard also 
 
 Run `infector run --report json=native.json --report stryker=stryker.json` to capture both formats from one campaign.
 Create the directory of each report path before the campaign.
+`infector` makes only `dist-infector` itself, for a path such as `dist-infector/report.json`.
 `infector` checks every destination before it builds anything.
 A destination in a missing directory ends the run with status 5 and a line such as `infector: can't resolve the report destination /work/missing/report.json`.
 Each format includes the source used to check the manifest and the same mutant IDs.
