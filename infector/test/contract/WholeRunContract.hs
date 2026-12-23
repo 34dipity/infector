@@ -71,7 +71,7 @@ import Foreign.Marshal.Alloc (allocaBytes)
 import GHC.IO.Exception (IOException (ioe_errno))
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed, PluginProvisionFailed))
-import Infector.Core.CampaignProgram (Step (MakeDirectories, ResolveReportDestination), abortLine)
+import Infector.Core.CampaignProgram (Step (MakeDirectories, ReadProjectCompiler, ResolveReportDestination), abortLine)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (NoCommand, UnknownCommand), replayCommand)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (ComposedOf, Removed, SetTo), composition)
 import Infector.Core.ExitStatus (ExitStatus)
@@ -152,6 +152,7 @@ wholeRunTests infector =
             , testCase "ends a run without cabal on the search path with the status 5" (cabalMissing infector)
             , testCase "ends a report destination in a missing directory with the status 5 before the workspace exists" (missingReportDirectory infector)
             , testCase "relays the end of the standard error of a failed build of the bundled plugin before the provision's line" (failedPluginBuild infector)
+            , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
             , testCase "ends a failed baseline with the status 3, naming its output files, which hold the suite's output" (failedBaseline infector)
             , testCase "counts a suite that died of a signal in a witnessed mutant's run as killing the mutant" (killedBySignal infector)
             , testCase "ends a run whose dist-infector is a regular file with the fixed line of the workspace's directories and the status 5" (workspaceOnFile infector)
@@ -942,6 +943,18 @@ failedPluginBuild infector = withProject $ \project -> do
     let relayed = Char8.unlines [Char8.pack ("build error " <> replicate (51 - length (show number)) '0' <> show number) | number <- [37 .. 100 :: Int]]
     (runStandardError run, runStandardOutput run, runExitCode run)
         @?= ("infector: building the bundled plugin, or reusing its cached build\n" <> relayed <> failureBytes (PluginProvisionFailed "the offline build of lib:infector-plugin failed"), "", ExitFailure 4)
+
+{- | The standard scenario with a cabal whose @path@ command fails after a line on standard error.
+That line reaches the user before the fixed line of the request for the compiler.
+-}
+failedCabalPath :: FilePath -> Assertion
+failedCabalPath infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    writeScript (projectBin project </> "cabal") ["[ \"$1\" = path ] || exit 213", "printf 'cabal: the path stand-in found no project\\n' >&2", "exit 1"]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+    (runStandardError run, runStandardOutput run, runExitCode run)
+        @?= ("cabal: the path stand-in found no project\n" <> standardErrorBytes [abortLine (ReadProjectCompiler (projectDirectory project) id)], "", ExitFailure 5)
 
 {- | Puts a cabal stand-in for the provision of the bundled plugin before the scenario's stand-in, which gets every other command without @XDG_CACHE_HOME@.
 It names GHC 9.14.2 with cabal 3.18.2.0 and a tag of the binary interface, so infector provisions the bundled plugin.

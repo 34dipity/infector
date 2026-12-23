@@ -65,10 +65,11 @@ registeredPluginLibrary supervisor root compiler (PluginLocation database (UnitI
 
 {- | Read the compiler once for plugin loading and interface verification.
 Cabal runs in a session of its own and ends as a building child does, as every cabal that infector starts.
+The end of a failed command's standard error reaches the user, as 'diagnosedText' says.
 -}
 readProjectCompiler :: Supervisor -> FilePath -> IO (Maybe ProjectCompiler)
 readProjectCompiler supervisor root = do
-    result <- tryJust (guard . isDoesNotExistError) $ capturedText supervisor TerminatedFirst (proc "cabal" ["path", "--compiler-info", "--output-format=json", "--builddir=" <> buildDirectory root, "--project-dir=."]){cwd = Just root, new_session = True}
+    result <- tryJust (guard . isDoesNotExistError) $ diagnosedText supervisor TerminatedFirst (proc "cabal" ["path", "--compiler-info", "--output-format=json", "--builddir=" <> buildDirectory root, "--project-dir=."]){cwd = Just root, new_session = True}
     case result of
         Left () -> pure Nothing
         Right (ExitSuccess, output) -> either fail (pure . Just) (eitherDecodeStrict (encodeUtf8 (Text.pack output)) >>= parseEither compilerInfo)
