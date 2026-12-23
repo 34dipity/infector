@@ -6,6 +6,7 @@ import AdvisoriesTests (advisoriesTests)
 import CommandTests (commandTests)
 import CommitMessageTests (commitMessageTests)
 import CompilerDiagnosticsTests (compilerDiagnosticsTests)
+import Data.Char (isAlphaNum)
 import Data.Foldable (for_)
 import Data.Kind (Type)
 import Data.List.NonEmpty (NonEmpty ((:|)))
@@ -87,6 +88,7 @@ main =
             , repairTests
             , restrictionRunTests
             , defaultTargetTests
+            , publicModuleTests
             ]
 
 {- | The command lines of @lint@ and @core-purity@: a run with every hint of the configuration, and a run of the restriction hints alone with @--show@.
@@ -127,6 +129,47 @@ defaultTargetTests =
   where
     publicModule :: FilePath
     publicModule = "infector" </> "public" </> "Infector.hs"
+
+publicModuleTests :: TestTree
+publicModuleTests =
+    testGroup
+        "public modules"
+        [ testCase "the packaged campaign client imports no module of the project outside the two public libraries" $
+            hiddenImports ("policy" </> "fixtures" </> "distribution" </> "campaign-client" </> "Main.hs") >>= (@?= [])
+        , testCase "the instructions that the package ships import no module of the project outside the two public libraries" $
+            hiddenImports ("infector" </> "docs" </> "README.md") >>= (@?= [])
+        , testCase "an import of a hidden module counts in every form of the import declaration" $
+            hiddenModules
+                ( Text.unlines
+                    [ "import safe Infector.Core.Report (Report)"
+                    , "import \"infector\" Infector.Core.Result"
+                    , "    import qualified Infector.Adapter.Supervisor as Supervisor"
+                    , "import Infector.Protocol.Digest(Digest)"
+                    , "import Infector.Plugin(identity)"
+                    , "import Infector (RunOptions(..))"
+                    , "-- import Infector.Core.Pipeline"
+                    ]
+                )
+                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Protocol.Digest"]
+        ]
+  where
+    hiddenImports :: FilePath -> IO [Text]
+    hiddenImports file = do
+        environment <- locateEnvironment
+        hiddenModules <$> Text.readFile (repositoryRoot environment </> file)
+
+    hiddenModules :: Text -> [Text]
+    hiddenModules source = [name | line <- Text.lines source, name <- projectImport (Text.words line), name `notElem` ["Infector", "Infector.Plugin"]]
+
+    projectImport :: [Text] -> [Text]
+    projectImport ("import" : declaration) = concatMap (projectModule . Text.takeWhile moduleNameCharacter) declaration
+    projectImport _ = []
+
+    moduleNameCharacter :: Char -> Bool
+    moduleNameCharacter character = isAlphaNum character || character `elem` ['.', '_', '\'']
+
+    projectModule :: Text -> [Text]
+    projectModule name = [name | name == "Infector" || "Infector." `Text.isPrefixOf` name]
 
 repairTests :: TestTree
 repairTests =

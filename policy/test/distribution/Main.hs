@@ -296,8 +296,8 @@ checkHackageDocs sources scratch cliPackage pluginPackage = do
     pageContains pluginPackage "Infector-Plugin.html" "The 16 lowercase hexadecimal digits of a digest"
     pageContains pluginPackage "Infector-Plugin.html" "Data-Eq.html#v:-61--61-"
     pageContains pluginPackage "doc-index.json" "Infector-Plugin.html#v:pluginVersion"
-    pageContains cliPackage "doc-index.json" "Infector-Protocol-MutantIdentity.html#v:parseMutantId"
-    forM_ [(cliPackage, "src/Infector/Core/JsonMembers.hs", "Infector.Core.JsonMembers"), (pluginPackage, "protocol/Infector/Protocol/Digest.hs", "Infector.Protocol.Digest"), (pluginPackage, "protocol/Infector/Protocol/Manifest.hs", "Infector.Protocol.Manifest")] $ \(package, source, name) -> do
+    pageContains cliPackage "doc-index.json" "Infector.html#v:parseMutantId"
+    forM_ [(cliPackage, "src/Infector/Core/Result.hs", "Infector.Core.Result"), (cliPackage, "src/Infector/Core/JsonMembers.hs", "Infector.Core.JsonMembers"), (pluginPackage, "protocol/Infector/Protocol/Digest.hs", "Infector.Protocol.Digest"), (pluginPackage, "protocol/Infector/Protocol/Manifest.hs", "Infector.Protocol.Manifest")] $ \(package, source, name) -> do
         expected <- Bytes.readFile (sources </> package </> source)
         actual <- Bytes.readFile (scratch </> (package <> "-docs") </> "docs/source" </> name <> ".hs")
         assertEqual name expected actual
