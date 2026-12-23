@@ -161,7 +161,7 @@ performWith supervisor inspect workers step = case step of
     ReadInterfaceEvidence compiler path manifest continue ->
         Right . continue <$> wait (either (\(_ :: IOException) -> UnknownInterface) id <$> try (readInterfaceEvidence inspect compiler path manifest))
     ExistingRegularFiles directory candidates continue -> answered (continue <$> existingRegularFiles directory candidates)
-    ResolveReportDestination path continue -> answered (continue <$> (requireDirectory (takeDirectory path) >> canonicalizePath path))
+    ResolveReportDestination path continue -> answered (continue <$> (requireDirectoryByStatus (takeDirectory path) >> canonicalizePath path))
     CanonicalPath path continue -> answered (continue <$> existingCanonicalPath path)
     EnvironmentEntries continue -> answered (continue <$> getEnvironment)
     RandomBytes count continue -> answered (continue <$> randomBytes count)
@@ -569,6 +569,12 @@ startWithStreams supervisor ending child output errors =
 -- | Fails unless the path leads to a directory, since opening a directory's stream fails for a missing path and for any other entry.
 requireDirectory :: FilePath -> IO ()
 requireDirectory directory = bracket (openDirStream directory) closeDirStream (const (pure ()))
+
+{- | Fails unless the path leads to a directory, by the status of the path alone.
+The check needs no read permission for the directory, as the write of a file into it needs none.
+-}
+requireDirectoryByStatus :: FilePath -> IO ()
+requireDirectoryByStatus directory = getFileStatus directory >>= \status -> unless (isDirectory status) (ioError (userError (directory <> " isn't a directory")))
 
 {- | Whether the path leads to a regular file after its symbolic links, a file without read permission included.
 A path that leads to no entry leads to no regular file, and any other failure of the check reaches the caller.

@@ -60,6 +60,7 @@ interpreterFileTests =
             , testCase "gives the subset of the paths as given that name regular files, unreadable ones included, links followed, and paths that lead nowhere left out" existingRegularFiles
             , testCase "resolves symbolic links and .. to the canonical path of an existing entry, a directory included" canonicalPath
             , testCase "resolves a report destination through the links of its directory, and ends with its line where that directory doesn't exist" reportDestination
+            , testCase "resolves a report destination in a directory without read permission, which the write of a report doesn't need" unreadableReportDirectory
             , testCase "gives the asked count of random bytes, and two answers of 16 bytes differ" randomBytes
             , testCase "lists the names of a directory without . and .., whatever each entry is" directoryEntries
             , testCase "walks every depth, a named link to a directory through its target, follows no link below, lists an unreadable file, and gives nothing for a path that leads nowhere or to a regular file" regularFilesBelow
@@ -163,6 +164,17 @@ reportDestination = withBase $ \base -> do
     let destinations = [base </> "linked" </> "new.json", base </> "linked" </> "old.json", base </> "missing" </> "new.json", base </> "real" </> "old.json" </> "new.json"]
     results <- traverse (\path -> perform (ResolveReportDestination path id)) destinations
     results @?= [Right (base </> "real" </> name) | name <- ["new.json", "old.json"]] <> [Left (abortLine (ResolveReportDestination path id)) | path <- drop 2 destinations]
+
+{- | A report destination in a directory that its user can search and write but can't read.
+The request takes the directory's status alone, as the later write of the report does.
+The superuser reads any directory, so the answer is the same for that user, and only another user's run tells the two checks apart.
+-}
+unreadableReportDirectory :: Assertion
+unreadableReportDirectory = withBase $ \base -> do
+    let directory = base </> "write-only"
+    createDirectory directory
+    resolved <- withMode directory 0o300 (perform (ResolveReportDestination (directory </> "new.json") id))
+    resolved @?= Right (directory </> "new.json")
 
 randomBytes :: Assertion
 randomBytes = do
