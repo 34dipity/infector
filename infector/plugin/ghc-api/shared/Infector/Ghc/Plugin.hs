@@ -19,7 +19,7 @@ import Data.Containers.ListUtils (nubOrdOn)
 import Data.Data (Data, cast, gmapQ)
 import Data.Dynamic (fromDynamic, toDyn)
 import Data.Kind (Type)
-import Data.List (find, sort)
+import Data.List (find, isInfixOf, sort)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -486,7 +486,7 @@ visitPredicate inspection (ConditionNames operator negation identity spellings) 
         (record, result) <- case decision of
             Just rejection -> pure (rejection, rewritten)
             Nothing -> do
-                verified <- liftIO (tryJust synchronous (confirmsReplacement buffer (inspectionCompiler inspection) (inspectionFlags inspection) file source site original replacement))
+                verified <- liftIO (replayed (confirmsReplacement buffer (inspectionCompiler inspection) (inspectionFlags inspection) file source site original replacement))
                 case verified of
                     Right True -> do
                         rejection <- validateExpressions node (negateCondition negation node)
@@ -564,7 +564,7 @@ visitOccurrence inspection spellings occurrence
         (decision, alternative) <- case decided of
             Reject _ -> pure (decided, Nothing)
             Switch key _ _ -> do
-                verified <- liftIO (tryJust synchronous (confirmsReplacement (inspectionLexedSource inspection) (inspectionCompiler inspection) (inspectionFlags inspection) (candidateFile facts) (inspectionText inspection) (keySpan key) (keyOriginal key) (keyReplacement key)))
+                verified <- liftIO (replayed (confirmsReplacement (inspectionLexedSource inspection) (inspectionCompiler inspection) (inspectionFlags inspection) (candidateFile facts) (inspectionText inspection) (keySpan key) (keyOriginal key) (keyReplacement key)))
                 case verified of
                     Right True -> do
                         let name = resolvedReplacement resolved
@@ -585,6 +585,17 @@ visitOccurrence inspection spellings occurrence
 
     unrepresentable :: CandidateFacts -> SpanRejection -> InspectionFailure
     unrepresentable facts = UnrepresentableSpan (candidateFile facts) (candidateStartLine facts) (candidateStartColumn facts) (candidateEndLine facts) (candidateEndColumn facts)
+
+{- | Whether the replay of an edit through the module's preprocessors confirms the replacement, or the exception that the replay raised.
+A preprocessor that runs and exits with a failure refuses the edited source, so that replay doesn't confirm the replacement.
+GHC reports such an exit as a 'ProgramError' whose text gives the exit code.
+Every other exception stays an exception, such as the one of a preprocessor that doesn't start.
+-}
+replayed :: IO Bool -> IO (Either SomeException Bool)
+replayed replay = refusal <$> tryJust synchronous replay
+  where
+    refusal (Left exception) | Just (ProgramError text) <- fromException exception, "(Exit code: " `isInfixOf` text = Right False
+    refusal outcome = outcome
 
 -- | The detail of a candidate whose validation raised this exception in this step, which names the step and gives the exception's own text.
 raised :: String -> SomeException -> String

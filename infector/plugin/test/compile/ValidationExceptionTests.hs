@@ -42,6 +42,10 @@ validationExceptionTests harness =
             (result, _) <- buildWith (catalogPlugin (Just conversionCatalog)) harness workspace O0 validation{programDirectory = directory} ["Validation.hs"]
             manifest <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Validation"
             rejections manifest @?= replicate 3 ("validation-exception", "desugaring the replacement raised an exception")
+        , testCase "keeps the rejection of a replacement that the preprocessor runs on and refuses" . withWorkspace $ \workspace -> do
+            (result, _) <- buildInstrumented harness workspace O0 preprocessed ["Macro.hs"]
+            manifest <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Macro"
+            rejections manifest @?= [("span-text-mismatch", "preprocessed replacement"), ("span-text-mismatch", "preprocessed replacement"), ("span-text-mismatch", "preprocessed")]
         ]
 
 {- | The reason of each rejected candidate that the manifest lists, with its detail up to the first colon.
