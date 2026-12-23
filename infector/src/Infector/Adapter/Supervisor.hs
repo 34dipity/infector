@@ -40,6 +40,7 @@ module Infector.Adapter.Supervisor (
     endChild,
     exitCodeNumber,
     capturedText,
+    diagnosedText,
     retryUntil,
     platformSignal,
     installInterruptHandlers,
@@ -50,12 +51,13 @@ module Infector.Adapter.Supervisor (
 import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay, threadWaitRead)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVarMasked, modifyMVarMasked_, modifyMVar_, newEmptyMVar, newMVar, putMVar, tryTakeMVar, withMVar, withMVarMasked)
-import Control.Exception (Exception, IOException, SomeException, evaluate, finally, handle, mask, mask_, onException, throwIO, try, tryJust, uninterruptibleMask_)
+import Control.Exception (Exception, IOException, SomeException, bracket, evaluate, finally, handle, mask, mask_, onException, throwIO, try, tryJust, uninterruptibleMask_)
 import Control.Monad (guard, unless, void, when)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as ByteString
 import Data.Foldable (for_, traverse_)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Kind (Type)
 import Data.List (find)
 import Data.Map.Strict (Map)
@@ -90,15 +92,16 @@ import Infector.Adapter.GuardProtocol (
  )
 import Infector.Core.ExitStatus (ExitStatus (Interrupted), ProcessEnd (EndBySignal, ExitWithStatus), ProcessPlace, processEnd, processPlace)
 import Infector.Core.Interruption (Delivery (SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), RecordedSignal (recordedSignal), recordDelivery)
+import Infector.Core.Pipeline (relayedError, relayedErrorLimit)
 import Infector.Core.ProcessEnding (endingOfCode, interruptingSignalOf)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitSuccess, exitWith)
-import System.IO (Handle, IOMode (ReadMode, ReadWriteMode), hClose, hGetContents, hSetEncoding, mkTextEncoding, withBinaryFile)
+import System.IO (Handle, IOMode (ReadMode, ReadWriteMode), hClose, hFlush, hGetContents, hSetEncoding, mkTextEncoding, stderr, withBinaryFile)
 import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Posix.IO (FdOption (NonBlockingRead), fdToHandle, setFdOption)
 import System.Posix.Process (exitImmediately, getProcessID)
 import System.Posix.Signals (Handler (Catch, Default), Signal, installHandler, sigCHLD, sigHUP, sigINT, sigKILL, sigQUIT, sigTERM, signalProcessGroup)
 import System.Posix.Types (Fd (Fd), ProcessID)
-import System.Process (CmdSpec (RawCommand, ShellCommand), CreateProcess (close_fds, cmdspec, create_group, cwd, env, new_session, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, UseHandle), createProcess, getPid, getProcessExitCode, proc, waitForProcess)
+import System.Process (CmdSpec (RawCommand, ShellCommand), CreateProcess (close_fds, cmdspec, create_group, cwd, env, new_session, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe, UseHandle), createPipe, createProcess, getPid, getProcessExitCode, proc, waitForProcess)
 import System.Timeout (timeout)
 
 {- | The first interrupting signal, the active commands, the grace period for builds, the clock, and the guard.
@@ -409,9 +412,36 @@ After the child's end the supervisor polls for the whole output, since a process
 The record and any other exception end the read as 'stopReading' says.
 -}
 capturedText :: Supervisor -> Ending -> CreateProcess -> IO (ExitCode, String)
-capturedText supervisor ending command = do
+capturedText = capturedBeside Nothing
+
+{- | Runs the command as 'capturedText' does, with a pipe as its standard error.
+A thread keeps the end of what the command writes there, so a command that writes much never blocks on a full pipe.
+The thread masks each read with its bookkeeping, so the bytes of a read that its end interrupts still count.
+When the command ends with a status other than 0, the supervisor adds what the pipe still holds and writes that end to infector's standard error, cut as @relayedError@ says.
+It never waits for a process that still holds the pipe, and it drops the text when standard error can't take it.
+A command that ends with 0 adds nothing.
+-}
+diagnosedText :: Supervisor -> Ending -> CreateProcess -> IO (ExitCode, String)
+diagnosedText supervisor ending command =
+    bracket createPipe (\(readEnd, writeEnd) -> hClose writeEnd >> hClose readEnd) $ \(readEnd, writeEnd) -> do
+        kept <- newIORef ByteString.empty
+        let keepFrom :: IO ByteString -> IO ()
+            keepFrom next = do
+                ended <- mask_ (next >>= \chunk -> ByteString.null chunk <$ modifyIORef' kept (ByteString.takeEnd (relayedErrorLimit + 1) . (<> chunk)))
+                unless ended (keepFrom next)
+        reader <- forkIO (void (try @IOException (keepFrom (ByteString.hGetSome readEnd 32768))))
+        result@(code, _) <- capturedBeside (Just writeEnd) supervisor ending command `finally` killThread reader
+        when (code /= ExitSuccess) $ do
+            void (try @IOException (keepFrom (ByteString.hGetNonBlocking readEnd 32768)))
+            end <- relayedError <$> readIORef kept
+            void (try @IOException (ByteString.hPut stderr end >> hFlush stderr))
+        pure result
+
+-- | Runs the command as 'capturedText' says, with this handle as its standard error instead when there is one.
+capturedBeside :: Maybe Handle -> Supervisor -> Ending -> CreateProcess -> IO (ExitCode, String)
+capturedBeside errors supervisor ending command = do
     encoding <- mkTextEncoding "UTF-8//ROUNDTRIP"
-    withOutput supervisor ending command $ \output child -> do
+    withOutput supervisor ending command errors $ \output child -> do
         hSetEncoding output encoding
         text <- newEmptyMVar
         reader <- forkIO (try @IOException (hGetContents output >>= \whole -> whole <$ evaluate (length whole)) >>= putMVar text)
@@ -426,11 +456,13 @@ A failure to close never replaces the exception that ended the wait.
 stopReading :: ThreadId -> Handle -> IO ()
 stopReading reader output = killThread reader >> void (try @IOException (hClose output))
 
--- | Starts the command as a supervised child with @\/dev\/null@ as its standard input and standard error, and a pipe as its standard output, which the action gets.
-withOutput :: Supervisor -> Ending -> CreateProcess -> (Handle -> Child -> IO r) -> IO r
-withOutput supervisor ending command action =
+{- | Starts the command as a supervised child with @\/dev\/null@ as its standard input and a pipe as its standard output, which the action gets.
+Its standard error is this handle, or @\/dev\/null@ without one.
+-}
+withOutput :: Supervisor -> Ending -> CreateProcess -> Maybe Handle -> (Handle -> Child -> IO r) -> IO r
+withOutput supervisor ending command errors action =
     withBinaryFile "/dev/null" ReadWriteMode $ \empty -> do
-        (output, child) <- startChild supervisor ending command{std_in = UseHandle empty, std_out = CreatePipe, std_err = UseHandle empty}
+        (output, child) <- startChild supervisor ending command{std_in = UseHandle empty, std_out = CreatePipe, std_err = UseHandle (fromMaybe empty errors)}
         maybe (endChild supervisor child >> ioError (userError "the started child has no output pipe")) (`action` child) output
 
 -- | Polls the action until it gives a value, as a wait for a child polls, where the record ends the polls with 'Interruption' before any poll.

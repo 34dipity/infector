@@ -151,6 +151,7 @@ wholeRunTests infector =
             , testCase "ends a failure marker beside cabal's status 0 with the status 5" (failureMarker infector)
             , testCase "ends a run without cabal on the search path with the status 5" (cabalMissing infector)
             , testCase "ends a report destination in a missing directory with the status 5 before the workspace exists" (missingReportDirectory infector)
+            , testCase "relays the end of the standard error of a failed build of the bundled plugin before the provision's line" (failedPluginBuild infector)
             , testCase "ends a failed baseline with the status 3, naming its output files, which hold the suite's output" (failedBaseline infector)
             , testCase "counts a suite that died of a signal in a witnessed mutant's run as killing the mutant" (killedBySignal infector)
             , testCase "ends a run whose dist-infector is a regular file with the fixed line of the workspace's directories and the status 5" (workspaceOnFile infector)
@@ -927,6 +928,20 @@ nonAsciiDiff infector = withProject $ \project -> do
     writeScript (projectBin project </> "git") ["[ \"$1\" = --literal-pathspecs ] || exit 1", "case \"$2\" in", "  rev-parse) printf '%s\\n' 0123456789abcdef0123456789abcdef01234567 ;;", "  ls-files) ;;", "  diff) printf '@@ -1,0 +1,100 @@\\n+title = \"\\303\\211lan \\351\"\\n' ;;", "  *) exit 1 ;;", "esac"]
     run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
     (runExitCode run, take 1 (reverse (Char8.lines (runStandardError run)))) @?= (ExitFailure 1, [encodeUtf8 (summaryLine (summarize [status | (_, status, _) <- statuses]))])
+
+{- | A campaign without an explicit plugin, whose stand-in for the plugin's build fails after 100 lines of 64 bytes on standard error and a line on standard output.
+The last 4096 bytes of that standard error reach the user, the last 64 lines, between the line that names the build and the provision's line.
+Nothing of the build's standard output does.
+-}
+failedPluginBuild :: FilePath -> Assertion
+failedPluginBuild infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    bundledPluginCabal project ["i=0", "while [ \"$i\" -lt 100 ]; do i=$((i + 1)); printf 'build error %051d\\n' \"$i\" >&2; done", "printf 'build output\\n'", "exit 1"]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (bundledArguments project) (bundledEnvironment project scenario)
+    let relayed = Char8.unlines [Char8.pack ("build error " <> replicate (51 - length (show number)) '0' <> show number) | number <- [37 .. 100 :: Int]]
+    (runStandardError run, runStandardOutput run, runExitCode run)
+        @?= ("infector: building the bundled plugin, or reusing its cached build\n" <> relayed <> failureBytes (PluginProvisionFailed "the offline build of lib:infector-plugin failed"), "", ExitFailure 4)
 
 {- | Puts a cabal stand-in for the provision of the bundled plugin before the scenario's stand-in, which gets every other command without @XDG_CACHE_HOME@.
 It names GHC 9.14.2 with cabal 3.18.2.0 and a tag of the binary interface, so infector provisions the bundled plugin.

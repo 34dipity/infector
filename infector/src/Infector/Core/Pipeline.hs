@@ -20,6 +20,8 @@ module Infector.Core.Pipeline (
     projectLockWaitLine,
     outputBytes,
     standardErrorBytes,
+    relayedErrorLimit,
+    relayedError,
     unexpectedFailureExit,
     markerLine,
     protocolPath,
@@ -285,6 +287,24 @@ outputBytes outputLines = encodeUtf8 (foldMap (<> "\n") outputLines)
 -- | Encode diagnostic lines for standard error.
 standardErrorBytes :: [Text] -> ByteString
 standardErrorBytes = outputBytes
+
+-- | The most bytes of a failed helper's standard error that reach the user.
+relayedErrorLimit :: Int
+relayedErrorLimit = 4096
+
+{- | The end of a failed helper's standard error as the user gets it, from all of that text or from its last bytes beyond the limit.
+At most the last 'relayedErrorLimit' bytes stay.
+A cut inside a line drops the rest of that line, unless nothing would stay, so the end starts where a line starts.
+An end without a last line feed gets one, so infector's next line starts a line, and an empty text stays empty.
+-}
+relayedError :: ByteString -> ByteString
+relayedError written
+    | ByteString.null end || "\n" `ByteString.isSuffixOf` end = end
+    | otherwise = end <> "\n"
+  where
+    (before, cut) = ByteString.splitAt (ByteString.length written - relayedErrorLimit) written
+    afterCutLine = ByteString.drop 1 (ByteString.dropWhile (/= 10) cut)
+    end = if ByteString.null before || "\n" `ByteString.isSuffixOf` before || ByteString.null afterCutLine then cut else afterCutLine
 
 {- | The line and the status of a run that a synchronous exception ended outside the interpreter's answers.
 The line never changes, so no text of the exception reaches the output, and the status is @InfrastructureError@, the status 5.

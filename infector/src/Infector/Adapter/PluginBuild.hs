@@ -16,7 +16,7 @@ import Distribution.Pretty (prettyShow)
 import Distribution.Types.UnitId (unUnitId)
 import Distribution.Types.Version (Version)
 import GHC.IO.Handle.Lock (LockMode (ExclusiveLock), hTryLock)
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, capturedText, retryUntil)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, capturedText, diagnosedText, retryUntil)
 import Infector.BundledPlugin (bundledPluginBuild, pluginSources)
 import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan)
 import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
@@ -110,7 +110,9 @@ compilerInfo = withObject "cabal path" $ \info -> do
     toolchain <- Toolchain <$> compiler .: "id" <*> info .: "cabal-version"
     ProjectCompiler <$> compiler .: "path" <*> pure toolchain <*> compiler .:? "abi-tag"
 
--- | Builds the bundled plugin offline into the directory with cabal, which runs in a session of its own and ends as a building child does.
+{- | Builds the bundled plugin offline into the directory with cabal, which runs in a session of its own and ends as a building child does.
+The end of a failed build's standard error reaches the user, as 'diagnosedText' says.
+-}
 buildPlugin :: Supervisor -> FilePath -> FilePath -> IO (Either Text PluginLocation)
 buildPlugin supervisor compiler directory = do
     forM_ pluginSources $ \(path, bytes) -> do
@@ -121,7 +123,7 @@ buildPlugin supervisor compiler directory = do
         dist = directory </> "dist"
     ByteString.writeFile config "active-repositories: :none\n"
     ByteString.writeFile project "packages: .\nactive-repositories: :none\n"
-    (status, _) <- capturedText supervisor TerminatedFirst ((proc "cabal" ["--config-file=" <> config, "build", "lib:infector-plugin", "--offline", "--project-file=" <> project, "--builddir=" <> dist, "--with-compiler=" <> compiler]){cwd = Just directory, new_session = True})
+    (status, _) <- diagnosedText supervisor TerminatedFirst ((proc "cabal" ["--config-file=" <> config, "build", "lib:infector-plugin", "--offline", "--project-file=" <> project, "--builddir=" <> dist, "--with-compiler=" <> compiler]){cwd = Just directory, new_session = True})
     case status of
         ExitSuccess -> registration dist
         _ -> pure (Left "the offline build of lib:infector-plugin failed")
