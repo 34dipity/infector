@@ -145,12 +145,19 @@ publicModuleTests =
                     , "import \"infector\" Infector.Core.Result"
                     , "    import qualified Infector.Adapter.Supervisor as Supervisor"
                     , "import Infector.Protocol.Digest(Digest)"
+                    , "import {-# SOURCE #-} Infector.Core.Interruption"
                     , "import Infector.Plugin(identity)"
                     , "import Infector (RunOptions(..))"
                     , "-- import Infector.Core.Pipeline"
                     ]
                 )
-                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Protocol.Digest"]
+                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Protocol.Digest", "Infector.Core.Interruption"]
+        , testCase "an import declaration that continues on the next line counts" $
+            hiddenModules (Text.unlines ["import", "    Infector.Core.Report ()", "import qualified", "", "    Infector.Core.Result as Result"])
+                @?= ["Infector.Core.Report", "Infector.Core.Result"]
+        , testCase "a comment after an import declaration names no imported module" $
+            hiddenModules (Text.unlines ["import Infector -- replaces Infector.Core.Report", "import Infector.Core.Result -- not Infector.Core.Pipeline"])
+                @?= ["Infector.Core.Result"]
         ]
   where
     hiddenImports :: FilePath -> IO [Text]
@@ -159,11 +166,19 @@ publicModuleTests =
         hiddenModules <$> Text.readFile (repositoryRoot environment </> file)
 
     hiddenModules :: Text -> [Text]
-    hiddenModules source = [name | line <- Text.lines source, name <- projectImport (Text.words line), name `notElem` ["Infector", "Infector.Plugin"]]
+    hiddenModules source = [name | name <- projectImports (Text.words <$> Text.lines source), name `notElem` ["Infector", "Infector.Plugin"]]
 
-    projectImport :: [Text] -> [Text]
-    projectImport ("import" : declaration) = concatMap (projectModule . Text.takeWhile moduleNameCharacter) declaration
-    projectImport _ = []
+    projectImports :: [[Text]] -> [Text]
+    projectImports (("import" : declaration) : following) = firstWordAfterModifiers declaration following
+    projectImports (_ : following) = projectImports following
+    projectImports [] = []
+
+    firstWordAfterModifiers :: [Text] -> [[Text]] -> [Text]
+    firstWordAfterModifiers (word : declaration) following
+        | word `elem` ["safe", "qualified", "{-#", "SOURCE", "#-}"] || "\"" `Text.isPrefixOf` word = firstWordAfterModifiers declaration following
+        | otherwise = projectModule (Text.takeWhile moduleNameCharacter word) <> projectImports following
+    firstWordAfterModifiers [] (continuation : following) = firstWordAfterModifiers continuation following
+    firstWordAfterModifiers [] [] = []
 
     moduleNameCharacter :: Char -> Bool
     moduleNameCharacter character = isAlphaNum character || character `elem` ['.', '_', '\'']
