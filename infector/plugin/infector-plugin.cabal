@@ -231,6 +231,7 @@ test-suite infector-plugin-compile-test
     ReplacementTests
     SeparateFormTests
     SourceTreeModel
+    SpliceTests
     SweepTests
     SwitchBuilds
     SwitchPrograms
