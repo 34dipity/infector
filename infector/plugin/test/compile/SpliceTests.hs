@@ -7,6 +7,7 @@ module SpliceTests (spliceTests) where
 
 import Control.Monad (filterM)
 import Data.ByteString qualified as ByteString
+import Data.Foldable (for_)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -15,8 +16,8 @@ import Harness.Workspace (withWorkspace)
 import Infector.Protocol.Manifest (SkipReason (SpliceOutput), SkippedRegion (SkippedRegion))
 import Outcomes (assertCompiled)
 import PluginSessions (interfaceOf, manifestSuffix)
-import SwitchBuilds (instrumentedRequest, moduleManifestSkipping, plainRequest, printing, programSession, runProgram)
-import SwitchPrograms (Occurrence (Occurrence), Program (Program, programBaseline, programDirectory, programModules), Site (Site), Variant (Swap), mutantRecord, occurrenceSpan)
+import SwitchBuilds (activeEnvironment, instrumentedRequest, moduleManifestSkipping, plainRequest, printing, programSession, runProgram, siteId)
+import SwitchPrograms (Occurrence (Occurrence), Program (Program, programBaseline, programDirectory, programModules), Site (Site), Variant (Swap), activeLines, mutantRecord, occurrenceSpan)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
@@ -41,6 +42,13 @@ spliceTests harness =
             expected <- moduleManifestSkipping workspace session splices "Main" "Main.hs" mutants [] regions
             written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main"
             written @?= expected
+        , testCase "switches each written condition beside the splices and changes its line alone" . withWorkspace $ \workspace -> do
+            session <- programSession workspace splices ["Main.hs"]
+            compileWithPackages ["template-haskell"] harness (instrumentedRequest WithPlugin workspace O0 splices session) >>= assertCompiled
+            for_ writtenConditions $ \site -> do
+                mutant <- siteId site
+                run <- runProgram workspace (activeEnvironment mutant)
+                run @?= printing (activeLines splices site)
         ]
 
 -- | A program whose module @Main@ holds written conditions beside splices and a quasi-quote, which generate conditions and plus signs.
