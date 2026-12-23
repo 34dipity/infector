@@ -124,10 +124,11 @@ import GHC.Types.Var (Id, varName)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
     StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, OpaqueStatement, ParallelStatement, TransformStatement),
-    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
+    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Unentered, Variable, Wrapped),
  )
 import Infector.Ghc.MethodDeclarations (MethodDeclarations, methodParent)
 import Infector.Ghc.Syntax (mkFixity, multiWayIf, parallelStatement, renamedForm, rewriteGuardedAlternatives, statementForm, typedForm, wrapExpression, writtenName)
+import Infector.Protocol.Manifest (SkipReason (UnexpandedDo))
 import Language.Haskell.Syntax.Extension (XOverLit)
 
 -- | A use of an identifier that the traversal reaches.
@@ -157,6 +158,8 @@ data Visitor = Visitor
     , visitAlternatives :: NonEmpty (LGRHS GhcTc (LHsExpr GhcTc)) -> Maybe (TcM (NonEmpty (LGRHS GhcTc (LHsExpr GhcTc))) -> TcM (NonEmpty (LGRHS GhcTc (LHsExpr GhcTc))))
     , operandAt :: SrcSpan -> Maybe ConditionPosition
     , visitCondition :: NonEmpty Text -> Bool -> ConditionPosition -> LHsExpr GhcTc -> LHsExpr GhcTc -> TcM (LHsExpr GhcTc)
+    , visitSkipped :: SkipReason -> SrcSpan -> TcM ()
+    -- ^ Called with each written form that the traversal reaches and doesn't enter.
     }
 
 type ConditionPosition :: Type
@@ -359,7 +362,7 @@ expressionBody visit context node@(L location body) = case typedForm body of
         pure $! HsLet extension rewrittenBinds rewrittenInner
     Do extension flavour qualifiers
         | flavour `elem` [ListComp, MonadComp] -> rebuilt (HsDo extension flavour <$!> located (statements visit (flavour == ListComp) context) qualifiers)
-        | otherwise -> skip
+        | otherwise -> node <$ visitSkipped visit UnexpandedDo (getLocA node)
     List extension elements -> rebuilt (ExplicitList extension <$!> traverse (expression visit context) elements)
     RecordConstruction extension constructor fields -> visitIdentifierOr (rebuilt (RecordCon extension constructor <$!> recordFields fields))
     Signature extension inner signature -> rebuilt ((\rewritten -> ExprWithTySig extension rewritten signature) <$!> expression visit context inner)
@@ -386,6 +389,8 @@ expressionBody visit context node@(L location body) = case typedForm body of
         fromWritten written = enterExpansion (writtenUses written visit) context
         enterExpansion action inner = rebuilt ((\(L _ rewritten) -> XExpr (ExpandedThingTc original rewritten)) <$!> expression action inner (L location expanded))
     ConstructorUse{} -> visitIdentifierOr skip
+    Enclosing inner enclose -> rebuilt (enclose <$!> expression visit context inner)
+    Unentered reason -> node <$ visitSkipped visit reason (getLocA node)
   where
     skip :: TcM (LHsExpr GhcTc)
     skip = pure node
@@ -610,6 +615,8 @@ usedIdentifier node@(L location body) = case typedForm body of
     List{} -> Nothing
     Signature{} -> Nothing
     Sequence{} -> Nothing
+    Enclosing{} -> Nothing
+    Unentered{} -> Nothing
   where
     applied outer inner = do
         (site, nested, identifier) <- usedIdentifier inner

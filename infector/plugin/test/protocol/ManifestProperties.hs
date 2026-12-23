@@ -59,9 +59,10 @@ import Infector.Protocol.Manifest (
         ReplacementReadsDifferently,
         ReplacementShadowed,
         SpanTextMismatch,
-        TypeMismatch
+        TypeMismatch,
+        ValidationException
     ),
-    SkipReason (ArrowNotation, GeneratedCode, SpliceOutput, StaticForm, TemplateQuote),
+    SkipReason (ArrowNotation, GeneratedCode, SpliceOutput, StaticForm, TemplateQuote, UnexpandedDo),
     SkippedRegion (SkippedRegion, regionReason, regionSpan),
     SourceFile (SourceFile, sourceFileHash, sourceFilePath),
     encodeManifest,
@@ -247,6 +248,7 @@ reasonCode reason = case reason of
     PartialOccurrence -> "partial-occurrence"
     PatternMatchCoverage -> "pattern-match-coverage"
     ExpansionShapeUnrecognized -> "expansion-shape-unrecognized"
+    ValidationException -> "validation-exception"
 
 skipCode :: SkipReason -> Text
 skipCode reason = case reason of
@@ -255,6 +257,7 @@ skipCode reason = case reason of
     StaticForm -> "static"
     ArrowNotation -> "arrow"
     GeneratedCode -> "generated"
+    UnexpandedDo -> "applicative-do"
 
 type RawMutant :: Type
 data RawMutant = RawMutant

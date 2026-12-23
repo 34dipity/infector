@@ -51,7 +51,7 @@ import Infector.Protocol.Manifest (
         ReplacementNotInScope,
         TypeMismatch
     ),
-    SkipReason (ArrowNotation, GeneratedCode, SpliceOutput, StaticForm, TemplateQuote),
+    SkipReason (ArrowNotation, GeneratedCode, SpliceOutput, StaticForm, TemplateQuote, UnexpandedDo),
     SkippedRegion (SkippedRegion, regionReason, regionSpan),
     SourceFile (SourceFile, sourceFileHash, sourceFilePath),
     encodeManifest,
@@ -161,11 +161,13 @@ orderingTests =
                     , ((3, 1, 3, 9), StaticForm)
                     , ((3, 1, 3, 9), ArrowNotation)
                     , ((3, 1, 3, 9), GeneratedCode)
+                    , ((3, 1, 3, 9), UnexpandedDo)
                     ]
             manifest <- emptyModule
             regionOrder (encodeManifest manifest{manifestOutcome = Instrumented noCandidates{instrumentationSkippedRegions = skipped}})
                 @?= Right
-                    [ (3, 1, 3, 9, "arrow")
+                    [ (3, 1, 3, 9, "applicative-do")
+                    , (3, 1, 3, 9, "arrow")
                     , (3, 1, 3, 9, "generated")
                     , (3, 1, 3, 9, "static")
                     , (3, 1, 5, 4, "quote")

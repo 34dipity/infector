@@ -15,6 +15,7 @@ module SwitchBuilds (
     printing,
     activeEnvironment,
     moduleManifest,
+    moduleManifestSkipping,
     Compilation (IsolatedPlugin, WithObserver),
     expectedModuleManifest,
     siteId,
@@ -53,6 +54,7 @@ import Infector.Protocol.Manifest (
     Instrumentation (Instrumentation, instrumentationMutants, instrumentationRejected, instrumentationSkippedRegions),
     MutantRecord (mutantOriginal, mutantReplacement, mutantSpan),
     RejectedCandidate,
+    SkippedRegion,
     withProofInputs,
  )
 import Infector.Protocol.MutantIdentity (MutantId, parseMutantId)
@@ -128,14 +130,18 @@ activeEnvironment mutant = [("INFECTOR_ACTIVE", mutant)]
 The module has this name and this file of the program as its source.
 -}
 moduleManifest :: Workspace -> SessionFile -> Program -> Text -> FilePath -> [MutantRecord] -> [RejectedCandidate] -> IO ByteString
-moduleManifest = manifestFor IsolatedPlugin
+moduleManifest workspace session program moduleName file mutants rejected = moduleManifestSkipping workspace session program moduleName file mutants rejected []
+
+-- | 'moduleManifest' with these skipped regions.
+moduleManifestSkipping :: Workspace -> SessionFile -> Program -> Text -> FilePath -> [MutantRecord] -> [RejectedCandidate] -> [SkippedRegion] -> IO ByteString
+moduleManifestSkipping = manifestFor IsolatedPlugin
 
 -- | A second plugin can observe the rewritten program and precludes proof metadata.
 type Compilation :: Type
 data Compilation = IsolatedPlugin | WithObserver
 
-manifestFor :: Compilation -> Workspace -> SessionFile -> Program -> Text -> FilePath -> [MutantRecord] -> [RejectedCandidate] -> IO ByteString
-manifestFor compilation workspace session program moduleName file mutants rejected = do
+manifestFor :: Compilation -> Workspace -> SessionFile -> Program -> Text -> FilePath -> [MutantRecord] -> [RejectedCandidate] -> [SkippedRegion] -> IO ByteString
+manifestFor compilation workspace session program moduleName file mutants rejected skipped = do
     pairs <- case compilation of
         IsolatedPlugin -> traverse pair (expectedPairs (takeFileName (programDirectory program)) file)
         WithObserver -> pure []
@@ -146,7 +152,7 @@ manifestFor compilation workspace session program moduleName file mutants reject
         moduleName
         source
         (Text.pack file)
-        (withProofInputs Instrumentation{instrumentationMutants = mutants, instrumentationRejected = rejected, instrumentationSkippedRegions = []} (Map.fromListWith (<>) pairs))
+        (withProofInputs Instrumentation{instrumentationMutants = mutants, instrumentationRejected = rejected, instrumentationSkippedRegions = skipped} (Map.fromListWith (<>) pairs))
   where
     pair :: (Text, Text, Text, Text) -> IO (MutantId, [ProofInput])
     pair (left, right, before, after) = do
@@ -174,7 +180,7 @@ expectedModuleManifest :: Compilation -> Workspace -> SessionFile -> Program -> 
 expectedModuleManifest compilation workspace session program expected = do
     mutants <- traverse mutantRecord (expectedSites expected)
     rejected <- sequence (expectedRejected expected)
-    (moduleName,) <$> manifestFor compilation workspace session program (Text.pack moduleName) (expectedFile expected) mutants rejected
+    (moduleName,) <$> manifestFor compilation workspace session program (Text.pack moduleName) (expectedFile expected) mutants rejected []
   where
     moduleName :: String
     moduleName = dropExtension (expectedFile expected)

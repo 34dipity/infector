@@ -19,9 +19,10 @@ import Infector.Protocol.Manifest (
         ReplacementReadsDifferently,
         ReplacementShadowed,
         SpanTextMismatch,
-        TypeMismatch
+        TypeMismatch,
+        ValidationException
     ),
-    SkipReason (ArrowNotation, GeneratedCode, SpliceOutput, StaticForm, TemplateQuote),
+    SkipReason (ArrowNotation, GeneratedCode, SpliceOutput, StaticForm, TemplateQuote, UnexpandedDo),
     parseRejectionReason,
     parseSkipReason,
     renderRejectionReason,
@@ -85,6 +86,7 @@ spellingTests =
                     , (PartialOccurrence, "partial-occurrence")
                     , (ExpansionShapeUnrecognized, "expansion-shape-unrecognized")
                     , (PatternMatchCoverage, "pattern-match-coverage")
+                    , (ValidationException, "validation-exception")
                     ]
         , testCase "renders every skip reason as the code that manifests carry" $
             [(reason, renderSkipReason reason) | reason <- [minBound .. maxBound]]
@@ -93,5 +95,6 @@ spellingTests =
                     , (StaticForm, "static")
                     , (ArrowNotation, "arrow")
                     , (GeneratedCode, "generated")
+                    , (UnexpandedDo, "applicative-do")
                     ]
         ]

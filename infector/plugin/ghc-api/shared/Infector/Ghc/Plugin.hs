@@ -8,7 +8,7 @@ module Infector.Ghc.Plugin (
     mkModulePlugin,
 ) where
 
-import Control.Exception (SomeAsyncException, SomeException, bracketOnError, evaluate, fromException, throwIO, try, tryJust)
+import Control.Exception (SomeAsyncException, SomeException (SomeException), bracketOnError, displayException, evaluate, fromException, throwIO, try, tryJust)
 import Control.Monad (when, (<$!>))
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
@@ -17,8 +17,9 @@ import Data.ByteString qualified as ByteString
 import Data.Char (isAlphaNum)
 import Data.Containers.ListUtils (nubOrdOn)
 import Data.Data (Data, cast, gmapQ)
+import Data.Dynamic (fromDynamic, toDyn)
 import Data.Kind (Type)
-import Data.List (find, sort)
+import Data.List (find, isInfixOf, sort)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -27,6 +28,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient)
+import Data.Typeable (Proxy (Proxy), typeRep)
 
 import GHC.Builtin.Names (gHC_CLASSES, gHC_INTERNAL_BASE)
 import GHC.Core (CoreExpr)
@@ -44,7 +46,7 @@ import GHC.Driver.Config.Core.Lint (initLintConfig)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.DynFlags (DynFlags (pluginModNameOpts), getDynFlags, initSDocContext)
 import GHC.Driver.Env (HscEnv (hsc_dflags, hsc_plugins))
-import GHC.Driver.Plugins (CommandLineOption, ExternalPlugin (epModule, epPlugin), Plugin (driverPlugin, installCoreToDos, pluginRecompile, renamedResultAction, typeCheckResultAction), PluginRecompile (MaybeRecompile), PluginWithArgs (paArguments, paPlugin), Plugins (externalPlugins), defaultPlugin, keepRenamedSource, purePlugin)
+import GHC.Driver.Plugins (CommandLineOption, ExternalPlugin (epModule, epPlugin), Plugin (driverPlugin, installCoreToDos, pluginRecompile, renamedResultAction, spliceRunAction, typeCheckResultAction), PluginRecompile (MaybeRecompile), PluginWithArgs (paArguments, paPlugin), Plugins (externalPlugins), defaultPlugin, keepRenamedSource, purePlugin)
 import GHC.Driver.Session (GeneralFlag (Opt_Pp), gopt, xopt)
 import GHC.Hs (GhcRn, GhcTc, HsGroup, LHsBind, LHsExpr, LMatch)
 import GHC.Hs.Utils (CollectFlag (CollNoDictBinders), collectPatsBinders)
@@ -55,16 +57,16 @@ import GHC.LanguageExtensions (Extension (Cpp, LexicalNegation))
 import GHC.Parser.Annotation (getLocA)
 import GHC.Parser.Lexer (ParserOpts)
 import GHC.Tc.Errors.Types (TcRnMessage)
-import GHC.Tc.Types (TcGblEnv (tcg_binds, tcg_mod, tcg_rdr_env, tcg_rn_decls, tcg_tcs), TcM)
+import GHC.Tc.Types (TcGblEnv (tcg_binds, tcg_mod, tcg_rdr_env, tcg_rn_decls, tcg_tcs, tcg_th_state), TcM)
 import GHC.Tc.Types.TcRef (TcRef)
 import GHC.Tc.Utils.Env (tcLookupDataCon, tcLookupId)
-import GHC.Tc.Utils.Monad (addDependentFiles, getNamePprCtx, getTopEnv, newTcRef, readTcRef, tryTc, updTcRef, writeTcRef)
+import GHC.Tc.Utils.Monad (addDependentFiles, getGblEnv, getNamePprCtx, getTopEnv, newTcRef, readTcRef, tryTc, updTcRef, writeTcRef)
 import GHC.Types.Error (Messages, getErrorMessages)
 import GHC.Types.GREInfo (GREInfo)
 import GHC.Types.Name (Name, getOccName, isInternalName, isVarName, nameModule_maybe)
 import GHC.Types.Name.Occurrence (isDataOcc, mkVarOcc, occNameString)
 import GHC.Types.Name.Reader (FieldsOrSelectors (WantNormal), LookupGRE (LookupRdrName), RdrName (Qual), WhichGREs (RelevantGREs, SameNameSpace, includeFieldSelectors, lookupTyConsAsWell, lookupVariablesForFields), greName, greRdrNames, lookupGRE, lookupGRE_Name, mkRdrQual, mkRdrUnqual)
-import GHC.Types.SrcLoc (BufPos (bufPos), BufSpan (bufSpanEnd, bufSpanStart), GenLocated (L), RealSrcSpan, SrcSpan (RealSrcSpan), getLoc, srcSpanEndCol, srcSpanEndLine, srcSpanFile, srcSpanStartCol, srcSpanStartLine)
+import GHC.Types.SrcLoc (BufPos (bufPos), BufSpan (bufSpanEnd, bufSpanStart), GenLocated (L), RealSrcSpan, SrcSpan (RealSrcSpan), containsSpan, getLoc, mkRealSrcLoc, mkRealSrcSpan, realSrcSpanEnd, srcSpanEndCol, srcSpanEndLine, srcSpanFile, srcSpanStartCol, srcSpanStartLine)
 import GHC.Types.Var (Id, varName)
 import GHC.Unit.Module (ModuleName)
 import GHC.Unit.Module.Location (ml_hs_file)
@@ -130,12 +132,14 @@ import Infector.Ghc.WrittenName (opensLayout)
 import Infector.Protocol.BooleanProof (ProofInput (PeerProof), certifiesPair, certifiesPositions, encodeRuleScope, provesRegion)
 import Infector.Protocol.Digest (fingerprintDigest)
 import Infector.Protocol.Manifest (
-    Instrumentation (instrumentationMutants),
+    Instrumentation (instrumentationMutants, instrumentationSkippedRegions),
     ModuleOutcome (InternalError),
     MutantRecord (mutantOccurrences),
     PluginIdentity (pluginBuild),
     RejectedCandidate (RejectedCandidate),
-    RejectionReason (CoreLint, DesugarDiagnostic, OtherFile, PatternMatchCoverage, ReplacementNotInScope, ReplacementShadowed, SpanTextMismatch, TypeMismatch),
+    RejectionReason (CoreLint, DesugarDiagnostic, OtherFile, PatternMatchCoverage, ReplacementNotInScope, ReplacementShadowed, SpanTextMismatch, TypeMismatch, ValidationException),
+    SkipReason (SpliceOutput),
+    SkippedRegion (SkippedRegion),
     SourceFile (sourceFilePath),
     encodeManifest,
     mutantRecordId,
@@ -188,9 +192,34 @@ mkModulePlugin catalog identity =
         { driverPlugin = \options env -> pure (sessionRecompilation options env)
         , installCoreToDos = installMutationOffsets
         , renamedResultAction = keepRenamedSource
+        , spliceRunAction = const recordSpliceRun
         , typeCheckResultAction = \options summary env -> recordModule (catalog (tcg_tcs env)) identity options summary env
         , pluginRecompile = pure . MaybeRecompile . recompilationFingerprint identity
         }
+
+-- | The spans of the expressions that the module's splices and quasi-quotes ran so far.
+type SpliceRuns :: Type
+newtype SpliceRuns = SpliceRuns [RealSrcSpan]
+
+-- | Keeps the span of the expression that a splice runs, which GHC gives to every node of the splice's output, in the module's Template Haskell state.
+recordSpliceRun :: LHsExpr GhcTc -> TcM (LHsExpr GhcTc)
+recordSpliceRun expression = do
+    env <- getGblEnv
+    known <- spliceRuns env
+    updTcRef (tcg_th_state env) (Map.insert (typeRep (Proxy @SpliceRuns)) (toDyn (SpliceRuns ([site | RealSrcSpan site _ <- [getLocA expression]] <> known))))
+    pure expression
+
+spliceRuns :: TcGblEnv -> TcM [RealSrcSpan]
+spliceRuns env = do
+    state <- readTcRef (tcg_th_state env)
+    pure (maybe [] (\(SpliceRuns sites) -> sites) (fromDynamic =<< Map.lookup (typeRep (Proxy @SpliceRuns)) state))
+
+-- | Whether the span lies in the expression that one of these splices ran, widened to the left by the columns of a typed splice's dollar signs, where its outermost node starts.
+spliceOutput :: Int -> [RealSrcSpan] -> SrcSpan -> Bool
+spliceOutput margin runs (RealSrcSpan site _) = any ((`containsSpan` site) . widened) runs
+  where
+    widened run = mkRealSrcSpan (mkRealSrcLoc (srcSpanFile run) (srcSpanStartLine run) (max 1 (srcSpanStartCol run - margin))) (realSrcSpanEnd run)
+spliceOutput _ _ _ = False
 
 -- | GHC checks external plugin arguments separately from the module options cleared by @-fclear-plugins@.
 sessionRecompilation :: [CommandLineOption] -> HscEnv -> HscEnv
@@ -259,6 +288,7 @@ inspect catalog target summary env = do
     guardNames <- newTcRef Map.empty
     proofInputs <- newTcRef Map.empty
     pairInputs <- newTcRef Map.empty
+    unentered <- newTcRef []
     let byOriginal = foldr (\variant -> Map.insertWith (++) (resolvedOriginal variant) [variant]) Map.empty variants
         alternativeKey variant = (resolvedOperator variant, variantName (resolvedDecision variant), resolvedReplacement variant)
         inspection =
@@ -281,6 +311,7 @@ inspect catalog target summary env = do
         methods = foldMap (methodDeclarations context) (tcg_rn_decls env)
         patterns = foldMap renamedPatternBindings (tcg_rn_decls env)
     condition <- if any ((== "condition-negation") . catalogOperator) catalog then Just <$> conditionNames env else pure Nothing
+    runs <- spliceRuns env
     let operands = maybe (const Nothing) booleanOperands (tcg_rn_decls env)
         canProve = proofEnvironment (ms_hspp_opts summary) compiler env
         scalars = scalarEvidence (ms_hspp_opts summary) env
@@ -299,6 +330,9 @@ inspect catalog target summary env = do
                     writeTcRef proofInputs (Map.unionWith (<>) outside (Map.union parents children))
                     pure rewritten
             | otherwise = Nothing
+        region node
+            | spliceOutput 2 runs (getLocA node) = Just (const (pure node))
+            | otherwise = proofRegion Just node
         rewrite declaration =
             let bound = declarationSpellings patterns declaration
                 predicate = case condition of
@@ -310,7 +344,7 @@ inspect catalog target summary env = do
                             let pairs = conditionPairs scalars switches node result
                             updTcRef pairInputs (Map.unionWith (<>) (Map.fromListWith (<>) [(key, [term]) | (key, term) <- pairs]))
                         pure result
-             in rewriteOccurrences methods (Visitor (visitOccurrence inspection bound) (proofRegion Just) (proofRegion guardedTree) (maybe (const Nothing) (const operands) condition) predicate) declaration
+             in rewriteOccurrences methods (Visitor (visitOccurrence inspection bound) region (proofRegion guardedTree) (maybe (const Nothing) (const operands) condition) (\declarations coverage form node body -> if spliceOutput 0 runs (getLocA node) then pure body else predicate declarations coverage form node body) (\reason site -> updTcRef unentered ((reason, site) :))) declaration
     rewritten <- traverse rewrite (tcg_binds env)
     switched <- Map.toList . fmap fst <$> readTcRef guards
     result <-
@@ -320,7 +354,9 @@ inspect catalog target summary env = do
     decided <- reverse <$> readTcRef decisions
     evidence <- readTcRef proofInputs
     peers <- readTcRef pairInputs
-    let records = instrumentation decided
+    forms <- readTcRef unentered
+    skipped <- catMaybes <$> traverse (skippedRegion inspection) (nubOrdOn (first fromEnum) (map (SpliceOutput,) runs <> [(reason, site) | (reason, RealSrcSpan site _) <- forms]))
+    let records = (instrumentation decided){instrumentationSkippedRegions = skipped}
         file = sourceFilePath (mutableSourceFile target)
         originalProofs
             | Map.null evidence = Map.empty
@@ -332,6 +368,14 @@ inspect catalog target summary env = do
     directives <- ignoreDirectives (\path line -> inOwnFile inspection (Text.unpack (sourceFileAt buffer path line))) summary buffer text (tcg_rn_decls env) file (instrumentationMutants records)
     manifest <- liftIO (evaluate (encodeManifest (mutableManifest target (withIgnoreDirectives directives (withProofInputs records proofs)))))
     pure (result, manifest)
+
+-- | The skipped region of a span that the plugin left for this reason, if the span stands in the module's own source file.
+skippedRegion :: Inspection -> (SkipReason, RealSrcSpan) -> TcM (Maybe SkippedRegion)
+skippedRegion inspection (reason, run) = do
+    let (file, a, b, c, d) = (Text.pack (unpackFS (srcSpanFile run)), srcSpanStartLine run, srcSpanStartCol run, srcSpanEndLine run, srcSpanEndCol run)
+    own <- inOwnFile inspection (Text.unpack (sourceFileAt (inspectionLexedSource inspection) file a))
+    site <- orAbsorb (first (UnrepresentableSpan file a b c d) (sourceSpan a b c d))
+    pure (if own then Just (SkippedRegion site reason) else Nothing)
 
 -- | What the visit of each use of an identifier needs and collects while the plugin inspects a module.
 type Inspection :: Type
@@ -442,16 +486,17 @@ visitPredicate inspection (ConditionNames operator negation identity spellings) 
         (record, result) <- case decision of
             Just rejection -> pure (rejection, rewritten)
             Nothing -> do
-                verified <- liftIO (tryJust synchronous (confirmsReplacement buffer (inspectionCompiler inspection) (inspectionFlags inspection) file source site original replacement))
+                verified <- liftIO (replayed (confirmsReplacement buffer (inspectionCompiler inspection) (inspectionFlags inspection) file source site original replacement))
                 case verified of
                     Right True -> do
                         rejection <- validateExpressions node (negateCondition negation node)
                         case rejection of
-                            Just reason -> pure (rejectedSwitch reason key, rewritten)
+                            Just (reason, detail) -> pure (refuse reason (Text.pack detail) (Just replacement), rewritten)
                             Nothing -> do
                                 guard <- guardOf inspection (mutantIdOf key)
                                 pure (Switch key declarations Nothing, switchCondition guard negation identity rewritten)
-                    _ -> pure (refuse SpanTextMismatch "preprocessed replacement" (Just replacement), rewritten)
+                    Right False -> pure (refuse SpanTextMismatch "preprocessed replacement" (Just replacement), rewritten)
+                    Left exception -> pure (refuse ValidationException (Text.pack (raised "preprocessing the replacement" exception)) (Just replacement), rewritten)
         updTcRef (inspectionDecisions inspection) (record :)
         pure result
     | otherwise = pure rewritten
@@ -519,59 +564,82 @@ visitOccurrence inspection spellings occurrence
         (decision, alternative) <- case decided of
             Reject _ -> pure (decided, Nothing)
             Switch key _ _ -> do
-                verified <- liftIO (tryJust synchronous (confirmsReplacement (inspectionLexedSource inspection) (inspectionCompiler inspection) (inspectionFlags inspection) (candidateFile facts) (inspectionText inspection) (keySpan key) (keyOriginal key) (keyReplacement key)))
+                verified <- liftIO (replayed (confirmsReplacement (inspectionLexedSource inspection) (inspectionCompiler inspection) (inspectionFlags inspection) (candidateFile facts) (inspectionText inspection) (keySpan key) (keyOriginal key) (keyReplacement key)))
                 case verified of
                     Right True -> do
                         let name = resolvedReplacement resolved
                         replacement <- if isDataOcc (getOccName name) then dataConWorkId <$> tcLookupDataCon name else tcLookupId name
                         rejection <- validation replacement occurrence
                         case rejection of
-                            Just reason -> pure (rejectedSwitch reason key, Nothing)
+                            Just (reason, detail) -> pure (rejectedWith reason detail key, Nothing)
                             Nothing -> do
                                 guard <- guardOf inspection (mutantIdOf key)
                                 pure (decided, Just (guard, replacement))
-                    _ -> pure (Reject (RejectedCandidate (keyOperator key) (keyVariant key) (keySpan key) (keyOriginal key) (Just (keyReplacement key)) SpanTextMismatch (Text.pack "preprocessed replacement")), Nothing)
+                    Right False -> pure (rejectedWith SpanTextMismatch "preprocessed replacement" key, Nothing)
+                    Left exception -> pure (rejectedWith ValidationException (raised "preprocessing the replacement" exception) key, Nothing)
         updTcRef (inspectionDecisions inspection) (decision :)
         pure alternative
+
+    rejectedWith :: RejectionReason -> String -> MutantKey -> CandidateDecision
+    rejectedWith reason detail key = Reject (RejectedCandidate (keyOperator key) (keyVariant key) (keySpan key) (keyOriginal key) (Just (keyReplacement key)) reason (Text.pack detail))
 
     unrepresentable :: CandidateFacts -> SpanRejection -> InspectionFailure
     unrepresentable facts = UnrepresentableSpan (candidateFile facts) (candidateStartLine facts) (candidateStartColumn facts) (candidateEndLine facts) (candidateEndColumn facts)
 
+{- | Whether the replay of an edit through the module's preprocessors confirms the replacement, or the exception that the replay raised.
+A preprocessor that runs and exits with a failure refuses the edited source, so that replay doesn't confirm the replacement.
+GHC reports such an exit as a 'ProgramError' whose text gives the exit code.
+Every other exception stays an exception, such as the one of a preprocessor that doesn't start.
+-}
+replayed :: IO Bool -> IO (Either SomeException Bool)
+replayed replay = refusal <$> tryJust synchronous replay
+  where
+    refusal (Left exception) | Just (ProgramError text) <- fromException exception, "(Exit code: " `isInfixOf` text = Right False
+    refusal outcome = outcome
+
+-- | The detail of a candidate whose validation raised this exception in this step, which names the step and gives the exception's own text.
+raised :: String -> SomeException -> String
+raised step (SomeException exception) = step <> " raised an exception: " <> displayException exception
+
 {- | The reason why validation rejects the switch of the occurrence to this replacement, or nothing when the switch passes.
 The plugin desugars the original use and the replacement's use alone, each inside the occurrence's wrappers.
-A desugaring that fails, reports an error, or throws gives @desugar-diagnostic@.
+A desugaring that fails or reports an error gives @desugar-diagnostic@.
 When both succeed, Core Lint runs with the fragment's free variables in scope and without the check of fixed representation.
 It checks the replacement only when the original passes.
-A Lint that fails or throws gives @core-lint@, and two Core types that differ give @type-mismatch@.
+A Lint that fails gives @core-lint@, and two Core types that differ give @type-mismatch@.
 Validation catches the synchronous exceptions of its own steps, and an asynchronous exception passes through.
+A step that throws gives @validation-exception@ with a detail that names the step and gives the exception's text.
 -}
-validation :: Id -> Occurrence -> TcM (Maybe RejectionReason)
+validation :: Id -> Occurrence -> TcM (Maybe (RejectionReason, String))
 validation _ occurrence
-    | occurrencePatternInput occurrence && isDataOcc (getOccName (occurrenceName occurrence)) = pure (Just PatternMatchCoverage)
+    | occurrencePatternInput occurrence && isDataOcc (getOccName (occurrenceName occurrence)) = pure (Just (PatternMatchCoverage, ""))
 validation replacement occurrence = validateExpressions (occurrenceNode occurrence) (L (getLoc (occurrenceNode occurrence)) (replacementUse replacement occurrence))
 
-validateExpressions :: LHsExpr GhcTc -> LHsExpr GhcTc -> TcM (Maybe RejectionReason)
+validateExpressions :: LHsExpr GhcTc -> LHsExpr GhcTc -> TcM (Maybe (RejectionReason, String))
 validateExpressions originalNode replacementNode = do
-    original <- desugared originalNode
-    patched <- desugared replacementNode
+    original <- desugared "desugaring the original" originalNode
+    patched <- desugared "desugaring the replacement" replacementNode
     flags <- getDynFlags
-    case (original, patched) of
-        (Just originalCore, Just patchedCore) -> do
+    case (,) <$> original <*> patched of
+        Right (originalCore, patchedCore) -> do
             linted <- liftIO (tryJust synchronous (evaluate (all (passesLint flags) [originalCore, patchedCore])))
             compared <- liftIO (tryJust synchronous (evaluate (exprType originalCore `eqType` exprType patchedCore)))
             pure $ case (linted, compared) of
+                (Left exception, _) -> Just (ValidationException, raised "linting the Core" exception)
+                (Right False, _) -> Just (CoreLint, "")
+                (Right True, Left exception) -> Just (ValidationException, raised "comparing the Core types" exception)
+                (Right True, Right False) -> Just (TypeMismatch, "")
                 (Right True, Right True) -> Nothing
-                (Right True, _) -> Just TypeMismatch
-                _ -> Just CoreLint
-        _ -> pure (Just DesugarDiagnostic)
+        Left rejection -> pure (Just rejection)
   where
-    desugared :: LHsExpr GhcTc -> TcM (Maybe CoreExpr)
-    desugared expression = do
+    desugared :: String -> LHsExpr GhcTc -> TcM (Either (RejectionReason, String) CoreExpr)
+    desugared step expression = do
         environment <- getEnv
         attempt <- liftIO (tryJust synchronous (runIOEnv environment (initDsTc (dsLExpr expression))))
         pure $ case attempt of
-            Right (messages, Just core) | null (getErrorMessages messages) -> Just core
-            _ -> Nothing
+            Right (messages, Just core) | null (getErrorMessages messages) -> Right core
+            Right _ -> Left (DesugarDiagnostic, "")
+            Left exception -> Left (ValidationException, raised step exception)
 
     passesLint :: DynFlags -> CoreExpr -> Bool
     passesLint flags core = isNothing (lintExpr (lintConfig flags core) core)
