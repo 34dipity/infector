@@ -10,7 +10,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: full-verification-${{ github.ref }}
+  group: full-verification-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -64,7 +64,8 @@ jobs:
           RESULT: ${{ needs.verify.result }}
           TITLE: The weekly full verification didn't pass
         run: |
-          number=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
+          number=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number,title \
+            --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
           if [ -n "$number" ]; then
             gh issue comment "$number" --body "A further scheduled run ended with the result $RESULT: $RUN_URL"
           else
