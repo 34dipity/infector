@@ -124,7 +124,7 @@ import GHC.Types.Var (Id, varName)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
     StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, OpaqueStatement, ParallelStatement, TransformStatement),
-    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
+    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
  )
 import Infector.Ghc.MethodDeclarations (MethodDeclarations, methodParent)
 import Infector.Ghc.Syntax (mkFixity, multiWayIf, parallelStatement, renamedForm, rewriteGuardedAlternatives, statementForm, typedForm, wrapExpression, writtenName)
@@ -386,6 +386,7 @@ expressionBody visit context node@(L location body) = case typedForm body of
         fromWritten written = enterExpansion (writtenUses written visit) context
         enterExpansion action inner = rebuilt ((\(L _ rewritten) -> XExpr (ExpandedThingTc original rewritten)) <$!> expression action inner (L location expanded))
     ConstructorUse{} -> visitIdentifierOr skip
+    Enclosing inner enclose -> rebuilt (enclose <$!> expression visit context inner)
   where
     skip :: TcM (LHsExpr GhcTc)
     skip = pure node
@@ -610,6 +611,7 @@ usedIdentifier node@(L location body) = case typedForm body of
     List{} -> Nothing
     Signature{} -> Nothing
     Sequence{} -> Nothing
+    Enclosing{} -> Nothing
   where
     applied outer inner = do
         (site, nested, identifier) <- usedIdentifier inner

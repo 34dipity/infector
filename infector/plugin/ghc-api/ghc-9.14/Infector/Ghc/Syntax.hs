@@ -100,7 +100,7 @@ import GHC.Unit.Types (Module)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
     StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, OpaqueStatement, ParallelStatement, TransformStatement),
-    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
+    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
  )
 import Language.Haskell.Syntax.Extension (XMultiIf, XParStmt, dataConCantHappen)
 
@@ -115,7 +115,7 @@ typedForm expression = case expression of
     HsApp extension applied argument -> Application extension applied argument
     HsAppType argument applied syntax -> TypeApplication argument applied syntax
     OpApp impossible _ _ _ -> dataConCantHappen impossible
-    NegApp{} -> Inert
+    NegApp extension inner negation -> Enclosing inner (\rewritten -> NegApp extension rewritten negation)
     HsPar extension inner -> Parenthesized extension inner
     SectionL impossible _ _ -> dataConCantHappen impossible
     SectionR impossible _ _ -> dataConCantHappen impossible
@@ -139,7 +139,7 @@ typedForm expression = case expression of
     HsUntypedSplice impossible _ -> dataConCantHappen impossible
     HsProc{} -> Inert
     HsStatic{} -> Inert
-    HsPragE{} -> Inert
+    HsPragE extension pragma inner -> Enclosing inner (HsPragE extension pragma)
     HsEmbTy impossible _ -> dataConCantHappen impossible
     HsHole{} -> Inert
     HsForAll impossible _ _ -> dataConCantHappen impossible

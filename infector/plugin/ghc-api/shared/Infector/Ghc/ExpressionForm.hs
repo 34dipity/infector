@@ -88,6 +88,8 @@ data TypedForm
     | -- | The expansion of a renamed form that the type checker replaced.
       Expansion HsThingRn (HsExpr GhcTc)
     | ConstructorUse ConLike [TcTyVar] [Scaled TcType]
+    | -- | A form around one expression, such as a negation or a pragma, with the form around a replacement of that expression.
+      Enclosing (LHsExpr GhcTc) (LHsExpr GhcTc -> HsExpr GhcTc)
 
 -- | A renamed infix form with its operator and operands, or any other renamed expression, since the traversal enters only the expansions of infix forms.
 type RenamedForm :: Type
