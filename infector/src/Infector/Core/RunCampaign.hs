@@ -191,6 +191,8 @@ A signal that interrupts a run of a mutant ends the phase, and the journal and t
 The program then writes each requested format, where the runs, the journal's records, the proofs, and the reach decide the statuses, and every other selected mutant is @pending@.
 It ends with the signal, the counts of the statuses, and the number of mutants to measure.
 The program resolves relative report paths from the project root.
+It asks for the canonical path of each report destination before any other step of the campaign.
+A destination whose directory doesn't exist thus ends the run before the workspace, the plugin, and Cabal.
 When both formats resolve to the same output file, it reports a usage error before running Cabal.
 A campaign failure at any step ends the program with that failure.
 The program writes to every target, also after a write that failed, so each target that can take the report gets it.
@@ -224,7 +226,7 @@ runWithOptions settings wrapper separator options = do
         native = [path | JsonReport path <- outputs]
         stryker = [path | StrykerReport path <- outputs]
         destinations = fmap Set.fromList . traverse (\path -> request (ResolveReportDestination path id))
-    conflict <- if null native || null stryker then pure Nothing else Set.lookupMin <$> (Set.intersection <$> destinations native <*> destinations stryker)
+    conflict <- Set.lookupMin <$> (Set.intersection <$> destinations native <*> destinations stryker)
     case conflict of
         Just path -> pure (UsageFailed (ConflictingReportDestination path), Map.empty)
         Nothing -> do

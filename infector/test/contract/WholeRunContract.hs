@@ -71,7 +71,7 @@ import Foreign.Marshal.Alloc (allocaBytes)
 import GHC.IO.Exception (IOException (ioe_errno))
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed))
-import Infector.Core.CampaignProgram (Step (MakeDirectories), abortLine)
+import Infector.Core.CampaignProgram (Step (MakeDirectories, ResolveReportDestination), abortLine)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (NoCommand, UnknownCommand), replayCommand)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (ComposedOf, Removed, SetTo), composition)
 import Infector.Core.ExitStatus (ExitStatus)
@@ -148,6 +148,7 @@ wholeRunTests infector =
             , testCase "ends a cabal that died of a signal with the status 5" (cabalEnds infector "kill" (ExitFailure 5) (CabalKilledBy 9))
             , testCase "ends a failure marker beside cabal's status 0 with the status 5" (failureMarker infector)
             , testCase "ends a run without cabal on the search path with the status 5" (cabalMissing infector)
+            , testCase "ends a report destination in a missing directory with the status 5 before the workspace exists" (missingReportDirectory infector)
             , testCase "ends a failed baseline with the status 3, naming its output files, which hold the suite's output" (failedBaseline infector)
             , testCase "counts a suite that died of a signal in a witnessed mutant's run as killing the mutant" (killedBySignal infector)
             , testCase "ends a run whose dist-infector is a regular file with the fixed line of the workspace's directories and the status 5" (workspaceOnFile infector)
@@ -833,6 +834,19 @@ cabalMissing infector = withProject $ \project -> do
     run <- runScenario infector project scenario{scenarioEnvironment = [("PATH", empty), ("HOME", "/work/home")]}
     endsWith (ExitFailure 5) run
     (runStandardError run, runStandardOutput run) @?= (failureBytes CabalDidNotStart, "")
+
+{- | The standard scenario with a relative report destination whose directory doesn't exist.
+The run ends with the destination's fixed line before it makes the workspace, so it starts no cabal and provisions no plugin.
+-}
+missingReportDirectory :: FilePath -> Assertion
+missingReportDirectory infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let arguments = take 5 (campaignArguments project) <> ["--report", "json=missing/report.json"]
+        line = abortLine (ResolveReportDestination (projectDirectory project </> "missing/report.json") id)
+    run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    workspace <- doesPathExist (projectDirectory project </> "dist-infector")
+    (runExitCode run, runStandardError run, runStandardOutput run, workspace) @?= (ExitFailure 5, standardErrorBytes [line], "", False)
 
 {- | The standard scenario with a standard error that no line can reach, since it's a pipe without a reader.
 Every line of infector fails to arrive, and the campaign still ends with its report and its status.
