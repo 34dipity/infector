@@ -154,6 +154,7 @@ wholeRunTests infector =
             , testCase "relays the end of the standard error of a failed build of the bundled plugin before the provision's line" (failedPluginBuild infector)
             , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
             , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
+            , testCase "relays the standard error of a failed ghc --info and of a failed ghc-pkg before the line of the registration" (failedRegistrationHelpers infector)
             , testCase "ends a failed baseline with the status 3, naming its output files, which hold the suite's output" (failedBaseline infector)
             , testCase "counts a suite that died of a signal in a witnessed mutant's run as killing the mutant" (killedBySignal infector)
             , testCase "ends a run whose dist-infector is a regular file with the fixed line of the workspace's directories and the status 5" (workspaceOnFile infector)
@@ -942,6 +943,24 @@ failedGitDiff infector = withProject $ \project -> do
     run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
     (runStandardError run, runExitCode run)
         @?= ("infector: checking the build's mutants\nfatal: the diff stand-in read no object\n" <> standardErrorBytes [abortLine (ReadChangedLines (projectDirectory project) (GitCommit standInCommit) [] id)], ExitFailure 5)
+
+{- | The standard scenario with a compiler that fails, and then with a @ghc-pkg@ that fails, each after a line on standard error.
+Each line reaches the user before the line of the plugin's registration that the failure leads to.
+-}
+failedRegistrationHelpers :: FilePath -> Assertion
+failedRegistrationHelpers infector = do
+    let failures :: [(FilePath, String, Text)]
+        failures = [("ghc", "ghc: the info stand-in failed", "the selected GHC did not report its library directory and version"), ("ghc-pkg", "ghc-pkg: the describe stand-in failed", "cannot read the registration for unit infector-plugin-0-inplace")]
+    ends <- traverse (\(tool, line, _) -> withProject (endWithFailing tool line)) failures
+    ends @?= [(Char8.pack line <> "\n" <> failureBytes (PluginProvisionFailed reason), ExitFailure 4) | (_, line, reason) <- failures]
+  where
+    endWithFailing :: FilePath -> String -> Project -> IO (ByteString, ExitCode)
+    endWithFailing tool line project = do
+        (scenario, _) <- standardScenario project
+        _ <- prepare infector project scenario
+        writeScript (projectBin project </> tool) ["printf '%s\\n' " <> quoted line <> " >&2", "exit 1"]
+        run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+        pure (runStandardError run, runExitCode run)
 
 {- | Puts a Git stand-in on the search path, which names one commit for any revision and no untracked file.
 This shell command answers its @diff@ command.

@@ -16,7 +16,7 @@ import Distribution.Pretty (prettyShow)
 import Distribution.Types.UnitId (unUnitId)
 import Distribution.Types.Version (Version)
 import GHC.IO.Handle.Lock (LockMode (ExclusiveLock), hTryLock)
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, capturedText, diagnosedText, retryUntil)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, diagnosedText, retryUntil)
 import Infector.BundledPlugin (bundledPluginBuild, pluginSources)
 import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan)
 import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
@@ -34,10 +34,12 @@ import System.Posix.Temp (mkdtemp)
 import System.Process (CreateProcess (cwd, new_session), proc)
 import Text.Read (readMaybe)
 
--- | Locate the shared object of the exact registered unit, expanding any package database variables.
+{- | Locate the shared object of the exact registered unit, expanding any package database variables.
+The end of the standard error of a compiler or a @ghc-pkg@ that failed reaches the user, as 'diagnosedText' says.
+-}
 registeredPluginLibrary :: Supervisor -> FilePath -> FilePath -> PluginLocation -> IO (Either Text FilePath)
 registeredPluginLibrary supervisor root compiler (PluginLocation database (UnitId unit)) = do
-    (status, output) <- capturedText supervisor KilledAtOnce (proc compiler ["--info"]){cwd = Just root}
+    (status, output) <- diagnosedText supervisor KilledAtOnce (proc compiler ["--info"]){cwd = Just root}
     case (status, readMaybe @[(String, String)] output) of
         (ExitSuccess, Just settings)
             | Just libDir <- lookup "LibDir" settings
@@ -51,7 +53,7 @@ registeredPluginLibrary supervisor root compiler (PluginLocation database (UnitI
         let packageTool = case tools of
                 tool : _ -> tool
                 [] -> "ghc-pkg"
-        (status, output) <- capturedText supervisor KilledAtOnce (proc packageTool ["--no-user-package-db", "--package-db=" <> database, "--ipid", "--expand-pkgroot", "describe", Text.unpack unit]){cwd = Just root}
+        (status, output) <- diagnosedText supervisor KilledAtOnce (proc packageTool ["--no-user-package-db", "--package-db=" <> database, "--ipid", "--expand-pkgroot", "describe", Text.unpack unit]){cwd = Just root}
         case (status, parseInstalledPackageInfo (encodeUtf8 (Text.pack output))) of
             (ExitSuccess, Right (_, info)) | unUnitId (installedUnitId info) == Text.unpack unit -> do
                 let extension :: String
