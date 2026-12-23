@@ -144,6 +144,7 @@ wholeRunTests infector =
         , testCase "ends a campaign with its report and its status also when its standard error can't be written" (closedStandardError infector)
         , testCase "names the build of the bundled plugin on standard error before the build starts, which waits until the test has read the line" (pluginBuildLine infector)
         , testCase "selects mutants by a diff with a byte beyond ASCII under LANG=C and completes the campaign" (nonAsciiDiff infector)
+        , testCase "writes nothing of the standard error of cabal path, git, ghc --info, and ghc-pkg when each ends with 0" (quietHelpers infector)
         , testGroup
             "failures"
             [ testCase "ends a build that failed with the status 4" (cabalEnds infector "1" (ExitFailure 4) (BuildFailedWithStatus 1))
@@ -931,6 +932,28 @@ nonAsciiDiff infector = withProject $ \project -> do
     gitStandIn project "printf '@@ -1,0 +1,100 @@\\n+title = \"\\303\\211lan \\351\"\\n'"
     run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
     (runExitCode run, take 1 (reverse (Char8.lines (runStandardError run)))) @?= (ExitFailure 1, [encodeUtf8 (summaryLine (summarize [status | (_, status, _) <- statuses]))])
+
+{- | The standard scenario with @--since@, where each helper notes its start, writes a line on standard error, and then ends with 0 as its stand-in does.
+Cabal does so for its @path@ command alone, since the user gets the standard error of cabal's test command.
+None of those lines reaches the user, and the campaign ends with the standard scenario's counts.
+-}
+quietHelpers :: FilePath -> Assertion
+quietHelpers infector = withProject $ \project -> do
+    (scenario, statuses) <- standardScenario project
+    _ <- prepare infector project scenario
+    gitStandIn project "printf '@@ -1,0 +1,100 @@\\n'"
+    let started = projectExpect project </> "helpers-started"
+        withNoise :: (String, String) -> IO ()
+        withNoise (tool, condition) = do
+            let quiet = projectBin project </> "quiet-" <> tool
+            renameFile (projectBin project </> tool) quiet
+            writeScript (projectBin project </> tool) ["if " <> condition <> "; then", "  printf '%s\\n' " <> quoted tool <> " >> " <> quoted started, "  printf 'noise of a helper that ends with 0\\n' >&2", "fi", "exec " <> quoted quiet <> " \"$@\""]
+    traverse_ withNoise [("cabal", "[ \"$1\" = path ]"), ("git", "true"), ("ghc", "[ \"$1\" = --info ]"), ("ghc-pkg", "true")]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
+    helpers <- Set.fromList . lines <$> readFile started
+    let written = Char8.lines (runStandardError run)
+    (runExitCode run, helpers, filter ("noise" `ByteString.isInfixOf`) written, take 1 (reverse written))
+        @?= (ExitFailure 1, Set.fromList ["cabal", "git", "ghc", "ghc-pkg"], [], [encodeUtf8 (summaryLine (summarize [status | (_, status, _) <- statuses]))])
 
 {- | The standard scenario with @--since@, whose Git stand-in fails its @diff@ command after a line on standard error.
 That line reaches the user just before the fixed line of the request for the changes.
