@@ -71,7 +71,7 @@ import Foreign.Marshal.Alloc (allocaBytes)
 import GHC.IO.Exception (IOException (ioe_errno))
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed, PluginProvisionFailed))
-import Infector.Core.CampaignProgram (Step (MakeDirectories, ReadProjectCompiler, ResolveReportDestination), abortLine)
+import Infector.Core.CampaignProgram (GitCommit (GitCommit), Step (MakeDirectories, ReadChangedLines, ReadProjectCompiler, ResolveReportDestination), abortLine)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (NoCommand, UnknownCommand), replayCommand)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (ComposedOf, Removed, SetTo), composition)
 import Infector.Core.ExitStatus (ExitStatus)
@@ -153,6 +153,7 @@ wholeRunTests infector =
             , testCase "ends a report destination in a missing directory with the status 5 before the workspace exists" (missingReportDirectory infector)
             , testCase "relays the end of the standard error of a failed build of the bundled plugin before the provision's line" (failedPluginBuild infector)
             , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
+            , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
             , testCase "ends a failed baseline with the status 3, naming its output files, which hold the suite's output" (failedBaseline infector)
             , testCase "counts a suite that died of a signal in a witnessed mutant's run as killing the mutant" (killedBySignal infector)
             , testCase "ends a run whose dist-infector is a regular file with the fixed line of the workspace's directories and the status 5" (workspaceOnFile infector)
@@ -926,9 +927,31 @@ nonAsciiDiff infector = withProject $ \project -> do
     (plain, statuses) <- standardScenario project
     let scenario = plain{scenarioEnvironment = ("LANG", "C") : scenarioEnvironment plain}
     _ <- prepare infector project scenario
-    writeScript (projectBin project </> "git") ["[ \"$1\" = --literal-pathspecs ] || exit 1", "case \"$2\" in", "  rev-parse) printf '%s\\n' 0123456789abcdef0123456789abcdef01234567 ;;", "  ls-files) ;;", "  diff) printf '@@ -1,0 +1,100 @@\\n+title = \"\\303\\211lan \\351\"\\n' ;;", "  *) exit 1 ;;", "esac"]
+    gitStandIn project "printf '@@ -1,0 +1,100 @@\\n+title = \"\\303\\211lan \\351\"\\n'"
     run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
     (runExitCode run, take 1 (reverse (Char8.lines (runStandardError run)))) @?= (ExitFailure 1, [encodeUtf8 (summaryLine (summarize [status | (_, status, _) <- statuses]))])
+
+{- | The standard scenario with @--since@, whose Git stand-in fails its @diff@ command after a line on standard error.
+That line reaches the user just before the fixed line of the request for the changes.
+-}
+failedGitDiff :: FilePath -> Assertion
+failedGitDiff infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    gitStandIn project "printf 'fatal: the diff stand-in read no object\\n' >&2; exit 128"
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
+    (runStandardError run, runExitCode run)
+        @?= ("infector: checking the build's mutants\nfatal: the diff stand-in read no object\n" <> standardErrorBytes [abortLine (ReadChangedLines (projectDirectory project) (GitCommit standInCommit) [] id)], ExitFailure 5)
+
+{- | Puts a Git stand-in on the search path, which names one commit for any revision and no untracked file.
+This shell command answers its @diff@ command.
+-}
+gitStandIn :: Project -> String -> IO ()
+gitStandIn project diff = writeScript (projectBin project </> "git") ["[ \"$1\" = --literal-pathspecs ] || exit 1", "case \"$2\" in", "  rev-parse) printf '%s\\n' " <> standInCommit <> " ;;", "  ls-files) ;;", "  diff) " <> diff <> " ;;", "  *) exit 1 ;;", "esac"]
+
+-- | The commit that the Git stand-in names.
+standInCommit :: String
+standInCommit = "0123456789abcdef0123456789abcdef01234567"
 
 {- | A campaign without an explicit plugin, whose stand-in for the plugin's build fails after 100 lines of 64 bytes on standard error and a line on standard output.
 The last 4096 bytes of that standard error reach the user, the last 64 lines, between the line that names the build and the provision's line.
