@@ -38,10 +38,11 @@ booleanProofTests = testGroup "Boolean proofs" (jointTest : referenceTest : audi
 
 {- | The proof check on a copy of the proof sources, with stand-ins for the container and the formatter.
 The container's stand-in prints one closed context for each of the 24 audit commands, as Rocq does for the shipped sources.
-The check accepts the shipped sources and refuses a copy whose extraction file audits one theorem twice in place of another.
+The check accepts the shipped sources.
+It refuses a copy whose extraction file audits one theorem twice in place of another, leaves one theorem out, or audits one theorem twice.
 -}
 auditTest :: TestTree
-auditTest = testCase "refuses proof sources that audit one theorem in place of another" . withWorkspace $ \workspace -> do
+auditTest = testCase "refuses proof sources that swap, drop, or repeat an audited theorem" . withWorkspace $ \workspace -> do
     let root = workspaceRoot workspace
         tools = root </> "tools"
         extraction = root </> "proof" </> "Extract.v"
@@ -58,10 +59,11 @@ auditTest = testCase "refuses proof sources that audit one theorem in place of a
         check = do
             (code, _, _) <- readCreateProcessWithExitCode (proc "runghc" [script, "--write"]){cwd = Just root, env = Just (("PATH", path) : filter ((/= "PATH") . fst) environment)} ""
             pure code
-    shipped <- check
-    TextIO.writeFile extraction . Text.replace "Print Assumptions equivalent_sound." "Print Assumptions normal_correct." =<< TextIO.readFile extraction
-    swapped <- check
-    (shipped, swapped) @?= (ExitSuccess, ExitFailure 1)
+    shipped <- TextIO.readFile extraction
+    let auditing commands = Text.replace "Print Assumptions equivalent_sound.\n" commands shipped
+        copies = [shipped, auditing "Print Assumptions normal_correct.\n", auditing "", auditing (Text.replicate 2 "Print Assumptions equivalent_sound.\n")]
+    codes <- forM copies $ \copy -> TextIO.writeFile extraction copy *> check
+    codes @?= [ExitSuccess, ExitFailure 1, ExitFailure 1, ExitFailure 1]
 
 -- | The reference evaluator on two pairs: a law that keeps the order of the demands, and a swap of operands that changes which failure comes first.
 referenceTest :: TestTree
