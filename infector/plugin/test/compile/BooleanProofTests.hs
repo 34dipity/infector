@@ -23,7 +23,7 @@ import Infector.Ghc.BooleanRegion (booleanRegion, regionInputs)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
 import Infector.Protocol.MutantIdentity (parseMutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
-import System.Directory (copyFile, createDirectoryIfMissing, getPermissions, listDirectory, makeAbsolute, setOwnerExecutable, setPermissions)
+import System.Directory (copyFile, createDirectoryIfMissing, doesFileExist, getPermissions, listDirectory, makeAbsolute, setOwnerExecutable, setPermissions)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
@@ -33,8 +33,17 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
 
-booleanProofTests :: TestTree
-booleanProofTests = testGroup "Boolean proofs" (jointTest : referenceTest : auditTest : testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : map directTest ["-O0", "-O1"])
+{- | The tests of the Boolean proofs.
+The test of the proof check reads the repository's proof sources, which a copy of the packages alone lacks, so the group holds that test only beside those sources.
+-}
+booleanProofTests :: IO TestTree
+booleanProofTests = do
+    audited <- doesFileExist (proofSources </> "Check.hs")
+    pure (testGroup "Boolean proofs" (jointTest : referenceTest : [auditTest | audited] <> (testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : map directTest ["-O0", "-O1"])))
+
+-- | The repository's proof sources, which stand beside the packages.
+proofSources :: FilePath
+proofSources = ".." </> ".." </> "proof"
 
 {- | The proof check on a copy of the proof sources, with stand-ins for the container and the formatter.
 The container's stand-in prints one closed context for each of the 24 audit commands, as Rocq does for the shipped sources.
@@ -46,10 +55,10 @@ auditTest = testCase "refuses proof sources that swap, drop, or repeat an audite
     let root = workspaceRoot workspace
         tools = root </> "tools"
         extraction = root </> "proof" </> "Extract.v"
-    script <- makeAbsolute (".." </> ".." </> "proof" </> "Check.hs")
+    script <- makeAbsolute (proofSources </> "Check.hs")
     traverse_ (createDirectoryIfMissing True) [tools, root </> "proof", root </> "infector" </> "plugin" </> "protocol" </> "Infector" </> "Protocol"]
-    sources <- filter (".v" `isSuffixOf`) <$> listDirectory (".." </> ".." </> "proof")
-    for_ sources $ \source -> copyFile (".." </> ".." </> "proof" </> source) (root </> "proof" </> source)
+    sources <- filter (".v" `isSuffixOf`) <$> listDirectory proofSources
+    for_ sources $ \source -> copyFile (proofSources </> source) (root </> "proof" </> source)
     writeFile (root </> "audit") (unlines (replicate 24 "Closed under the global context" <> ["* Axioms: <none>", "module BooleanKernel where", "kernel = ()"]))
     for_ [("docker", "cat " <> (root </> "audit")), ("fourmolu", "cat")] $ \(tool, command) -> do
         writeFile (tools </> tool) ("#!/bin/sh\n" <> command <> "\n")

@@ -36,6 +36,7 @@ import ValidationExceptionTests (validationExceptionTests)
 main :: IO ()
 main = do
     harness <- newHarness
+    booleanProofs <- booleanProofTests
     defaultMain . adjustOption fixedSeed $
         testGroup
             "infector-plugin compile"
@@ -43,7 +44,7 @@ main = do
             , observationTests harness
             , baselineTests harness
             , coverageTests harness
-            , booleanProofTests
+            , booleanProofs
             , booleanRegionTests harness
             , manifestTests harness
             , moduleIdentityTests harness
