@@ -24,7 +24,7 @@ import Infector.Core.ExitStatus (ExitStatus (Interrupted))
 import Infector.Core.Interruption (InterruptingSignal (Interrupt))
 import Infector.Core.Report (
     BaselineStatus (BaselinePassed),
-    CampaignProgress (BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, RunningBaselines, StaleDirective, SuitesChanged),
+    CampaignProgress (BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, StaleDirective, SuitesChanged),
     Report (Report, reportFiles, reportSuites),
     ReportAnnotations (ReportAnnotations),
     ReportedMutant (ReportedMutant),
@@ -259,7 +259,8 @@ progressTests =
             identifier <- valid (parseMutantId "06096444d52ded14")
             map
                 progressLine
-                [ CheckingMutants
+                [ ProvisioningPlugin
+                , CheckingMutants
                 , RunningBaselines 4
                 , RunningBaselines 1
                 , BaselineMeasured "parsec:test:parsec-issue127" 100000000 5000000
@@ -272,7 +273,8 @@ progressTests =
                 , MutantMeasured 45 45 NotActivated path site identifier 15100000000
                 , MutantMeasured 1 1 Duplicate path site identifier 0
                 ]
-                @?= [ "infector: checking the build's mutants"
+                @?= [ "infector: building the bundled plugin, or reusing its cached build"
+                    , "infector: checking the build's mutants"
                     , "infector: running 4 suites twice without a mutation"
                     , "infector: running 1 suite twice without a mutation"
                     , "infector: baseline parsec:test:parsec-issue127 0.1 s, deadline 5.0 s"
