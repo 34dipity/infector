@@ -22,6 +22,9 @@ selectionTests =
         , testCase "fails such a run before tasty's own reporter passes it" $ do
             refused <- sequenceA (tryIngredients selectionIngredients (selecting "/a name that no test carries/") selected)
             refused @?= Just False
+        , testCase "fails a run in which one alternative of the pattern matches no test" $ do
+            refused <- sequenceA (tryIngredients [refuseEmptySelection] (selecting "/carried/ || /a name that no test carries/") selected)
+            refused @?= Just False
         ]
   where
     selected :: TestTree

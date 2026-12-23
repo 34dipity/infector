@@ -1,10 +1,14 @@
 -- | The entry point of a suite that fails a run whose pattern selects no test, which tasty's own reporter passes as a run of 0 tests.
 module Selection (runSelectedTests, selectionIngredients, refuseEmptySelection) where
 
+import Data.Foldable (traverse_)
 import System.IO (hPutStrLn, stderr)
 import Test.Tasty (TestTree, defaultIngredients, defaultMainWithIngredients)
 import Test.Tasty.Ingredients (Ingredient (TestManager))
-import Test.Tasty.Runners (testsNames)
+import Test.Tasty.Options (lookupOption, setOption)
+import Test.Tasty.Patterns.Printer (printAwkExpr)
+import Test.Tasty.Patterns.Types (Expr (Or))
+import Test.Tasty.Runners (TestPattern (TestPattern), testsNames)
 
 -- | Runs the tests that the command line selects, as tasty's own entry point does, and fails when it selects none.
 runSelectedTests :: TestTree -> IO ()
@@ -14,11 +18,21 @@ runSelectedTests = defaultMainWithIngredients selectionIngredients
 selectionIngredients :: [Ingredient]
 selectionIngredients = refuseEmptySelection : defaultIngredients
 
-{- | Takes the run when its pattern matches no test and fails it, and leaves every other run to the next ingredient.
-A task that selects one test by its name would otherwise pass after a change to that name.
+{- | Takes the run when an alternative of its pattern matches no test and fails it, and leaves every other run to the next ingredient.
+A task that selects tests by their names would otherwise pass after a change to one of those names.
+The alternatives are the operands of @||@ at the top of the pattern, so a task that names two tests fails when either name is gone.
 -}
 refuseEmptySelection :: Ingredient
 refuseEmptySelection = TestManager [] $ \options tree ->
-    if null (testsNames options tree)
-        then Just (False <$ hPutStrLn stderr "The pattern matches no test.")
-        else Nothing
+    let TestPattern chosen = lookupOption options
+        matchesNone alternative = null (testsNames (setOption (TestPattern alternative) options) tree)
+     in case filter matchesNone (maybe [Nothing] (map Just . alternatives) chosen) of
+            [] -> Nothing
+            unmatched -> Just (False <$ traverse_ (hPutStrLn stderr . refusal) unmatched)
+  where
+    alternatives :: Expr -> [Expr]
+    alternatives (Or left right) = alternatives left <> alternatives right
+    alternatives expression = [expression]
+
+    refusal :: Maybe Expr -> String
+    refusal = maybe "The suite holds no test." (\expression -> "The pattern " <> printAwkExpr expression <> " matches no test.")
