@@ -41,9 +41,10 @@ main = do
                 packages = options "--package-name="
                 outputs = options "--odir="
             interfaces <- case (packages, outputs) of
-                (["infector-plugin"], [output]) -> protocolInterface output "."
+                (["infector"], [output]) -> sublibraryInterface "internal" output "."
+                (["infector-plugin"], [output]) -> sublibraryInterface "protocol" output "."
                 (["infector-plugin:ghc-api"], [output]) -> do
-                    files <- protocolInterface (takeDirectory output) "../.."
+                    files <- sublibraryInterface "protocol" (takeDirectory output) "../.."
                     traverse (siblingInterface output) files
                 _ -> pure []
             resolved <- traverse (installedLinks (options "-B")) flags
@@ -54,8 +55,8 @@ main = do
                     hPutStr handle (escapeArgs (resolved <> map ("--read-interface=" <>) interfaces))
                     hClose handle
                     callProcess "haddock" ['@' : file]
-            when ("--html" `elem` flags && any (`elem` ["infector", "infector-plugin", "infector-plugin:ghc-api", "infector-plugin:protocol"]) packages) $
-                mapM_ repairDirectory outputs
+            when ("--html" `elem` flags && any (`elem` ["infector", "infector:internal", "infector-plugin", "infector-plugin:ghc-api", "infector-plugin:protocol"]) packages) $
+                mapM_ (repairDirectory (if any (elem ':') packages then "../" else "")) outputs
 
 siblingInterface :: FilePath -> FilePath -> IO String
 siblingInterface output interface = do
@@ -97,22 +98,23 @@ compilerReference interface relative = do
     reference package = "https://hackage.haskell.org/package/" <> Text.pack package <> "/docs"
 
 -- | Cabal writes sublibrary interfaces below the package HTML directory in both output layouts.
-protocolInterface :: FilePath -> FilePath -> IO [FilePath]
-protocolInterface packageDocs packageFromComponent = do
-    let relative = "protocol" </> "protocol.haddock"
+sublibraryInterface :: String -> FilePath -> FilePath -> IO [FilePath]
+sublibraryInterface name packageDocs packageFromComponent = do
+    let relative = name </> name <> ".haddock"
         componentRoot = takeDirectory (takeDirectory (takeDirectory packageDocs))
-        separate = componentRoot </> packageFromComponent </> "l/protocol/doc/html" </> takeFileName packageDocs
+        separate = componentRoot </> packageFromComponent </> "l" </> name </> "doc/html" </> takeFileName packageDocs
     take 1 <$> filterM doesFileExist [packageDocs </> relative, separate </> relative]
 
-repairDirectory :: FilePath -> IO ()
-repairDirectory root = do
+-- | Cabal copies a package's source listings beside the pages of its public library, and a sublibrary's pages lie one directory below those.
+repairDirectory :: Text -> FilePath -> IO ()
+repairDirectory packagePages root = do
     pages <- listDirectory root
     sources <- entries (root </> "src")
     origins <- entries ("docs" </> "source")
     let origin name
             | Text.unpack (Text.replace "." "-" name) <> ".html" `elem` pages = Nothing
             | Text.unpack name <> ".html" `elem` sources = Just ("src/" <> name <> ".html")
-            | Text.unpack name <> ".hs" `elem` origins = Just ("docs/source/" <> name <> ".hs")
+            | Text.unpack name <> ".hs" `elem` origins = Just (packagePages <> "docs/source/" <> name <> ".hs")
             | otherwise = Nothing
     forM_ (filter html pages) $ \page -> rewrite (root </> page) (repairApi origin)
     forM_ (filter html sources) $ \page -> rewrite (root </> "src" </> page) repairSource

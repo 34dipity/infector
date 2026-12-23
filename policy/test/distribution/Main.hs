@@ -268,27 +268,10 @@ checkHackageDocs sources scratch cliPackage pluginPackage = do
             shipped <- Bytes.readFile (sources </> package </> name)
             linked <- Bytes.readFile (scratch </> (package <> "-docs") </> name)
             assertEqual (package </> name) shipped linked
-    pageContains cliPackage "Infector-Core-BuildPlan.html" ">cache/plan.json</code>"
-    pageContains cliPackage "Infector-Protocol-Session.html" ">session-0123456789abcdef.txt</code>"
-    forM_
-        [ ("Infector-Protocol-Path.html", "../other/src/Foo.hs")
-        , ("Infector-Core-MutableSources.html", "./src/A.hs")
-        , ("Infector-Core-Workspace.html", "dist-infector/infector/sessions")
-        , ("Infector-Core-Workspace.html", "dist-infector/infector/runs")
-        ]
-        $ \(page, path) -> pageContains cliPackage page (">" <> path <> "</code>")
-    pageContains cliPackage "Infector-Core-CommandLine.html" "href=\"Infector-Protocol-MutantIdentity.html#t:MutantId\""
-    forM_
-        [ ("Digest", "t:DigestRejection")
-        , ("Json", "v:renderJson")
-        , ("Manifest", "t:Manifest")
-        , ("MutantIdentity", "t:MutantId")
-        , ("MutantIdentity", "v:parseMutantId")
-        , ("Path", "v:renderSourcePath")
-        , ("Session", "v:decodeSession")
-        , ("SourceText", "v:spanText")
-        ]
-        $ \(name, anchor) -> pageContains cliPackage ("Infector-Protocol-" <> name <> ".html") ("id=\"" <> anchor <> "\"")
+    forM_ ["t:RunOptions", "t:MutantId", "v:parseMutantId", "t:DigestRejection", "v:interpretProject", "v:runCampaignWithWrapper", "v:CampaignCompleted", "t:Summary"] $ \anchor ->
+        pageContains cliPackage "Infector.html" ("id=\"" <> anchor <> "\"")
+    pageContains cliPackage "Infector.html" "href=\"Infector.html#t:MutantId\""
+    pageContains cliPackage "Infector.html" "href=\"docs/source/Infector.Core.Result.hs\""
     forM_ ["pluginVersion", "pluginBuild", "renderDigest"] $ \accessor -> do
         pageContains pluginPackage "doc-index.html" ("href=\"Infector-Plugin.html#v:" <> accessor <> "\"")
         pageContains pluginPackage "Infector-Plugin.html" ("id=\"v:" <> accessor <> "\"")

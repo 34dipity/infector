@@ -42,7 +42,7 @@ import Infector.Policy.Suites (SuiteTarget (SuiteTarget), fastSuites, renderSuit
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, emptyPermissions, findExecutable, listDirectory, removeDirectoryRecursive, removeFile, setOwnerExecutable, setOwnerReadable, setPermissions)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (normalise, takeDirectory, (</>))
 import System.IO (IOMode (WriteMode), hClose, withBinaryFile)
 import System.Process (
     CreateProcess (cwd, env, std_err, std_in, std_out),
@@ -364,7 +364,68 @@ main =
                 , rejectsWith corePurity "suppressed-function-restriction" ["Greeting.hs", "putStrLn"]
                 , rejectsWith corePurity "parse-error" ["Total.hs", "Parse error"]
                 ]
+            , testGroup
+                "documentation driver"
+                [ testCase "gives Haddock the private library's interface below the directory of the public library's local reference" . withScratch $ \scratch -> do
+                    let output = scratch </> "reference" </> "infector"
+                    readsPrivateInterface scratch output (output </> "internal" </> "internal.haddock")
+                , testCase "gives Haddock the private library's interface in the build tree of the public library's Hackage archive" . withScratch $ \scratch -> do
+                    let package = scratch </> "build" </> "infector-1"
+                        output = package </> "doc" </> "html" </> "infector-1-docs"
+                    readsPrivateInterface scratch output (package </> "l" </> "internal" </> "doc" </> "html" </> "infector-1-docs" </> "internal" </> "internal.haddock")
+                , testCase "links an origin in the public library's page to the source listing below the directory of that page" . withScratch $ \scratch ->
+                    originLink scratch "infector" (scratch </> "reference" </> "infector") >>= (@?= "docs/source/Infector.Core.JsonMembers.hs")
+                , testCase "links an origin in a sublibrary's page to the source listing beside the directory of that sublibrary" . withScratch $ \scratch ->
+                    originLink scratch "infector:internal" (scratch </> "reference" </> "infector" </> "internal") >>= (@?= "../docs/source/Infector.Core.JsonMembers.hs")
+                ]
             ]
+
+-- | Asserts that the driver adds this interface of the private library to Haddock's arguments for the public library and this output directory.
+readsPrivateInterface :: FilePath -> FilePath -> FilePath -> Assertion
+readsPrivateInterface scratch output interface = do
+    createDirectoryIfMissing True (takeDirectory interface)
+    ByteString.writeFile interface ""
+    arguments <- driverHaddockArguments scratch ["--package-name=infector", "--odir=" <> output]
+    arguments @?= ["--package-name=infector", "--odir=" <> output, "--read-interface=" <> interface]
+
+{- | Where the driver points the origin of a declaration on a page of this package in this output directory.
+The page names a module without a page of its own as that origin, and the scratch directory lists the source of that module.
+-}
+originLink :: FilePath -> String -> FilePath -> IO Text
+originLink scratch package output = do
+    let listings = scratch </> "docs" </> "source"
+        page = output </> "Infector-Core-BuildPlan.html"
+    traverse_ (createDirectoryIfMissing True) [listings, output]
+    ByteString.writeFile (listings </> "Infector.Core.JsonMembers.hs") ""
+    ByteString.writeFile page "<p>Defined in <a href=\"Infector-Core-JsonMembers.html\">Infector.Core.JsonMembers</a></p>"
+    _ <- driverHaddockArguments scratch ["--package-name=" <> package, "--odir=" <> output, "--html"]
+    repaired <- decodeUtf8Lenient <$> ByteString.readFile page
+    pure (Text.takeWhile (/= '"') (snd (Text.breakOnEnd "href=\"" repaired)))
+
+{- | The arguments that the documentation driver gives Haddock when it runs in the scratch directory with these arguments.
+A stand-in @haddock@ first on the search path records its arguments, one on each line, and runs nothing.
+Each argument comes back normalised as a path, so it holds no @.@ between two directories.
+-}
+driverHaddockArguments :: FilePath -> [String] -> IO [String]
+driverHaddockArguments scratch arguments = do
+    environment <- locateEnvironment
+    let tools = scratch </> "tools"
+        stand = tools </> "haddock"
+        recorded = scratch </> "haddock-arguments"
+    createDirectoryIfMissing True tools
+    ByteString.writeFile stand . encodeUtf8 . Text.unlines $
+        ["#!/bin/sh", "printf '%s\\n' \"$@\" > '" <> Text.pack recorded <> "'"]
+    setPermissions stand (setOwnerExecutable True (setOwnerReadable True emptyPermissions))
+    inherited <- getEnvironment
+    let searchPath = intercalate ":" (tools : [path | ("PATH", path) <- inherited])
+        driver =
+            (proc "cabal" (["run", "-v0", repositoryRoot environment </> "docs" </> "haddock-links.hs", "--"] <> arguments))
+                { cwd = Just scratch
+                , env = Just (("PATH", searchPath) : filter ((/= "PATH") . fst) inherited)
+                }
+    (status, standardOutput, standardError) <- readCreateProcessWithExitCode driver ""
+    unless (status == ExitSuccess) (assertFailure (standardOutput <> standardError))
+    map normalise . lines . Text.unpack . decodeUtf8Lenient <$> ByteString.readFile recorded
 
 {- | A case in which the closed form of @guarded-ignores@ accepts a configuration that HLint can't read.
 The lint gate runs with that configuration in a scratch root over a source with no hint.

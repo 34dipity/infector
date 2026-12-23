@@ -369,7 +369,9 @@ jobCount value = do
       where
         digit = ord character - ord '0'
 
--- | Why arguments aren't a command line of @infector@, where every error but 'NoCommand' and 'UnitIdNotUnicode' names the offending argument or option.
+{- | Why arguments aren't a command line of @infector@.
+Every error names the offending argument or option, except the error for a missing command and the error for a plugin unit ID that isn't valid Unicode.
+-}
 type UsageError :: Type
 data UsageError
     = -- | No argument names a command.
@@ -405,7 +407,7 @@ data UsageError
 
 {- | The usage error as one line that starts with @infector: @, names the error, and then names the offending argument after a colon.
 The argument goes through @inertText@ with line feeds escaped, so the line never breaks or reorders and no character of the argument can steer a terminal.
-'UnitIdNotUnicode' names the option and never its value.
+The error for a plugin unit ID that isn't valid Unicode names the option and never its value.
 -}
 renderUsageError :: UsageError -> Text
 renderUsageError failure = case failure of
