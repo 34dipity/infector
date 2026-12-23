@@ -30,6 +30,7 @@ import Test.Tasty (adjustOption, defaultMain, testGroup)
 import TraceTests (traceTests)
 import TraversalTests (traversalTests)
 import UncoveredTests (uncoveredTests)
+import ValidationExceptionTests (validationExceptionTests)
 
 main :: IO ()
 main = do
@@ -56,6 +57,7 @@ main = do
             , nonCandidateTests harness
             , spliceTests harness
             , skippedFormTests harness
+            , validationExceptionTests harness
             , uncoveredTests harness
             , absorbedFailureTests harness
             , traceTests harness

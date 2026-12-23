@@ -8,7 +8,7 @@ module Infector.Ghc.Plugin (
     mkModulePlugin,
 ) where
 
-import Control.Exception (SomeAsyncException, SomeException, bracketOnError, evaluate, fromException, throwIO, try, tryJust)
+import Control.Exception (SomeAsyncException, SomeException (SomeException), bracketOnError, displayException, evaluate, fromException, throwIO, try, tryJust)
 import Control.Monad (when, (<$!>))
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
@@ -137,7 +137,7 @@ import Infector.Protocol.Manifest (
     MutantRecord (mutantOccurrences),
     PluginIdentity (pluginBuild),
     RejectedCandidate (RejectedCandidate),
-    RejectionReason (CoreLint, DesugarDiagnostic, OtherFile, PatternMatchCoverage, ReplacementNotInScope, ReplacementShadowed, SpanTextMismatch, TypeMismatch),
+    RejectionReason (CoreLint, DesugarDiagnostic, OtherFile, PatternMatchCoverage, ReplacementNotInScope, ReplacementShadowed, SpanTextMismatch, TypeMismatch, ValidationException),
     SkipReason (SpliceOutput),
     SkippedRegion (SkippedRegion),
     SourceFile (sourceFilePath),
@@ -574,12 +574,20 @@ visitOccurrence inspection spellings occurrence
                             Nothing -> do
                                 guard <- guardOf inspection (mutantIdOf key)
                                 pure (decided, Just (guard, replacement))
-                    _ -> pure (Reject (RejectedCandidate (keyOperator key) (keyVariant key) (keySpan key) (keyOriginal key) (Just (keyReplacement key)) SpanTextMismatch (Text.pack "preprocessed replacement")), Nothing)
+                    Right False -> pure (rejectedWith SpanTextMismatch "preprocessed replacement" key, Nothing)
+                    Left exception -> pure (rejectedWith ValidationException (raised "preprocessing the replacement" exception) key, Nothing)
         updTcRef (inspectionDecisions inspection) (decision :)
         pure alternative
 
+    rejectedWith :: RejectionReason -> String -> MutantKey -> CandidateDecision
+    rejectedWith reason detail key = Reject (RejectedCandidate (keyOperator key) (keyVariant key) (keySpan key) (keyOriginal key) (Just (keyReplacement key)) reason (Text.pack detail))
+
     unrepresentable :: CandidateFacts -> SpanRejection -> InspectionFailure
     unrepresentable facts = UnrepresentableSpan (candidateFile facts) (candidateStartLine facts) (candidateStartColumn facts) (candidateEndLine facts) (candidateEndColumn facts)
+
+-- | The detail of a candidate whose validation raised this exception in this step, which names the step and gives the exception's own text.
+raised :: String -> SomeException -> String
+raised step (SomeException exception) = step <> " raised an exception: " <> displayException exception
 
 {- | The reason why validation rejects the switch of the occurrence to this replacement, or nothing when the switch passes.
 The plugin desugars the original use and the replacement's use alone, each inside the occurrence's wrappers.

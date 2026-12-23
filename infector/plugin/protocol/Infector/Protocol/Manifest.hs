@@ -245,6 +245,11 @@ data RejectionReason
       ExpansionShapeUnrecognized
     | -- | GHC can use the constructor in a guard or case scrutinee to establish pattern coverage.
       PatternMatchCoverage
+    | {- | @validation-exception@.
+      A step of the candidate's validation raised an exception, such as a compiler panic or a preprocessor that doesn't start.
+      Its detail names the step and gives the exception's text.
+      -}
+      ValidationException
     deriving stock (Bounded, Enum, Eq, Show)
 
 -- | A region of the module that the plugin left uninstrumented, encoded with the keys @span@ and @reason@.
@@ -460,6 +465,7 @@ renderRejectionReason reason = case reason of
     PartialOccurrence -> "partial-occurrence"
     ExpansionShapeUnrecognized -> "expansion-shape-unrecognized"
     PatternMatchCoverage -> "pattern-match-coverage"
+    ValidationException -> "validation-exception"
 
 -- | Reads the code of a rejection reason, the inverse of 'renderRejectionReason', and gives nothing for any text that isn't exactly such a code.
 parseRejectionReason :: Text -> Maybe RejectionReason
