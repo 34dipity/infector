@@ -2,8 +2,12 @@
 
 module BooleanProofTests (booleanProofTests) where
 
+import BooleanTermModel (Term (And, Input, Not, Or), agree, genPair, notation)
 import Control.Monad (forM)
+import Data.Foldable (for_, traverse_)
+import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text qualified as Text
 import Data.Text.IO qualified as TextIO
 import GHC.Builtin.Types (falseDataCon, trueDataCon, trueDataConId)
@@ -14,19 +18,85 @@ import GHC.Parser.Annotation (HasAnnotation, noAnnSrcSpan)
 import GHC.Types.SrcLoc (GenLocated (L), generatedSrcSpan, mkGeneralSrcSpan)
 import GHC.Types.Var (varName)
 import Harness.Workspace (Workspace (workspaceRoot), withWorkspace)
+import Hedgehog (Property, cover, forAll, property, withTests, (===))
 import Infector.Ghc.BooleanRegion (booleanRegion, regionInputs)
-import Infector.Protocol.BooleanProof (ProofInput, certifies)
+import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
 import Infector.Protocol.MutantIdentity (parseMutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
-import System.Exit (ExitCode (ExitSuccess))
+import System.Directory (copyFile, createDirectoryIfMissing, doesFileExist, getPermissions, listDirectory, makeAbsolute, setOwnerExecutable, setPermissions)
+import System.Environment (getEnvironment)
+import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
-import System.Process (callProcess, readProcessWithExitCode)
+import System.Process (CreateProcess (cwd, env), callProcess, proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
+import Test.Tasty.Hedgehog (testProperty)
 
-booleanProofTests :: TestTree
-booleanProofTests = testGroup "Boolean proofs" (jointTest : map directTest ["-O0", "-O1"])
+{- | The tests of the Boolean proofs.
+The test of the proof check reads the repository's proof sources, which a copy of the packages alone lacks, so the group holds that test only beside those sources.
+-}
+booleanProofTests :: IO TestTree
+booleanProofTests = do
+    audited <- doesFileExist (proofSources </> "Check.hs")
+    pure (testGroup "Boolean proofs" (jointTest : referenceTest : [auditTest | audited] <> (testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : map directTest ["-O0", "-O1"])))
+
+-- | The repository's proof sources, which stand beside the packages.
+proofSources :: FilePath
+proofSources = ".." </> ".." </> "proof"
+
+{- | The proof check on a copy of the proof sources, with stand-ins for the container and the formatter.
+The container's stand-in prints one closed context for each of the 24 audit commands, as Rocq does for the shipped sources.
+The check accepts the shipped sources.
+It refuses a copy whose extraction file audits one theorem twice in place of another, leaves one theorem out, or audits one theorem twice.
+-}
+auditTest :: TestTree
+auditTest = testCase "refuses proof sources that swap, drop, or repeat an audited theorem" . withWorkspace $ \workspace -> do
+    let root = workspaceRoot workspace
+        tools = root </> "tools"
+        extraction = root </> "proof" </> "Extract.v"
+    script <- makeAbsolute (proofSources </> "Check.hs")
+    traverse_ (createDirectoryIfMissing True) [tools, root </> "proof", root </> "infector" </> "plugin" </> "protocol" </> "Infector" </> "Protocol"]
+    sources <- filter (".v" `isSuffixOf`) <$> listDirectory proofSources
+    for_ sources $ \source -> copyFile (proofSources </> source) (root </> "proof" </> source)
+    writeFile (root </> "audit") (unlines (replicate 24 "Closed under the global context" <> ["* Axioms: <none>", "module BooleanKernel where", "kernel = ()"]))
+    for_ [("docker", "cat " <> (root </> "audit")), ("fourmolu", "cat")] $ \(tool, command) -> do
+        writeFile (tools </> tool) ("#!/bin/sh\n" <> command <> "\n")
+        setPermissions (tools </> tool) . setOwnerExecutable True =<< getPermissions (tools </> tool)
+    environment <- getEnvironment
+    let path = tools <> ":" <> fromMaybe "" (lookup "PATH" environment)
+        check = do
+            (code, _, _) <- readCreateProcessWithExitCode (proc "runghc" [script, "--write"]){cwd = Just root, env = Just (("PATH", path) : filter ((/= "PATH") . fst) environment)} ""
+            pure code
+    shipped <- TextIO.readFile extraction
+    let auditing commands = Text.replace "Print Assumptions equivalent_sound.\n" commands shipped
+        copies = [shipped, auditing "Print Assumptions normal_correct.\n", auditing "", auditing (Text.replicate 2 "Print Assumptions equivalent_sound.\n")]
+    codes <- forM copies $ \copy -> TextIO.writeFile extraction copy *> check
+    codes @?= [ExitSuccess, ExitFailure 1, ExitFailure 1, ExitFailure 1]
+
+-- | The reference evaluator on two pairs: a law that keeps the order of the demands, and a swap of operands that changes which failure comes first.
+referenceTest :: TestTree
+referenceTest = testCase "equates a conjunction with its De Morgan form and separates it from its swapped form" $ do
+    let conjunction = And (Input 0) (Input 1)
+    agree conjunction (Not (Or (Not (Input 0)) (Not (Input 1)))) @?= True
+    agree conjunction (And (Input 1) (Input 0)) @?= False
+    map (\after -> certifies 1 [ProofInput 1 "&01" after]) ["!|!0!1", "&10"] @?= [True, False]
+
+{- | The checker of proof inputs, which parses the notation and asks the extracted kernel, against the reference evaluator.
+A term of more than 64 characters is outside the notation, so the checker certifies no pair that holds one.
+Both shapes of a proof input for one occurrence give the same answer.
+-}
+kernelDecision :: Property
+kernelDecision = withTests 400 . property $ do
+    (left, right) <- forAll (genPair 4)
+    let expected = all ((<= 64) . length . notation) [left, right] && agree left right
+        before = Text.pack (notation left)
+        after = Text.pack (notation right)
+    cover 15 "terms that the reference evaluator equates" expected
+    cover 15 "terms that the reference evaluator separates" (not expected)
+    cover 1 "a term outside the notation" (any ((> 64) . length . notation) [left, right])
+    certifies 1 [ProofInput 1 before after] === expected
+    certifies 1 [LocatedProof [1] before after] === expected
 
 jointTest :: TestTree
 jointTest = testCase "specializes two switches with one identity simultaneously" $ do

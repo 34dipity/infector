@@ -287,6 +287,9 @@ XExpr (WrapExpr (WpLet (EvBinds (unitBag (mkGivenEvBind v (EvExpr core))))) (HsV
 ```
 
 GHC 9.10 holds the wrapper and the expression together in the one field of `WrapExpr`, so `Infector.Ghc.Syntax` builds the node for each series.
+Before it embeds a right-hand side, the plugin runs `lintExpr` on it once, with the Core's free variables in scope.
+A right-hand side that Lint rejects is an absorbed failure, so the module compiles unchanged and its manifest records `internal-error` with the binding's name and Lint's errors.
+Without that check, a probe built with a wrong type for `lookupEnv` reached the desugared module, and only a build with `-dcore-lint` refused it.
 
 In experiment 2, the guards and the probe passed `-dcore-lint`, `-dstg-lint`, and `-dcmm-lint` at `-O0`, `-O1`, and `-O1 -fexpose-all-unfoldings`, and the program linked and ran, so the synthesis needs no fallback.
 The instrumented modules also passed `-fwrite-ide-info -fvalidate-ide-info` with valid scopes and no round-trip errors.
@@ -317,8 +320,12 @@ Validation is cheap: 10,000 validations took 36 to 38 ms with one `initDsTc` per
 
 The plugin validates a candidate after every other check of the decision.
 Each fragment is the occurrence alone with its wrapper, so the replacement receives the original's type arguments and dictionaries.
-A desugaring that fails or throws gives `desugar-diagnostic`, a Lint that fails or throws gives `core-lint`, and Core types that differ give `type-mismatch`.
-Each entry holds the operator as its original text and the replacement's text, with an empty detail, so no name that the compiler generated reaches the manifest.
+A desugaring that reports a diagnostic gives `desugar-diagnostic`, a Lint that reports errors gives `core-lint`, and Core types that differ give `type-mismatch`.
+Each such entry holds the operator as its original text and the replacement's text, with an empty detail, so no name that the compiler generated reaches the manifest.
+A step that throws gives `validation-exception`, so a compiler panic stays apart from a rejection that validation decided.
+Its detail names the step and holds the exception's text, which can name what the compiler generated.
+The steps are the preprocessing of the replacement, the desugaring of the original, the desugaring of the replacement, the Lint, and the comparison of the Core types.
+With `-Widentities`, the desugarer panicked in `applyTypeToArgs` on `fromIntegral` in place of `+`, and that candidate gets `validation-exception`.
 A rejected candidate leaves the module to compile unchanged at that occurrence, and its id activates nothing.
 Test catalogs pin `type-mismatch` with `negate` and `core-lint` with `/` in place of `+`, at `Int`, at `Double`, and at a polymorphic type with a dictionary.
 The record [validate each candidate before embedding](adr/validate-each-candidate-before-embedding.md) gives the reasons.
@@ -351,9 +358,19 @@ The [Boolean replacement decision](adr/accept-boolean-replacements-that-preserve
 The plugin skips compiler-generated code, with one exception for match groups that `do` expansion generates, because those contain user code.
 The generated `>>` occurrences of an expanded `do` block are a second exception, because `statement-deletion` switches them and takes each statement's span from the original statement.
 The plugin skips Template Haskell quotes and all code that splices and quasi-quotes produce.
-The typechecked tree carries no marker for splice output, so the plugin collects splice spans in `parsedResultAction` and skips code inside them.
+The typechecked tree carries no marker for splice output, and GHC gives every node of that output the span of the expression that the splice ran.
+The plugin records that span in `spliceRunAction`, which GHC calls once for each expression splice, declaration splice, and quasi-quote.
+It keeps the spans in the module's Template Haskell state, `tcg_th_state`, and skips every node whose span lies inside one of them.
+The outermost node of a typed splice's output starts at the splice's dollar signs, two columns before the expression.
+The plugin thus widens each span by two columns to the left.
+A written form around a whole splice stays a candidate, so `condition-negation` applies `not` to a splice in the condition of a written `if`.
 In experiment 5, the prototype instrumented a `+` that a splice produced, at the splice's own span, so the exclusion is necessary.
+Before the exclusion, three conditions inside splice output became mutants whose patches named the splice's span, and four plus signs there got `span-text-mismatch`.
 It also skips arrow notation, static forms, and primitives without bindings.
+Each splice, quote, static form, and `proc` expression gives one skipped region with the reason `splice`, `quote`, `static`, or `arrow`.
+A `do` block that reaches the plugin without GHC's expansion, such as one under `ApplicativeDo`, gives a skipped region with the reason `applicative-do`.
+The plugin lists a skipped region only when its span stands in the module's own source file.
+The traversal enters the operand of a negation and the body of an expression pragma such as `SCC`, so an operator below either one is a candidate.
 It leaves a module unchanged and writes no manifest for it when the module's canonical source path isn't in the session's mutable set.
 Such modules include `hs-boot` files, signatures, modules that only a test suite compiles, and every autogenerated module.
 The plugin instruments exactly the modules whose canonical source path is in the session's mutable set, and an autogenerated module is never in that set.
@@ -382,6 +399,7 @@ In a [transform qualifier](https://github.com/ghc/ghc/blob/ghc-9.14.1-release/do
 The plugin keeps the operations GHC selects for sequencing, guards, and parallel branches under [`MonadComprehensions`](https://github.com/ghc/ghc/blob/ghc-9.14.1-release/docs/users_guide/exts/monad_comprehensions.rst).
 GHC 9.14 keeps `\case` in the constructor of a plain lambda, so the traversal treats its alternatives like those of other lambdas.
 Under `LexicalNegation`, `(- 1)` is a right section of `-`, and the plugin switches its operator, because the patched `(+ 1)` is a section too.
+It enters the operand of a negation and the body of an expression pragma.
 It skips every other form without descending into it.
 The traversal visits a compound expression inside any of GHC's [type and evidence wrappers](https://github.com/ghc/ghc/blob/ghc-9.14.1-release/compiler/GHC/Tc/Types/Evidence.hs#L139-L186).
 It rebuilds the wrapper around the same expression, keeping casts, type variables, and class dictionaries in scope.
@@ -402,7 +420,9 @@ The plugin visits the guards and results of a [multi-way conditional](https://gi
 Inside an ordinary `do` block, the plugin follows statement expansions and switches an identifier only when its resolved name and span also occur in the renamed source.
 The same check selects written elements from GHC's expansion of an [overloaded list](https://downloads.haskell.org/ghc/9.14.1/docs/users_guide/exts/overloaded_lists.html).
 The traversal also skips a function binding whose name GHC derived, such as the builder of a pattern synonym, whose `where` clause the user wrote.
-An occurrence in a skipped form appears nowhere in the manifest, neither as a mutant nor as a rejected candidate nor in a skipped region.
+An occurrence in a skipped form is neither a mutant nor a rejected candidate.
+The manifest lists a skipped form as a skipped region when the form is a splice, a quote, a static form, arrow notation, or an unexpanded `do` block.
+The other skipped forms appear nowhere in the manifest, such as an unboxed sum, an implicit parameter binding, and a binding whose name GHC derived.
 
 The plugin reads the module's source file again as the section on source positions describes.
 A file that it can't read again, whose digest differs from the source hash, or that isn't UTF-8 is an absorbed failure.
@@ -419,6 +439,8 @@ It looks up the span using [GHC's filename spelling](https://github.com/ghc/ghc/
 It matches the token and its adjacent characters, then runs the module's preprocessor on a temporary copy with the replacement.
 The output must match the expected edit, including the locations of the other emitted lines.
 A mismatch gives `span-text-mismatch` and records the failed position or replacement check.
+A preprocessor that runs on the edited copy and exits with a failure refuses the edit, which counts as a mismatch of the replacement.
+A replay that throws otherwise, such as a preprocessor that no longer starts, gives `validation-exception` with the exception's text.
 Only the original preprocessing pass writes warnings and errors to the compiler log.
 The [preprocessing decision](adr/verify-patches-through-the-c-preprocessor.md) describes the cost.
 
@@ -667,6 +689,15 @@ The CLI reads the usage entries of each interface once per campaign and checks t
 Reusing the entries requires the same compiler, interface path, and fingerprint of the complete interface file.
 Each term has at most 64 nodes, and the absolute value of each integer literal fits in 256 bits.
 Rocq checks the semantics of the projected terms, the partition of selected IDs, and the choice of representatives.
+The proof check names the theorems that the kernel rests on.
+It requires the sources to print the assumptions of exactly those theorems, in that order, and Rocq to print one closed context for each.
+A count of closed contexts alone accepted sources that audited one theorem twice in place of another.
+The projection of GHC's syntax onto terms lies outside the proofs, so property tests compare it with a reference evaluator.
+One property generates pairs of Boolean terms and expects the checker to certify a pair exactly when the evaluator gives both terms the same outcome for every assignment.
+An assignment gives each input true, false, or a failure that names the input.
+Another property writes programs of Boolean functions from generated terms and compiles them with the plugin.
+It expects each projected term to be the term of a function or of a subterm.
+It also expects each certified mutant to print the lines that the evaluator gives for the original terms.
 Tests compare the parallel schedule with the serial model across every completion order of small generated campaigns.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
 The [switch coverage decision](adr/check-every-switch-before-skipping-tests.md) extends the [Boolean equivalence decision](adr/prove-boolean-equivalence-before-running-a-mutant.md).
@@ -739,7 +770,9 @@ An unnamed local pattern binding inherits the enclosing path.
 Each element of `rejected` gives the candidate's operator, variant, span, original text, optional replacement text, reason code, and detail.
 The reason codes are `replacement-not-in-scope`, `replacement-shadowed`, `type-mismatch`, `core-lint`, `desugar-diagnostic`, `inside-splice`, and `other-file`.
 They continue with `span-text-mismatch`, `literal-witness-unrecognized`, `replacement-reads-differently`, `no-binding-id`, `partial-occurrence`, and `expansion-shape-unrecognized`.
-Each element of `skipped-regions` gives a span and one of the reasons `splice`, `quote`, `static`, `arrow`, and `generated`.
+The last two are `pattern-match-coverage` and `validation-exception`.
+Each element of `skipped-regions` gives a span and one of the reasons `splice`, `quote`, `static`, `arrow`, `generated`, and `applicative-do`.
+A new code keeps the schema number, and a reader built before the code refuses a manifest that carries it at its third step.
 Every key of a manifest uses kebab-case, like the keys of the native report.
 
 The CLI reads a manifest with `decodeManifest` from its module `Infector.Core.ManifestFile`.
@@ -2324,7 +2357,7 @@ Further end-to-end tests are to copy other unmodified fixture Cabal projects to 
 The fast suite `infector-test` of the package `infector` tests the manifest reader, and the `test` task runs it beside the other fast suites.
 The fast plugin suite holds the tests of the three parsers in `protocol` that the reader needs.
 The parser of a session digest is to agree with `parseDigest` on every text, and each parser of a reason code is to invert its renderer and refuse any other text.
-A table there pins the code of each of the 13 rejection reasons and the 5 skip reasons, because manifests carry those codes as wire format.
+A table there pins the code of each of the 15 rejection reasons and the 6 skip reasons, because manifests carry those codes as wire format.
 The suite compiles `FixedSeed` and `Generators` from the plugin's test sources and reads the golden manifest from `infector/plugin/fixtures/contract/`.
 It expects the golden manifest to read as a manifest that the encoder writes as the golden's bytes.
 It expects the encoding of an internal error to read as that manifest with its detail.
@@ -2556,6 +2589,14 @@ The preprocessed program holds a module under the C preprocessor that expands a 
 A written plus sign can stay mutable when a macro supplies an operand on the same line.
 An expansion that changes the character next to the token records `preprocessed`, and a macro that intercepts the replacement records `preprocessed replacement`.
 The run with the id that a displaced or preprocessed candidate would have prints the baseline, and the program's accepted site changes its line in the same session.
+The splices program holds written conditions beside an expression splice, a declaration splice, a typed splice, and a quasi-quote that generate conditions and plus signs.
+Its manifest lists each splice as a skipped region and no candidate from splice output, and each written condition changes its line alone.
+The notations program holds plus signs below a negation and below a cost-center pragma, and each has a mutant at `-O0` and `-O1`.
+Its manifest lists the unexpanded `do` block, the arrow notation, the quote, and the static form as skipped regions without a candidate.
+Two tests of the validation pin `validation-exception` with the name of the failed step.
+One gives a preprocessed module a preprocessor that removes itself after its first run, and the other gives the desugarer `fromIntegral` in place of `+` under `-Widentities`.
+A third keeps `span-text-mismatch` for a replacement that a function-like macro intercepts, where the preprocessor exits with a failure.
+A helper plugin gives `lookupEnv` another result type before the plugin builds the probe, and the module then compiles unchanged with an `internal-error` manifest.
 The positions program holds plus signs after tabs, in a file with a byte order mark, and after characters beyond ASCII on their own lines and on earlier lines.
 Each of them stays a mutant.
 The scope program gives the replacement's spelling another meaning in each of six modules, and their candidates get `replacement-not-in-scope` with the expected details.
@@ -2762,8 +2803,9 @@ An operator whose form fails those tests produces no candidate until a form pass
 
 Experiment 5 compiled a splice and showed that its output reaches the plugin with the splice's own span, so the exclusion is necessary.
 No experiment compiled quotes or quasi-quotes, and no experiment ran the exclusion itself.
-The collection of splice spans in `parsedResultAction` and the span-text check that filters splice output both rest on the source reading.
-The Template Haskell exclusion fixtures of the plugin tests and the end-to-end fixture with Template Haskell check them.
+The fixture `fixtures/switch/splices` of the plugin tests runs the exclusion over an expression splice, a declaration splice, a typed splice, and a quasi-quote.
+The fixture `fixtures/switch/notations` holds a quote, a static form, arrow notation, and a `do` block under `ApplicativeDo`.
+No end-to-end fixture holds Template Haskell.
 
 No experiment compiled a module with `RebindableSyntax` or code from a `deriving` clause.
 Under `RebindableSyntax`, literals, `if` expressions, and `do` blocks can resolve to the user's own functions, so their shapes may differ from the measured ones.

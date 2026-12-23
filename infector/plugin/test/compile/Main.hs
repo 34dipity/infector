@@ -7,6 +7,7 @@ import AbsorbedFailureTests (absorbedFailureTests)
 import ActivationTests (activationTests)
 import BaselineTests (baselineTests)
 import BooleanProofTests (booleanProofTests)
+import BooleanRegionTests (booleanRegionTests)
 import CoverageTests (coverageTests)
 import FatalFailureTests (fatalFailureTests)
 import FixedSeed (fixedSeed)
@@ -23,15 +24,19 @@ import RecompilationTests (recompilationTests)
 import RejectionTests (rejectionTests)
 import ReplacementTests (replacementTests)
 import SeparateFormTests (separateFormTests)
+import SkippedFormTests (skippedFormTests)
+import SpliceTests (spliceTests)
 import SweepTests (sweepTests)
 import Test.Tasty (adjustOption, defaultMain, testGroup)
 import TraceTests (traceTests)
 import TraversalTests (traversalTests)
 import UncoveredTests (uncoveredTests)
+import ValidationExceptionTests (validationExceptionTests)
 
 main :: IO ()
 main = do
     harness <- newHarness
+    booleanProofs <- booleanProofTests
     defaultMain . adjustOption fixedSeed $
         testGroup
             "infector-plugin compile"
@@ -39,7 +44,8 @@ main = do
             , observationTests harness
             , baselineTests harness
             , coverageTests harness
-            , booleanProofTests
+            , booleanProofs
+            , booleanRegionTests harness
             , manifestTests harness
             , moduleIdentityTests harness
             , fatalFailureTests harness
@@ -52,6 +58,9 @@ main = do
             , positionTests harness
             , replacementTests harness
             , nonCandidateTests harness
+            , spliceTests harness
+            , skippedFormTests harness
+            , validationExceptionTests harness
             , uncoveredTests harness
             , absorbedFailureTests harness
             , traceTests harness

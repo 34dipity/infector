@@ -3,7 +3,7 @@ module Main (main) where
 
 import Control.Monad (unless, when)
 import Data.Char (isAlphaNum)
-import Data.List (dropWhileEnd, isPrefixOf)
+import Data.List (dropWhileEnd, isPrefixOf, tails)
 import System.Directory (getCurrentDirectory)
 import System.Environment (getArgs)
 import System.Exit (die)
@@ -18,7 +18,8 @@ main = do
         sources = map (<> ".v") units
         productFile = "infector/plugin/protocol/Infector/Protocol/BooleanKernel.hs"
         proofImage = "rocq/rocq-prover:9.1.1@sha256:9a1e969649a3cc3c6f310d5be5a842e2187384560337c6c0807aba9f8565efba"
-    mapM_ (checkSource . (root </>) . ("proof" </>)) sources
+    printed <- concat <$> mapM (checkSource . (root </>) . ("proof" </>)) sources
+    unless (printed == audited) (die ("The sources print the assumptions of other theorems than the audited ones: " <> unwords printed))
     output <-
         readProcess
             "docker"
@@ -47,7 +48,7 @@ main = do
             ""
     let (audit, generated) = break ("module BooleanKernel where" `isPrefixOf`) (lines output)
         (theorems, context) = span (== "Closed under the global context") audit
-    unless (length theorems == 24 && "* Axioms: <none>" `elem` context) (die ("Unexpected proof assumptions: " <> unlines audit))
+    unless (length theorems == length audited && "* Axioms: <none>" `elem` context) (die ("Unexpected proof assumptions: " <> unlines audit))
     body <- case generated of
         _ : rest -> pure (unlines (dropWhileEnd null rest))
         [] -> die "Rocq did not produce the Haskell module."
@@ -76,9 +77,42 @@ moduleHeader =
         , "module Infector.Protocol.BooleanKernel (Slot (..), Expr (..), Choice (..), Positive (..), Z (..), Number (..), Boundary (..), Calculation (..), Plan (..), Scalar (..), Relation_kind (..), Predicate (..), Path (..), equivalent, equivalent_branches, integer_equivalent, guarded_equivalent, scalar_equivalent, schedule, representative, exact_positions) where"
         ]
 
-checkSource :: FilePath -> IO ()
+{- | The theorems that the shipped kernel rests on, in the order in which the sources print their assumptions.
+Rocq prints one closed context for each of them, so the sources must name exactly these theorems for the count of closed contexts to cover them.
+-}
+audited :: [String]
+audited =
+    [ "compare_paths_spec"
+    , "boolean_search_decision"
+    , "equivalent_sound"
+    , "classified_selection"
+    , "classified_once"
+    , "no_measurements_skip_suites"
+    , "exact_positions_spec"
+    , "each_position_once"
+    , "branch_search_decision"
+    , "equivalent_branches_sound"
+    , "integer_equivalent_sound"
+    , "skip_suites_iff_all_proven"
+    , "equivalent_branch_results"
+    , "guarded_equivalent_sound"
+    , "guarded_search_decision"
+    , "opposite_machine_offset"
+    , "guarded_programs_agree"
+    , "scalar_programs_agree"
+    , "normal_correct"
+    , "scalar_equivalent_sound"
+    , "representative_measured"
+    , "representative_first"
+    , "unproven_measured"
+    , "unique_destination"
+    ]
+
+-- | Refuses a source with an unfinished proof or an unchecked assumption, and gives the theorems whose assumptions the source prints.
+checkSource :: FilePath -> IO [String]
 checkSource path = do
     source <- readFile path
     let tokens = words [if isAlphaNum c || c == '_' then c else ' ' | c <- source]
         forbidden = ["Admitted", "admit", "Abort", "Axiom", "Axioms", "Conjecture", "Parameter", "Parameters", "bypass_check"]
     when (any (`elem` forbidden) tokens) (die ("Unfinished proof or unchecked assumption in " <> path))
+    pure [name | "Print" : "Assumptions" : name : _ <- tails tokens]

@@ -201,6 +201,8 @@ test-suite infector-plugin-compile-test
     ActivationTests
     BaselineTests
     BooleanProofTests
+    BooleanRegionTests
+    BooleanTermModel
     CoverageTests
     FatalFailureTests
     FixedSeed
@@ -230,13 +232,16 @@ test-suite infector-plugin-compile-test
     RejectionTests
     ReplacementTests
     SeparateFormTests
+    SkippedFormTests
     SourceTreeModel
+    SpliceTests
     SweepTests
     SwitchBuilds
     SwitchPrograms
     TraceTests
     TraversalTests
     UncoveredTests
+    ValidationExceptionTests
 
   ghc-options: -threaded
   build-depends:

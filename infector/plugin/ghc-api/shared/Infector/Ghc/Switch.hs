@@ -11,8 +11,9 @@ module Infector.Ghc.Switch (
     guardBindings,
 ) where
 
-import Control.Exception (evaluate)
+import Control.Exception (evaluate, throwIO)
 import Control.Monad.IO.Class (liftIO)
+import Data.Foldable (for_)
 import Data.Kind qualified as Kind
 import Data.List (stripPrefix)
 import Data.Text qualified as Text
@@ -21,13 +22,17 @@ import GHC.Builtin.Types (boolTy, charTy, consDataCon, falseDataConId, justDataC
 import GHC.Builtin.Types.Prim (addrPrimTy)
 import GHC.Core (Alt (Alt), AltCon (DEFAULT, DataAlt), Bind (NonRec), CoreExpr, Expr (Lit, Type, Var))
 import GHC.Core.DataCon (dataConOrigResTy)
+import GHC.Core.FVs (exprFreeVarsList)
+import GHC.Core.Lint (lintExpr)
 import GHC.Core.Make (mkCharExpr, mkConsExpr, mkCoreApps, mkCoreLams, mkCoreLet, mkIfThenElse, mkJustExpr, mkNilExpr, mkNothingExpr, mkStringExpr, mkWildCase)
 import GHC.Core.Seq (seqExpr)
 import GHC.Core.TyCon (TyCon)
 import GHC.Core.Type (Type, funArgTy, mkTyConApp, mkVisFunTyMany, unrestricted)
 import GHC.Core.Utils (exprType)
-import GHC.Data.Bag (unitBag)
+import GHC.Data.Bag (bagToList, unitBag)
 import GHC.Data.FastString (fsLit, unpackFS)
+import GHC.Driver.Config.Core.Lint (initLintConfig)
+import GHC.Driver.DynFlags (getDynFlags)
 import GHC.Hs (GhcTc, HsBindLR (VarBind), HsExpr (HsApp, HsIf, HsPar, HsVar), LHsBind, LHsExpr)
 import GHC.Hs.Utils (mkHsWrap)
 import GHC.Iface.Env (lookupOrig, newGlobalBinder)
@@ -39,11 +44,14 @@ import GHC.Tc.Utils.Monad (newSysLocalId)
 import GHC.Types.Basic (neverInlinePragma)
 import GHC.Types.Id (idType, mkLocalId, setInlinePragma)
 import GHC.Types.Literal (mkLitString)
+import GHC.Types.Name (getOccString)
 import GHC.Types.Name.Occurrence (mkDataOcc, mkVarOcc)
 import GHC.Types.SrcLoc (GenLocated (L), SrcSpan (UnhelpfulSpan), UnhelpfulSpanReason (UnhelpfulOther), generatedSrcSpan, getLoc, mkGeneralSrcSpan, unLoc)
 import GHC.Types.Var (Id)
 import GHC.Unit.Types (Module, ghcInternalUnit, mkModule)
+import GHC.Utils.Outputable (defaultSDocContext, renderWithContext, vcat)
 import Infector.Ghc.Ast (Occurrence (occurrenceNode, occurrenceWrapper))
+import Infector.Ghc.ModuleAction (InspectionFailure (IllTypedBinding))
 import Infector.Ghc.Syntax (wrapExpression)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
@@ -241,11 +249,15 @@ maybeString :: Type
 maybeString = mkTyConApp maybeTyCon [stringTy]
 
 {- | A top-level binding of the binder to the Core expression, embedded in the typechecked syntax tree as the right-hand side of an evidence binding.
-It evaluates the expression before it returns the binding.
+It evaluates the expression and runs Core Lint on it once before it returns the binding.
+The expression is Core that the plugin built by hand, which no type checker has seen, so a Lint error raises 'IllTypedBinding'.
 -}
 embedded :: Id -> CoreExpr -> TcM (LHsBind GhcTc)
 embedded binder core = do
     liftIO (evaluate (seqExpr core))
+    flags <- getDynFlags
+    for_ (lintExpr (initLintConfig flags (exprFreeVarsList core)) core) $ \errors ->
+        liftIO (throwIO (IllTypedBinding (getOccString binder) (renderWithContext defaultSDocContext (vcat (bagToList errors)))))
     evidence <- newSysLocalId (fsLit "infector_rhs") manyDataConTy (idType binder)
     let body :: HsExpr GhcTc
         body = wrapExpression (WpLet (EvBinds (unitBag (mkGivenEvBind evidence (EvExpr core))))) (HsVar noExtField (generated evidence))
