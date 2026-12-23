@@ -100,8 +100,9 @@ import GHC.Unit.Types (Module)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
     StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, OpaqueStatement, ParallelStatement, TransformStatement),
-    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
+    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Unentered, Variable, Wrapped),
  )
+import Infector.Protocol.Manifest (SkipReason (ArrowNotation, StaticForm, TemplateQuote))
 import Language.Haskell.Syntax.Extension (XMultiIf, XParStmt, dataConCantHappen)
 
 typedForm :: HsExpr GhcTc -> TypedForm
@@ -133,12 +134,12 @@ typedForm expression = case expression of
     HsProjection impossible _ -> dataConCantHappen impossible
     ExprWithTySig extension inner signature -> Signature extension inner signature
     ArithSeq extension conversion terms -> Sequence extension conversion terms
-    HsTypedBracket{} -> Inert
-    HsUntypedBracket{} -> Inert
+    HsTypedBracket{} -> Unentered TemplateQuote
+    HsUntypedBracket{} -> Unentered TemplateQuote
     HsTypedSplice{} -> Inert
     HsUntypedSplice impossible _ -> dataConCantHappen impossible
-    HsProc{} -> Inert
-    HsStatic{} -> Inert
+    HsProc{} -> Unentered ArrowNotation
+    HsStatic{} -> Unentered StaticForm
     HsPragE extension pragma inner -> Enclosing inner (HsPragE extension pragma)
     HsEmbTy impossible _ -> dataConCantHappen impossible
     HsHole{} -> Inert

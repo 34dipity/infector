@@ -57,6 +57,20 @@ skippedFormTests harness =
             expected <- moduleManifestSkipping workspace session notations "Main" "Main.hs" mutants [] regions
             written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main"
             written @?= expected
+        , testCase "lists arrow notation, a quote, and a static form as skipped regions without a candidate" . withWorkspace $ \workspace -> do
+            session <- programSession workspace notations (programModules notations)
+            result <- compileWithPackages ["template-haskell"] harness (instrumentedRequest WithPlugin workspace O0 notations session)
+            assertCompiled result
+            regions <-
+                concat
+                    <$> sequence
+                        [ skippedAs "arrow" (Occurrence "Notations.hs" 12 11 37 "proc n -> returnA -< n + 1")
+                        , skippedAs "quote" (Occurrence "Notations.hs" 15 10 26 "[|1 + 2 :: Int|]")
+                        , skippedAs "static" (Occurrence "Notations.hs" 18 10 24 "static (3 + 4)")
+                        ]
+            expected <- moduleManifestSkipping workspace session notations "Notations" "Notations.hs" [] [] regions
+            written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Notations"
+            written @?= expected
         ]
 
 -- | The skipped region of the occurrence, with the reason that manifests spell as this code.
