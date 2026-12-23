@@ -356,6 +356,7 @@ haskellSources =
     , Target "policy/src"
     , Target "policy/test"
     , Target "infector/app"
+    , Target "infector/public"
     , Target "infector/src"
     , Target "infector/test"
     , Target "infector/plugin/src"

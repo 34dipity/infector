@@ -31,7 +31,7 @@ import Infector.Policy.Gate (
     Check (RunTool),
     Environment (repositoryRoot, toolSearchPath),
     Executable (Executable),
-    Gate (gateChecks, gateName, gateRepairInvocations),
+    Gate (gateChecks, gateDefaultTargets, gateName, gateRepairInvocations),
     GateName (gateNameText),
     Invocation (invocationArguments),
     Outcome (Completed, Unavailable),
@@ -39,6 +39,7 @@ import Infector.Policy.Gate (
     Rejection (EmptyCoverage, MissingTarget, MissingTool),
     Target (Target),
     Verdict (Accepted, Rejected),
+    holds,
     judge,
  )
 import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, ghcFreeComponents, guardedIgnores, lint, listedTestSuites, outsidePackageRule, warnings, workflowSecurity, workflowSyntax)
@@ -85,6 +86,7 @@ main =
             , reportTests
             , repairTests
             , restrictionRunTests
+            , defaultTargetTests
             ]
 
 {- | The command lines of @lint@ and @core-purity@: a run with every hint of the configuration, and a run of the restriction hints alone with @--show@.
@@ -113,6 +115,18 @@ restrictionRunTests =
     toolArguments :: Check -> Maybe [String]
     toolArguments (RunTool invocation) = Just (invocationArguments invocation)
     toolArguments _ = Nothing
+
+defaultTargetTests :: TestTree
+defaultTargetTests =
+    testGroup
+        "default targets"
+        [ testCase "the format, lint, and core-purity gates hold the module of the public library" $
+            [gateNameText (gateName gate) | gate <- [formatHaskell, lint, corePurity], not (any (`holds` publicModule) (gateDefaultTargets gate))]
+                @?= []
+        ]
+  where
+    publicModule :: FilePath
+    publicModule = "infector" </> "public" </> "Infector.hs"
 
 repairTests :: TestTree
 repairTests =

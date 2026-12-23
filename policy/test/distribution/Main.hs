@@ -150,11 +150,33 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
                         , "  type: exitcode-stdio-1.0"
                         , "  main-is: Main.hs"
                         , "  default-language: Haskell2010"
-                        , "  build-depends: base, bytestring, containers, directory, filepath, infector ^>=" <> releaseVersion <> ", infector-plugin ^>=" <> releaseVersion <> ", text"
+                        , "  build-depends: base, containers, directory, filepath, infector ^>=" <> releaseVersion <> ", infector-plugin ^>=" <> releaseVersion <> ", text"
                         , "  build-tool-depends: infector:infector ^>=" <> releaseVersion
                         ]
                 copyFile (root </> "policy/fixtures/distribution/campaign-client/Main.hs") (consumer </> "Main.hs")
-                cabalAt consumer (["test", "infector-consumer:test:verdicts", "--enable-tests", "--test-show-details=failures"] <> map ("--test-option=" <>) [target, sources </> cliPackage, pluginPackage])
+                cabalAt consumer (["test", "infector-consumer:test:verdicts", "--enable-tests", "--test-show-details=failures"] <> map ("--test-option=" <>) [target, pluginPackage])
+            , testCase "a separate Cabal package can't import a campaign module outside the public library" $ do
+                let consumer = scratch </> "internals-consumer"
+                    moduleNotProvided = "[GHC-87110]"
+                createDirectory consumer
+                writeFile (consumer </> "cabal.project") (unlines ("packages: ." : ["  ../archives/" <> archive | archive <- tarballs]))
+                writeFile (consumer </> "internals-consumer.cabal") $
+                    unlines
+                        [ "cabal-version: 3.0"
+                        , "name: internals-consumer"
+                        , "version: 0"
+                        , "library"
+                        , "  exposed-modules: Internals"
+                        , "  default-language: Haskell2010"
+                        , "  build-depends: base, infector ^>=" <> releaseVersion
+                        ]
+                writeFile (consumer </> "Internals.hs") (unlines ["module Internals () where", "import Infector.Core.Report ()"])
+                shipped <- doesFileExist (sources </> cliPackage </> "src/Infector/Core/Report.hs")
+                assertBool "the source archive holds the module that the consumer imports" shipped
+                (status, output, errors) <- readCreateProcessWithExitCode (proc "cabal" ["build", "internals-consumer"]){cwd = Just consumer} ""
+                let transcript = output <> errors
+                assertEqual transcript (ExitFailure 1) status
+                assertBool transcript (moduleNotProvided `isInfixOf` transcript && "Infector.Core.Report" `isInfixOf` transcript)
             , testCase "the Hackage documentation archives link the public campaign and plugin types" $
                 checkHackageDocs sources scratch cliPackage pluginPackage
             , testCase "the checkout reports the native Haddock version for Hackage before Cabal can build the driver" $ do
@@ -199,6 +221,18 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
                     assertBool (unlines (take 8 broken)) (null broken)
                     undocumented <- undocumentedDeclarations Local (sources </> package </> name <> ".cabal") (output </> name)
                     assertEqual ("declarations without local documentation in " <> package) [] undocumented
+                forM_
+                    [ ("Infector-Core-BuildPlan.html", "cache/plan.json")
+                    , ("Infector-Protocol-Session.html", "session-0123456789abcdef.txt")
+                    , ("Infector-Protocol-Path.html", "../other/src/Foo.hs")
+                    , ("Infector-Core-MutableSources.html", "./src/A.hs")
+                    , ("Infector-Core-Workspace.html", "dist-infector/infector/sessions")
+                    , ("Infector-Core-Workspace.html", "dist-infector/infector/runs")
+                    ]
+                    $ \(page, path) -> do
+                        let file = output </> "infector" </> "internal" </> page
+                        contents <- Bytes.readFile file
+                        assertBool (file <> " is missing the path " <> path) (Char8.pack (">" <> path <> "</code>") `Bytes.isInfixOf` contents)
             , testCase "the local reference uses versioned Hackage links when only a compiler interface is installed" $ do
                 let directory = scratch </> "interface-only"
                     interface = directory </> "base.haddock"
