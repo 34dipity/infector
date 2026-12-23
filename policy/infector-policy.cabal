@@ -98,6 +98,8 @@ test-suite gates
     GuardedIgnoresTests
     ReleaseAssetsTests
     ReportTests
+    Selection
+    SelectionTests
     StagedPlanTests
     SuiteListTests
     SuiteRunTests
