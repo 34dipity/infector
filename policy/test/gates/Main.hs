@@ -47,18 +47,20 @@ import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, ghc
 import Infector.Policy.Run (runGate)
 import ReleaseAssetsTests (releaseAssetsTests)
 import ReportTests (reportTests)
+import Selection (runSelectedTests)
+import SelectionTests (selectionTests)
 import StagedPlanTests (stagedPlanTests)
 import SuiteListTests (suiteListTests)
 import SuiteRunTests (suiteRunTests)
 import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, removeFile)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
-import Test.Tasty (TestTree, defaultMain, localOption, mkTimeout, testGroup)
+import Test.Tasty (TestTree, localOption, mkTimeout, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
 
 main :: IO ()
 main =
-    defaultMain $
+    runSelectedTests $
         testGroup
             "gates"
             [ judgeTests
@@ -85,6 +87,7 @@ main =
             , commandTests
             , stagedPlanTests
             , reportTests
+            , selectionTests
             , repairTests
             , restrictionRunTests
             , defaultTargetTests

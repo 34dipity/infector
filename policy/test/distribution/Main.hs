@@ -24,13 +24,14 @@ import Distribution.Pretty (prettyShow)
 import Distribution.Utils.ShortText (fromShortText)
 import Distribution.Version (withinRange)
 import DocumentationLinks (Location (Hackage, Local), brokenLinks, undocumentedDeclarations)
+import Selection (runSelectedTests)
 import System.Directory (canonicalizePath, copyFile, createDirectory, doesDirectoryExist, doesFileExist, findExecutable, getCurrentDirectory, getPermissions, listDirectory, removeFile, setOwnerExecutable, setPermissions)
 import System.Environment (getEnv, getEnvironment)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (dropExtension, searchPathSeparator, takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (CreateProcess (cwd, env), callProcess, proc, readCreateProcessWithExitCode, readProcess, waitForProcess, withCreateProcess)
-import Test.Tasty (defaultMain, testGroup)
+import Test.Tasty (testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
 
 main :: IO ()
@@ -56,7 +57,7 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
         [version] -> pure version
         _ -> fail "version.txt must contain one package version"
     writeFile (sources </> "cabal.project") (unlines ("packages:" : map ("  " <>) packages))
-    defaultMain $
+    runSelectedTests $
         testGroup
             "source distributions"
             [ testCase "the Hackage source archives use the release version" $
