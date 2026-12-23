@@ -1,0 +1,72 @@
+name: full-verification
+
+run-name: Repeat from a clean checkout the suites, proofs, and compiler series that the required job never builds
+
+on:
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: full-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: full verification
+    if: github.event_name != 'schedule' || github.repository == 'P4suta/infector'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    steps:
+      - name: Remove unused toolchains, since six compilers and their package stores exceed the free space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned tools without a cache, which a weekly run would refill after each expiry
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+      - run: mise exec cabal -- cabal update
+      - name: Run the repository gates, the proofs, and the fast suites
+        run: mise run check
+      - name: Run the end-to-end suites
+        if: ${{ !cancelled() }}
+        run: mise run e2e
+      - name: Run the bundled plugin with GHC 9.14.1
+        if: ${{ !cancelled() }}
+        run: mise run test:compatibility
+      - name: Run the checks of GHC 9.12
+        if: ${{ !cancelled() }}
+        run: mise run test:ghc-9.12
+      - name: Run the checks of GHC 9.10
+        if: ${{ !cancelled() }}
+        run: mise run test:ghc-9.10
+
+  report:
+    name: report a scheduled run that failed or ran out of time
+    needs: verify
+    if: ${{ always() && github.event_name == 'schedule' && needs.verify.result != 'success' && needs.verify.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write # SAFETY: the job only opens the issue of a failed scheduled run or comments on the open one
+    steps:
+      - name: Open the issue of the run, or add the run to the open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ needs.verify.result }}
+          TITLE: The weekly full verification didn't pass
+        run: |
+          number=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "A further scheduled run ended with the result $RESULT: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --body "The scheduled run ended with the result $RESULT: $RUN_URL"
+          fi
