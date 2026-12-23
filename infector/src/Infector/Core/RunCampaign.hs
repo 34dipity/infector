@@ -135,6 +135,7 @@ import Infector.Core.Workspace (
     encodeJournalRecord,
     gitignoreContent,
     gitignorePath,
+    inBuildDirectory,
     isManifestFile,
     journalPath,
     journalReuse,
@@ -194,6 +195,8 @@ It ends with the signal, the counts of the statuses, and the number of mutants t
 The program resolves relative report paths from the project root.
 It asks for the canonical path of each report destination before any other step of the campaign.
 A destination whose directory doesn't exist thus ends the run before the workspace, the plugin, and Cabal.
+It first makes the build directory when a destination lies directly in it, so the campaign's own directory never counts as missing.
+A run that another destination then ends leaves that directory empty.
 When both formats resolve to the same output file, it reports a usage error before running Cabal.
 A campaign failure at any step ends the program with that failure.
 The program writes to every target, also after a write that failed, so each target that can take the report gets it.
@@ -227,6 +230,7 @@ runWithOptions settings wrapper separator options = do
         native = [path | JsonReport path <- outputs]
         stryker = [path | StrykerReport path <- outputs]
         destinations = fmap Set.fromList . traverse (\path -> request (ResolveReportDestination path id))
+    when (any (inBuildDirectory root) (native <> stryker)) (request (MakeDirectories [buildDirectory root] ()))
     conflict <- Set.lookupMin <$> (Set.intersection <$> destinations native <*> destinations stryker)
     case conflict of
         Just path -> pure (UsageFailed (ConflictingReportDestination path), Map.empty)

@@ -8,6 +8,7 @@ The workspace keeps a journal of the runs of mutants, and the module gives the j
 -}
 module Infector.Core.Workspace (
     buildDirectory,
+    inBuildDirectory,
     gitignorePath,
     gitignoreContent,
     planPath,
@@ -77,6 +78,15 @@ import Infector.Protocol.Session (SessionDigest, sessionFileName)
 -- | The build directory @dist-infector@ in the project root.
 buildDirectory :: FilePath -> FilePath
 buildDirectory root = root </> "dist-infector"
+
+{- | Whether the file at this path lies directly in the build directory of this root.
+The comparison skips each empty part and each part that is a full stop, and it resolves no @..@ and no symbolic link.
+-}
+inBuildDirectory :: FilePath -> FilePath -> Bool
+inBuildDirectory root path = parts (buildDirectory root) == zipWith const (parts path) (drop 1 (parts path))
+  where
+    parts :: FilePath -> [Text]
+    parts = filter (`notElem` ["", "."]) . Text.splitOn "/" . Text.pack
 
 -- | The file @.gitignore@ in the build directory.
 gitignorePath :: FilePath -> FilePath
