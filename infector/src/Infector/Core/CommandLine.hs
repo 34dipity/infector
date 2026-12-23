@@ -436,11 +436,13 @@ usageText :: Text
 usageText =
     Text.unlines
         [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
+        , "       infector --version"
         , ""
         , "Find changes to Haskell source that the project's tests miss."
         , "Skip test execution for Boolean edits proven equivalent."
         , ""
         , "  -h, --help               show this help"
+        , "  --version                show the version of infector"
         , "  --plugin-package-db DIR  the package database that holds the plugin's package"
         , "  --plugin-unit-id ID      the unit id of the plugin's package"
         , "  --mutate-package PACKAGE select mutable sources from this local Cabal package"
