@@ -169,7 +169,11 @@ summaryLine summary = "infector: " <> if null counts then "0 mutants selected" e
 -- | What a campaign has reached while it runs, which a line on standard error names before the terminal report.
 type CampaignProgress :: Type
 data CampaignProgress
-    = -- | Cabal's test command succeeded, and the campaign reads the build's mutants.
+    = {- | The campaign names no plugin registration, so it provisions the bundled plugin next.
+      The provision builds the plugin, which can take minutes, unless its cache already holds the build.
+      -}
+      ProvisioningPlugin
+    | -- | Cabal's test command succeeded, and the campaign reads the build's mutants.
       CheckingMutants
     | -- | The two baseline passes of this many suites start.
       RunningBaselines Int
@@ -211,6 +215,7 @@ A time renders in seconds with one decimal and a space before the unit, rounded 
 progressLine :: CampaignProgress -> Text
 progressLine progress =
     "infector: " <> case progress of
+        ProvisioningPlugin -> "building the bundled plugin, or reusing its cached build"
         CheckingMutants -> "checking the build's mutants"
         RunningBaselines suites -> "running " <> counted suites "suite" <> " twice without a mutation"
         BaselineMeasured suite elapsed deadline -> "baseline " <> inert suite <> " " <> seconds elapsed <> ", deadline " <> seconds (1000 * toInteger deadline)

@@ -70,7 +70,7 @@ import Foreign.C.Error (Errno (Errno), eAGAIN, eWOULDBLOCK)
 import Foreign.Marshal.Alloc (allocaBytes)
 import GHC.IO.Exception (IOException (ioe_errno))
 import Infector.Core.BuildPlan (UnitId (UnitId))
-import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed))
+import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed, PluginProvisionFailed))
 import Infector.Core.CampaignProgram (Step (MakeDirectories, ResolveReportDestination), abortLine)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (NoCommand, UnknownCommand), replayCommand)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (ComposedOf, Removed, SetTo), composition)
@@ -100,7 +100,7 @@ import InfectorRun (deepEnough, runInfector, runInfectorInterruptible, runInfect
 import InterpreterTree (expectedBytes)
 import PackageInfo_infector (version)
 import StandInPipes (StandInPipes (pipesAlive, pipesReleased), endedWithin, startedWithin, withStandInPipes, within)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, setOwnerExecutable, setPermissions)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, renameFile, setOwnerExecutable, setPermissions)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, (</>))
 import System.IO (Handle, hIsEOF)
@@ -142,6 +142,7 @@ wholeRunTests infector =
         , testCase "leaves no inherited value or removed value in any file below dist-infector, in the report, or on either stream, and finds cabal's added value" (noLeak infector)
         , testCase "writes each line to standard error while the next suite still runs, which waits until the test has read the line" (streamedProgress infector)
         , testCase "ends a campaign with its report and its status also when its standard error can't be written" (closedStandardError infector)
+        , testCase "names the build of the bundled plugin on standard error before the build starts, which waits until the test has read the line" (pluginBuildLine infector)
         , testGroup
             "failures"
             [ testCase "ends a build that failed with the status 4" (cabalEnds infector "1" (ExitFailure 4) (BuildFailedWithStatus 1))
@@ -897,6 +898,47 @@ openingGates project = go []
                 let (opened, shut) = partition ((`ByteString.isPrefixOf` line) . fst) gates
                 traverse_ (\(_, key) -> writeExpectation project ("open-" <> key) "") opened
                 go ((line <> "\n") : seen) shut handle
+
+{- | A campaign without an explicit plugin and with an empty cache, whose stand-in for the plugin's build waits until the test has read the line that names the build.
+A line that came after the build's start would keep the gate shut, so the stand-in would end without its note.
+The build fails after the gate, so the run ends with the line of the plugin's provision.
+-}
+pluginBuildLine :: FilePath -> Assertion
+pluginBuildLine infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let noted = projectExpect project </> "built-after-line"
+        gate = projectExpect project </> "open-plugin"
+    bundledPluginCabal project ["tries=0", "until [ -f " <> quoted gate <> " ]; do", "  [ \"$tries\" -lt 300 ] || exit 118", "  tries=$((tries + 1))", "  sleep 0.1", "done", ": > " <> quoted noted, "exit 1"]
+    run <- runInfectorReadingError (openingGates project [("infector: building the bundled plugin", "plugin")]) infector (projectRoot project) (projectDirectory project) (bundledArguments project) (bundledEnvironment project scenario)
+    passed <- doesFileExist noted
+    (runStandardError run, passed, runExitCode run) @?= ("infector: building the bundled plugin, or reusing its cached build\n" <> failureBytes (PluginProvisionFailed "the offline build of lib:infector-plugin failed"), True, ExitFailure 4)
+
+{- | Puts a cabal stand-in for the provision of the bundled plugin before the scenario's stand-in, which gets every other command without @XDG_CACHE_HOME@.
+It names GHC 9.14.2 with cabal 3.18.2.0 and a tag of the binary interface, so infector provisions the bundled plugin.
+These lines stand in for the plugin's build.
+-}
+bundledPluginCabal :: Project -> [String] -> IO ()
+bundledPluginCabal project build = do
+    let campaignCabal = projectBin project </> "campaign-cabal"
+    renameFile (projectBin project </> "cabal") campaignCabal
+    writeScript (projectBin project </> "cabal") $
+        [ "PATH=/usr/bin:/bin"
+        , "if [ \"$1\" = path ]; then"
+        , "  printf '%s\\n' " <> quoted "{\"cabal-version\":\"3.18.2.0\",\"compiler\":{\"id\":\"ghc-9.14.2\",\"path\":\"/nonexistent/ghc\",\"abi-tag\":\"stand-in\"}}"
+        , "  exit 0"
+        , "fi"
+        , "case \"$1\" in --config-file=*) ;; *) exec /usr/bin/env -u XDG_CACHE_HOME " <> quoted campaignCabal <> " \"$@\" ;; esac"
+        ]
+            <> build
+
+-- | The command line of a campaign that provisions the bundled plugin, since it names no plugin registration.
+bundledArguments :: Project -> [String]
+bundledArguments project = ["run", "--report", "json=" <> projectReport project]
+
+-- | The scenario's environment with a cache of the per-test root, which holds no build of the plugin before the run.
+bundledEnvironment :: Project -> Scenario -> [(String, String)]
+bundledEnvironment project scenario = ("XDG_CACHE_HOME", projectRoot project </> "cache") : scenarioEnvironment scenario
 
 -- | The suite's baseline fails, and the failure names the baseline's two output files, which hold what the suite wrote.
 failedBaseline :: FilePath -> Assertion

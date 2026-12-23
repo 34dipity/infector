@@ -113,7 +113,7 @@ import Infector.Core.Pipeline (
     usableManifest,
     writtenFile,
  )
-import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportWithReasons)
+import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportWithReasons)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotReached, Pending, Survived), RunEnding (Passed), RunObservation (runEnding), observationStatus, summarize)
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding, runEndingOf)
 import Infector.Core.Workspace (
@@ -171,6 +171,7 @@ It takes the environment's snapshot, 16 random bytes for the salt, and the path 
 It then makes the workspace's directories, lists the runs directory, removes a temporary file of the journal, and reads the journal, or empties the journal with @--fresh@.
 It cuts off the journal's incomplete last line, removes the earlier runs that no record names, and makes the run's new directory.
 It writes the @.gitignore@ and the session file.
+A campaign that names no plugin registration writes the line of the bundled plugin's provision before it asks for that provision.
 It makes the capture directory just before it runs cabal once with the capture's environment.
 It then reads the capture directory, the markers' lines, and the build's outcome.
 It reads the plan and the captures and decodes the captures.
@@ -348,6 +349,7 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
         Just location -> pure location
         Nothing -> do
             abi <- decided (bundledPluginAbi projectCompiler)
+            progress [ProvisioningPlugin]
             decided . either (Left . PluginProvisionFailed) Right =<< await (ProvisionPlugin compiler abi id)
     library <- decided . either (Left . PluginProvisionFailed) Right =<< await (RegisteredPluginLibrary root compiler plugin id)
     let (buildArgs, testArgs) = cabalTestCommands (Just library) (cabalRequest plugin root digest executable)
