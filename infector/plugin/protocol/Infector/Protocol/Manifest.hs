@@ -268,6 +268,8 @@ data SkipReason
       ArrowNotation
     | -- | @generated@: code that the compiler generated.
       GeneratedCode
+    | -- | @applicative-do@: a @do@ block that GHC keeps unexpanded, as it does under @ApplicativeDo@.
+      UnexpandedDo
     deriving stock (Bounded, Enum, Eq, Show)
 
 {- | The manifest as UTF-8 JSON in the format that 'renderJson' describes.
@@ -484,6 +486,7 @@ renderSkipReason reason = case reason of
     StaticForm -> "static"
     ArrowNotation -> "arrow"
     GeneratedCode -> "generated"
+    UnexpandedDo -> "applicative-do"
 
 -- | Reads the code of a skip reason, the inverse of 'renderSkipReason', and gives nothing for any text that isn't exactly such a code.
 parseSkipReason :: Text -> Maybe SkipReason

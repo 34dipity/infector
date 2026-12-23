@@ -128,6 +128,7 @@ import Infector.Ghc.ExpressionForm (
  )
 import Infector.Ghc.MethodDeclarations (MethodDeclarations, methodParent)
 import Infector.Ghc.Syntax (mkFixity, multiWayIf, parallelStatement, renamedForm, rewriteGuardedAlternatives, statementForm, typedForm, wrapExpression, writtenName)
+import Infector.Protocol.Manifest (SkipReason (UnexpandedDo))
 import Language.Haskell.Syntax.Extension (XOverLit)
 
 -- | A use of an identifier that the traversal reaches.
@@ -157,6 +158,8 @@ data Visitor = Visitor
     , visitAlternatives :: NonEmpty (LGRHS GhcTc (LHsExpr GhcTc)) -> Maybe (TcM (NonEmpty (LGRHS GhcTc (LHsExpr GhcTc))) -> TcM (NonEmpty (LGRHS GhcTc (LHsExpr GhcTc))))
     , operandAt :: SrcSpan -> Maybe ConditionPosition
     , visitCondition :: NonEmpty Text -> Bool -> ConditionPosition -> LHsExpr GhcTc -> LHsExpr GhcTc -> TcM (LHsExpr GhcTc)
+    , visitSkipped :: SkipReason -> SrcSpan -> TcM ()
+    -- ^ Called with each written form that the traversal reaches and doesn't enter.
     }
 
 type ConditionPosition :: Type
@@ -359,7 +362,7 @@ expressionBody visit context node@(L location body) = case typedForm body of
         pure $! HsLet extension rewrittenBinds rewrittenInner
     Do extension flavour qualifiers
         | flavour `elem` [ListComp, MonadComp] -> rebuilt (HsDo extension flavour <$!> located (statements visit (flavour == ListComp) context) qualifiers)
-        | otherwise -> skip
+        | otherwise -> node <$ visitSkipped visit UnexpandedDo (getLocA node)
     List extension elements -> rebuilt (ExplicitList extension <$!> traverse (expression visit context) elements)
     RecordConstruction extension constructor fields -> visitIdentifierOr (rebuilt (RecordCon extension constructor <$!> recordFields fields))
     Signature extension inner signature -> rebuilt ((\rewritten -> ExprWithTySig extension rewritten signature) <$!> expression visit context inner)

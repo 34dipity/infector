@@ -6,13 +6,26 @@ The fixtures import the @template-haskell@ package, which a session exposes on r
 module SkippedFormTests (skippedFormTests) where
 
 import Control.Monad (filterM)
-import Data.Foldable (for_)
+import Data.ByteString qualified as ByteString
+import Data.Foldable (for_, toList)
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Text (Text)
 import Harness.Session (Harness, Optimisation (O0), PluginUse (WithPlugin), compileWithPackages)
 import Harness.Workspace (withWorkspace)
+import Infector.Protocol.Manifest (SkippedRegion (SkippedRegion), parseSkipReason, renderSkipReason)
 import Outcomes (assertCompiled)
-import SwitchBuilds (activeEnvironment, instrumentedRequest, plainRequest, printing, programSession, runProgram, siteId)
-import SwitchPrograms (Program (Program, programBaseline, programDirectory, programModules), Site (Site), Variant (PlusToMinus), activeLines, operatorAt)
+import PluginSessions (interfaceOf, manifestSuffix)
+import SwitchBuilds (activeEnvironment, instrumentedRequest, moduleManifestSkipping, plainRequest, printing, programSession, runProgram, siteId)
+import SwitchPrograms (
+    Occurrence (Occurrence),
+    Program (Program, programBaseline, programDirectory, programModules),
+    Site (Site),
+    Variant (PlusToMinus),
+    activeLines,
+    mutantRecord,
+    occurrenceSpan,
+    operatorAt,
+ )
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
@@ -35,7 +48,24 @@ skippedFormTests harness =
                 mutant <- siteId site
                 run <- runProgram workspace (activeEnvironment mutant)
                 run @?= printing (activeLines notations site)
+        , testCase "lists an unexpanded do block as a skipped region beside the enclosed plus signs" . withWorkspace $ \workspace -> do
+            session <- programSession workspace notations (programModules notations)
+            result <- compileWithPackages ["template-haskell"] harness (instrumentedRequest WithPlugin workspace O0 notations session)
+            assertCompiled result
+            mutants <- traverse mutantRecord enclosedPluses
+            regions <- skippedAs "applicative-do" (Occurrence "Main.hs" 15 10 55 "do { a <- Just 3; b <- Just 4; pure (a + b) }")
+            expected <- moduleManifestSkipping workspace session notations "Main" "Main.hs" mutants [] regions
+            written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main"
+            written @?= expected
         ]
+
+-- | The skipped region of the occurrence, with the reason that manifests spell as this code.
+skippedAs :: Text -> Occurrence -> IO [SkippedRegion]
+skippedAs code occurrence = do
+    let reasons = toList (parseSkipReason code)
+    map renderSkipReason reasons @?= [code]
+    site <- occurrenceSpan occurrence
+    pure (map (SkippedRegion site) reasons)
 
 -- | A program with plus signs below a negation, a cost-center pragma, an unexpanded @do@ block, arrow notation, a quote, and a static form.
 notations :: Program

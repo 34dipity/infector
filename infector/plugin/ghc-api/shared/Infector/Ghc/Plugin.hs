@@ -288,6 +288,7 @@ inspect catalog target summary env = do
     guardNames <- newTcRef Map.empty
     proofInputs <- newTcRef Map.empty
     pairInputs <- newTcRef Map.empty
+    unentered <- newTcRef []
     let byOriginal = foldr (\variant -> Map.insertWith (++) (resolvedOriginal variant) [variant]) Map.empty variants
         alternativeKey variant = (resolvedOperator variant, variantName (resolvedDecision variant), resolvedReplacement variant)
         inspection =
@@ -343,7 +344,7 @@ inspect catalog target summary env = do
                             let pairs = conditionPairs scalars switches node result
                             updTcRef pairInputs (Map.unionWith (<>) (Map.fromListWith (<>) [(key, [term]) | (key, term) <- pairs]))
                         pure result
-             in rewriteOccurrences methods (Visitor (visitOccurrence inspection bound) region (proofRegion guardedTree) (maybe (const Nothing) (const operands) condition) (\declarations coverage form node body -> if spliceOutput 0 runs (getLocA node) then pure body else predicate declarations coverage form node body)) declaration
+             in rewriteOccurrences methods (Visitor (visitOccurrence inspection bound) region (proofRegion guardedTree) (maybe (const Nothing) (const operands) condition) (\declarations coverage form node body -> if spliceOutput 0 runs (getLocA node) then pure body else predicate declarations coverage form node body) (\reason site -> updTcRef unentered ((reason, site) :))) declaration
     rewritten <- traverse rewrite (tcg_binds env)
     switched <- Map.toList . fmap fst <$> readTcRef guards
     result <-
@@ -353,7 +354,8 @@ inspect catalog target summary env = do
     decided <- reverse <$> readTcRef decisions
     evidence <- readTcRef proofInputs
     peers <- readTcRef pairInputs
-    skipped <- catMaybes <$> traverse (spliceRegion inspection) (Set.toList (Set.fromList runs))
+    forms <- readTcRef unentered
+    skipped <- catMaybes <$> traverse (skippedRegion inspection) (nubOrdOn (first fromEnum) (map (SpliceOutput,) runs <> [(reason, site) | (reason, RealSrcSpan site _) <- forms]))
     let records = (instrumentation decided){instrumentationSkippedRegions = skipped}
         file = sourceFilePath (mutableSourceFile target)
         originalProofs
@@ -367,13 +369,13 @@ inspect catalog target summary env = do
     manifest <- liftIO (evaluate (encodeManifest (mutableManifest target (withIgnoreDirectives directives (withProofInputs records proofs)))))
     pure (result, manifest)
 
--- | The skipped region of a splice whose expression stands in the module's own source file.
-spliceRegion :: Inspection -> RealSrcSpan -> TcM (Maybe SkippedRegion)
-spliceRegion inspection run = do
+-- | The skipped region of a span that the plugin left for this reason, if the span stands in the module's own source file.
+skippedRegion :: Inspection -> (SkipReason, RealSrcSpan) -> TcM (Maybe SkippedRegion)
+skippedRegion inspection (reason, run) = do
     let (file, a, b, c, d) = (Text.pack (unpackFS (srcSpanFile run)), srcSpanStartLine run, srcSpanStartCol run, srcSpanEndLine run, srcSpanEndCol run)
     own <- inOwnFile inspection (Text.unpack (sourceFileAt (inspectionLexedSource inspection) file a))
     site <- orAbsorb (first (UnrepresentableSpan file a b c d) (sourceSpan a b c d))
-    pure (if own then Just (SkippedRegion site SpliceOutput) else Nothing)
+    pure (if own then Just (SkippedRegion site reason) else Nothing)
 
 -- | What the visit of each use of an identifier needs and collects while the plugin inspects a module.
 type Inspection :: Type
