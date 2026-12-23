@@ -23,6 +23,7 @@ import RecompilationTests (recompilationTests)
 import RejectionTests (rejectionTests)
 import ReplacementTests (replacementTests)
 import SeparateFormTests (separateFormTests)
+import SkippedFormTests (skippedFormTests)
 import SpliceTests (spliceTests)
 import SweepTests (sweepTests)
 import Test.Tasty (adjustOption, defaultMain, testGroup)
@@ -54,6 +55,7 @@ main = do
             , replacementTests harness
             , nonCandidateTests harness
             , spliceTests harness
+            , skippedFormTests harness
             , uncoveredTests harness
             , absorbedFailureTests harness
             , traceTests harness
