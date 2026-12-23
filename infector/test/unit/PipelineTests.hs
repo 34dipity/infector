@@ -25,7 +25,7 @@ import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, currentHashes, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, currentHashes, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
@@ -239,6 +239,22 @@ pipelineTests =
             , testCase "writes each line with one line feed in UTF-8, an empty line and a non-ASCII line included" $
                 [standardErrorBytes lines' | lines' <- [[], ["infector: a", "", "infector: Élan データ"]]]
                     @?= ["", "infector: a\n\ninfector: \xC3\x89lan \xE3\x83\x87\xE3\x83\xBC\xE3\x82\xBF\n"]
+            , testCase "relays a helper's short standard error as it is, with a last line feed where one is missing, and nothing for none" $
+                map relayedError ["", "fatal: bad revision\n", "error: first\nerror: last"] @?= ["", "fatal: bad revision\n", "error: first\nerror: last\n"]
+            , testCase "cuts a helper's long standard error to its last bytes, from the start of a line where the cut leaves one" $ do
+                let line = ByteString.replicate 99 120 <> "\n"
+                    lastLine = ByteString.replicate (relayedErrorLimit - 1) 120 <> "\n"
+                relayedError (ByteString.concat (replicate 50 line)) @?= ByteString.concat (replicate 40 line)
+                relayedError ("first\n" <> lastLine) @?= lastLine
+                relayedError (ByteString.replicate 5000 120) @?= ByteString.replicate relayedErrorLimit 120 <> "\n"
+            , testProperty "relays the same end of a helper's standard error from its last bytes beyond the limit, an end of whole lines within the limit" $ property $ do
+                written <- forAll (ByteString.pack <$> Gen.list (Range.linear 0 9000) (Gen.frequency [(1, pure 10), (60, pure 120)]))
+                let end = relayedError written
+                    terminated = if "\n" `ByteString.isSuffixOf` written then written else written <> "\n"
+                relayedError (ByteString.takeEnd (relayedErrorLimit + 1) written) === end
+                assert (ByteString.length end <= relayedErrorLimit + 1)
+                assert (ByteString.null written == ByteString.null end)
+                assert (ByteString.null end || end `ByteString.isSuffixOf` terminated)
             , testCase "writes a multi-line campaign failure as one line feed after each of its lines" $ do
                 layout <- either (assertFailure . show) pure (parseSourcePath "src/Layout.hs")
                 standardErrorBytes (fst (interpretedExit (Right (CampaignStopped (ModuleInternalError layout "first\nsecond\n")))))
