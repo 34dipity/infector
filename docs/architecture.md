@@ -906,15 +906,15 @@ On its own, cabal never noticed a file that no stanza lists, and the splice pick
 Cabal compiled each module once with `-dynamic-too`, so the splice ran once per clean build, and the static and dynamic objects carried the same digest.
 The splice added about 5 to 15 ms of compile time.
 
-The package `infector` contains a library and the `infector` executable.
-Its library keeps decisions that depend only on values under `Infector.Core`.
+The package `infector` contains a public library, the private library `internal`, and the `infector` executable.
+The private library keeps decisions that depend only on values under `Infector.Core`.
 It keeps effects on files, clocks, the environment, and processes under `Infector.Adapter`.
 The CLI never links the `ghc` library, so one executable serves every supported GHC version.
 The manifest and the session file carry format numbers, and the tests of the plugin and the CLI share the same golden files.
 Those golden files live in `infector/plugin/fixtures/contract/`.
-The main `infector` library compiles `infector/plugin/protocol` alongside the campaign modules.
+The private library `internal` of `infector` compiles `infector/plugin/protocol` alongside the campaign modules.
 The two packages share one implementation of the digest, mutation ID, session file, and source positions.
-The campaign library [exposes the protocol types in its signatures](adr/expose-the-protocol-types-used-by-campaign-clients.md).
+The public library of `infector` [exposes the module `Infector` alone](adr/expose-one-module-as-the-campaign-library.md), which reexports the protocol types in campaign signatures.
 The CLI never depends on the package `infector-plugin`.
 The manifest reader lives in the CLI, because it uses a JSON library that the plugin can't depend on.
 Round-trip properties with the shared encoder and the golden manifest keep that reader compatible with the plugin.
@@ -1437,8 +1437,8 @@ The guard checks the leader's exit with `waitid` and the flags `WEXITED`, `WNOHA
 Even on a normal exit, the guard ends any remaining members of the group before it reaps the leader.
 The group ID stays reserved until the guard sends its last signal.
 The guard distinguishes a failure to start from the command's exit status or signal.
-Library callers can pass `newGuardedSupervisor` an action that returns the matching CLI's absolute path.
-`newSupervisor` starts commands directly and leaves no guard to act after the caller dies.
+The executable passes `newGuardedSupervisor` an action that returns its own absolute path.
+`interpretProject`, the interpreter that the public library exports, uses `newSupervisor`, which starts commands directly and leaves no guard to act after the caller dies.
 The executable links with `-threaded`.
 The record [run test suites as opaque processes](adr/run-test-suites-as-opaque-processes.md) explains why the engine treats each suite as an opaque process.
 

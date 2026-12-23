@@ -25,7 +25,7 @@ A separate package would then have required another library boundary or a copy o
 ## Consequences
 
 A normal installation builds the CLI.
-Both tools now use the [public campaign library](expose-the-protocol-types-used-by-campaign-clients.md) for their protocol types.
+Both tools now use the [private library `internal`](expose-one-module-as-the-campaign-library.md) for their protocol types.
 
 ## Confirmation
 
