@@ -153,6 +153,7 @@ wholeRunTests infector =
             , testCase "ends a failure marker beside cabal's status 0 with the status 5" (failureMarker infector)
             , testCase "ends a run without cabal on the search path with the status 5" (cabalMissing infector)
             , testCase "ends a report destination in a missing directory with the status 5 before the dry run of a project file makes the workspace" (missingReportDirectory infector)
+            , testCase "leaves an empty dist-infector where one report destination lies in it and the directory of another is missing" (emptyWorkspaceAfterRefusal infector)
             , testCase "relays the end of the standard error of a failed build of the bundled plugin before the provision's line" (failedPluginBuild infector)
             , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
             , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
@@ -857,6 +858,20 @@ missingReportDirectory infector = withProject $ \project -> do
     run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
     workspace <- doesPathExist (projectDirectory project </> "dist-infector")
     (runExitCode run, runStandardError run, runStandardOutput run, workspace) @?= (ExitFailure 5, standardErrorBytes [line], "", False)
+
+{- | The standard scenario with one report destination in the workspace and one whose directory doesn't exist.
+The run makes the build directory for the first destination and ends at the second, before it writes the ignore file.
+The build directory thus stays empty, and git lists no empty directory.
+-}
+emptyWorkspaceAfterRefusal :: FilePath -> Assertion
+emptyWorkspaceAfterRefusal infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let arguments = take 5 (campaignArguments project) <> ["--report", "json=dist-infector/report.json", "--report", "json=missing/report.json"]
+        line = abortLine (ResolveReportDestination (projectDirectory project </> "missing/report.json") id)
+    run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    left <- listDirectory (projectDirectory project </> "dist-infector")
+    (runExitCode run, runStandardError run, runStandardOutput run, left) @?= (ExitFailure 5, standardErrorBytes [line], "", [])
 
 {- | The standard scenario with the relative report destination @dist-infector/report.json@ in a project that holds no workspace yet.
 The run makes the build directory before it checks the destination, so the campaign completes and the workspace holds the report.
