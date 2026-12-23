@@ -1954,9 +1954,16 @@ The pre-push hook runs `mise run check` and then `mise run e2e`.
 The required GitHub check runs `mise run check:ci` on pull requests and merge groups.
 It checks the tracked source files, workflows, report schema, and archive layout with standalone tools.
 HLint enforces the global restrictions and the rules for pure core modules even where source files suppress hints.
-Changes to Cabal descriptions, project files, tools, or dependency policy also run `mise run check:packages` and `mise run advisories` on GitHub.
+Changes to Cabal descriptions, project files, tools, or the policy package also run `mise run check:packages` and `mise run advisories` on GitHub.
 The package check uses the same component dependency and test suite rules as `repository-gates check`.
+The same changes then run `mise run test:gates`, the fast suite of the gates themselves.
 The [local verification decision](adr/run-full-verification-locally.md) describes when contributors run `mise run check:local`.
+The workflow `full-verification` runs `mise run check`, `mise run e2e`, and the tasks of `mise run test:compilers` on a hosted Linux runner.
+It runs every week on `main` and on request for any ref, and no ruleset requires it.
+The record [run full verification weekly on hosted Linux](adr/run-full-verification-weekly-on-hosted-linux.md) explains the schedule.
+The suites `gates`, `gates-e2e`, and `infector-e2e` and the executable `check-distribution` fail a run whose pattern selects no test.
+A pattern that joins alternatives by `||` at its top level fails when one of them selects none.
+A task that names its tests by pattern thus fails after a rename, where tasty alone passes a run of 0 tests.
 The record [write project automation in Haskell](adr/write-project-automation-in-haskell.md) explains why the gates are Haskell programs behind thin `mise` tasks.
 
 `repository-gates check` runs ten gates in a fixed order.
@@ -2070,6 +2077,7 @@ A failed pin runs nothing more, a failed refresh still runs the control, and a f
 A scan that couldn't run leaves the count out, and the status is 1 when any step failed or didn't run.
 The command has limits.
 The path `/dev/null` exists on POSIX systems alone.
+The scan reads `cabal.project.freeze` alone, so the freeze files of the other supported compilers pass unread.
 The freeze file holds no tool that `mise.toml` pins, so the scan never matches an advisory on cabal-install.
 It matches an advisory on the compiler only when the advisory names the package `ghc`, which the freeze file pins for the plugin.
 Nor does it match an advisory on a library of the operating system that a package links.
