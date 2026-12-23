@@ -37,6 +37,7 @@ module SwitchPrograms (
     validationPluses,
     negateCatalog,
     divideCatalog,
+    conversionCatalog,
     untouchedSite,
     shadowedPluses,
     nestedPlus,
@@ -1398,6 +1399,13 @@ negateCatalog = replacingPlus "plus-to-negate" (variable gHC_INTERNAL_NUM "negat
 -- | The product's catalog with @plus-to-divide@ in place of its variant for the plus sign.
 divideCatalog :: Catalog
 divideCatalog = replacingPlus "plus-to-divide" (variable gHC_INTERNAL_REAL "/")
+
+{- | The product's catalog with @plus-to-conversion@ in place of its variant for the plus sign.
+The replacement @fromIntegral@ takes two type arguments, so it can't take the dictionary that follows the one type argument of a plus sign.
+Under @-Widentities@, the desugarer asks for the type of that application and panics.
+-}
+conversionCatalog :: Catalog
+conversionCatalog = replacingPlus "plus-to-conversion" (variable gHC_INTERNAL_REAL "fromIntegral")
 
 -- | Two valid replacements and an ill-typed replacement for the same plus sign.
 timesCatalog :: Catalog

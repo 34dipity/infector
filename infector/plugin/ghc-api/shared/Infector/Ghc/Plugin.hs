@@ -491,11 +491,12 @@ visitPredicate inspection (ConditionNames operator negation identity spellings) 
                     Right True -> do
                         rejection <- validateExpressions node (negateCondition negation node)
                         case rejection of
-                            Just reason -> pure (rejectedSwitch reason key, rewritten)
+                            Just (reason, detail) -> pure (refuse reason (Text.pack detail) (Just replacement), rewritten)
                             Nothing -> do
                                 guard <- guardOf inspection (mutantIdOf key)
                                 pure (Switch key declarations Nothing, switchCondition guard negation identity rewritten)
-                    _ -> pure (refuse SpanTextMismatch "preprocessed replacement" (Just replacement), rewritten)
+                    Right False -> pure (refuse SpanTextMismatch "preprocessed replacement" (Just replacement), rewritten)
+                    Left exception -> pure (refuse ValidationException (Text.pack (raised "preprocessing the replacement" exception)) (Just replacement), rewritten)
         updTcRef (inspectionDecisions inspection) (record :)
         pure result
     | otherwise = pure rewritten
@@ -570,7 +571,7 @@ visitOccurrence inspection spellings occurrence
                         replacement <- if isDataOcc (getOccName name) then dataConWorkId <$> tcLookupDataCon name else tcLookupId name
                         rejection <- validation replacement occurrence
                         case rejection of
-                            Just reason -> pure (rejectedSwitch reason key, Nothing)
+                            Just (reason, detail) -> pure (rejectedWith reason detail key, Nothing)
                             Nothing -> do
                                 guard <- guardOf inspection (mutantIdOf key)
                                 pure (decided, Just (guard, replacement))
@@ -591,39 +592,43 @@ raised step (SomeException exception) = step <> " raised an exception: " <> disp
 
 {- | The reason why validation rejects the switch of the occurrence to this replacement, or nothing when the switch passes.
 The plugin desugars the original use and the replacement's use alone, each inside the occurrence's wrappers.
-A desugaring that fails, reports an error, or throws gives @desugar-diagnostic@.
+A desugaring that fails or reports an error gives @desugar-diagnostic@.
 When both succeed, Core Lint runs with the fragment's free variables in scope and without the check of fixed representation.
 It checks the replacement only when the original passes.
-A Lint that fails or throws gives @core-lint@, and two Core types that differ give @type-mismatch@.
+A Lint that fails gives @core-lint@, and two Core types that differ give @type-mismatch@.
 Validation catches the synchronous exceptions of its own steps, and an asynchronous exception passes through.
+A step that throws gives @validation-exception@ with a detail that names the step and gives the exception's text.
 -}
-validation :: Id -> Occurrence -> TcM (Maybe RejectionReason)
+validation :: Id -> Occurrence -> TcM (Maybe (RejectionReason, String))
 validation _ occurrence
-    | occurrencePatternInput occurrence && isDataOcc (getOccName (occurrenceName occurrence)) = pure (Just PatternMatchCoverage)
+    | occurrencePatternInput occurrence && isDataOcc (getOccName (occurrenceName occurrence)) = pure (Just (PatternMatchCoverage, ""))
 validation replacement occurrence = validateExpressions (occurrenceNode occurrence) (L (getLoc (occurrenceNode occurrence)) (replacementUse replacement occurrence))
 
-validateExpressions :: LHsExpr GhcTc -> LHsExpr GhcTc -> TcM (Maybe RejectionReason)
+validateExpressions :: LHsExpr GhcTc -> LHsExpr GhcTc -> TcM (Maybe (RejectionReason, String))
 validateExpressions originalNode replacementNode = do
-    original <- desugared originalNode
-    patched <- desugared replacementNode
+    original <- desugared "desugaring the original" originalNode
+    patched <- desugared "desugaring the replacement" replacementNode
     flags <- getDynFlags
-    case (original, patched) of
-        (Just originalCore, Just patchedCore) -> do
+    case (,) <$> original <*> patched of
+        Right (originalCore, patchedCore) -> do
             linted <- liftIO (tryJust synchronous (evaluate (all (passesLint flags) [originalCore, patchedCore])))
             compared <- liftIO (tryJust synchronous (evaluate (exprType originalCore `eqType` exprType patchedCore)))
             pure $ case (linted, compared) of
+                (Left exception, _) -> Just (ValidationException, raised "linting the Core" exception)
+                (Right False, _) -> Just (CoreLint, "")
+                (Right True, Left exception) -> Just (ValidationException, raised "comparing the Core types" exception)
+                (Right True, Right False) -> Just (TypeMismatch, "")
                 (Right True, Right True) -> Nothing
-                (Right True, _) -> Just TypeMismatch
-                _ -> Just CoreLint
-        _ -> pure (Just DesugarDiagnostic)
+        Left rejection -> pure (Just rejection)
   where
-    desugared :: LHsExpr GhcTc -> TcM (Maybe CoreExpr)
-    desugared expression = do
+    desugared :: String -> LHsExpr GhcTc -> TcM (Either (RejectionReason, String) CoreExpr)
+    desugared step expression = do
         environment <- getEnv
         attempt <- liftIO (tryJust synchronous (runIOEnv environment (initDsTc (dsLExpr expression))))
         pure $ case attempt of
-            Right (messages, Just core) | null (getErrorMessages messages) -> Just core
-            _ -> Nothing
+            Right (messages, Just core) | null (getErrorMessages messages) -> Right core
+            Right _ -> Left (DesugarDiagnostic, "")
+            Left exception -> Left (ValidationException, raised step exception)
 
     passesLint :: DynFlags -> CoreExpr -> Bool
     passesLint flags core = isNothing (lintExpr (lintConfig flags core) core)

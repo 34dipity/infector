@@ -12,8 +12,8 @@ import Data.Text.IO qualified as Text
 import Harness.Session (Harness, Optimisation (O0))
 import Harness.Workspace (copyFixture, withWorkspace)
 import PluginSessions (interfaceOf, manifestSuffix)
-import SwitchBuilds (buildInstrumented)
-import SwitchPrograms (Program (programDirectory), preprocessed)
+import SwitchBuilds (buildInstrumented, buildWith, catalogPlugin)
+import SwitchPrograms (Program (programDirectory), conversionCatalog, preprocessed, validation)
 import System.Directory (getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
@@ -34,6 +34,14 @@ validationExceptionTests harness =
             (result, _) <- buildInstrumented harness workspace O0 preprocessed{programDirectory = directory} ["NoMacro.hs"]
             manifest <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "NoMacro"
             rejections manifest @?= [("validation-exception", "preprocessing the replacement raised an exception"), ("replacement-reads-differently", "section")]
+        , testCase "names the panic of a desugarer that reads an ill-typed replacement" . withWorkspace $ \workspace -> do
+            directory <- copyFixture workspace (programDirectory validation)
+            let source = directory </> "Validation.hs"
+            written <- Text.readFile source
+            Text.writeFile source ("{-# OPTIONS_GHC -Widentities #-}\n" <> written)
+            (result, _) <- buildWith (catalogPlugin (Just conversionCatalog)) harness workspace O0 validation{programDirectory = directory} ["Validation.hs"]
+            manifest <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Validation"
+            rejections manifest @?= replicate 3 ("validation-exception", "desugaring the replacement raised an exception")
         ]
 
 {- | The reason of each rejected candidate that the manifest lists, with its detail up to the first colon.
