@@ -145,6 +145,7 @@ wholeRunTests infector =
         , testCase "names the build of the bundled plugin on standard error before the build starts, which waits until the test has read the line" (pluginBuildLine infector)
         , testCase "selects mutants by a diff with a byte beyond ASCII under LANG=C and completes the campaign" (nonAsciiDiff infector)
         , testCase "writes nothing of the standard error of cabal path, git, ghc --info, and ghc-pkg when each ends with 0" (quietHelpers infector)
+        , testCase "writes the report to dist-infector/report.json in a project without a workspace" (reportInWorkspace infector)
         , testGroup
             "failures"
             [ testCase "ends a build that failed with the status 4" (cabalEnds infector "1" (ExitFailure 4) (BuildFailedWithStatus 1))
@@ -854,6 +855,16 @@ missingReportDirectory infector = withProject $ \project -> do
     run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
     workspace <- doesPathExist (projectDirectory project </> "dist-infector")
     (runExitCode run, runStandardError run, runStandardOutput run, workspace) @?= (ExitFailure 5, standardErrorBytes [line], "", False)
+
+{- | The standard scenario with the relative report destination @dist-infector/report.json@ in a project that holds no workspace yet.
+The run makes the build directory before it checks the destination, so the campaign completes and the workspace holds the report.
+-}
+reportInWorkspace :: FilePath -> Assertion
+reportInWorkspace infector = withProject $ \project -> do
+    (scenario, statuses) <- standardScenario project
+    run <- runScenario infector project{projectReport = "dist-infector" </> "report.json"} scenario
+    endsWith (ExitFailure 1) run
+    reportIs project{projectReport = projectDirectory project </> "dist-infector" </> "report.json"} ["layout-test"] statuses
 
 {- | The standard scenario with a standard error that no line can reach, since it's a pipe without a reader.
 Every line of infector fails to arrive, and the campaign still ends with its report and its status.
