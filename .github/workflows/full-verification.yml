@@ -17,7 +17,7 @@ jobs:
   verify:
     name: full verification
     if: github.event_name != 'schedule' || github.repository == 'P4suta/infector'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 330
     permissions:
       contents: read
@@ -51,7 +51,7 @@ jobs:
     name: report a scheduled run that failed or ran out of time
     needs: verify
     if: ${{ always() && github.event_name == 'schedule' && needs.verify.result != 'success' && needs.verify.result != 'skipped' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       issues: write # SAFETY: the job only opens the issue of a failed scheduled run or comments on the open one
