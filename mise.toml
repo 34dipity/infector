@@ -23,6 +23,13 @@ macos-arm64 = { asset_pattern = "hlint-*-x86_64-osx.tar.gz" }
 [tool_alias]
 ghc = "asdf:mise-plugins/mise-ghcup"
 
+[vars]
+ghc_9_14_1 = "ghc@ref:9.14.1 cabal@3.16.1.0"
+ghc_9_12_4 = "ghc@ref:9.12.4 cabal@3.18.2.0"
+ghc_9_12_1 = "ghc@ref:9.12.1 cabal@3.16.1.0"
+ghc_9_10_3 = "ghc@ref:9.10.3 cabal@3.18.2.0"
+ghc_9_10_1 = "ghc@ref:9.10.1 cabal@3.16.1.0"
+
 [tasks.check]
 description = "Run every repository gate, then the fast policy test suites"
 run = [
@@ -103,13 +110,7 @@ run = [
     "--offline",
   ] },
   { task = "advisories" },
-  { task = "test:compatibility" },
-  { task = "test:plugin-ghc-9.12" },
-  { task = "test:compatibility-ghc-9.12" },
-  { task = "test:distribution-ghc-9.12" },
-  { task = "test:plugin-ghc-9.10" },
-  { task = "test:compatibility-ghc-9.10" },
-  { task = "test:distribution-ghc-9.10" },
+  { task = "test:compilers" },
 ]
 
 [tasks."test:report-schema"]
@@ -132,13 +133,41 @@ run = "cabal run -v0 infector-policy:exe:repository-gates -- format"
 description = "Build the fast test suites and run each of them, also after a failing one"
 run = "cabal run -v0 infector-policy:exe:repository-gates -- test"
 
+[tasks."test:gates"]
+description = "Build and run the fast suite of the repository gates themselves"
+run = "cabal test --test-show-details=failures infector-policy:test:gates"
+
 [tasks.e2e]
 description = "Build the end-to-end test suites and run each of them, also after a failing one"
 run = "cabal run -v0 infector-policy:exe:repository-gates -- e2e"
 
+[tasks."test:compilers"]
+description = "Run the checks of every other supported compiler"
+run = [
+  { task = "test:compatibility" },
+  { task = "test:ghc-9.12" },
+  { task = "test:ghc-9.10" },
+]
+
+[tasks."test:ghc-9.12"]
+description = "Run the plugin, compatibility, and distribution checks of GHC 9.12"
+run = [
+  { task = "test:plugin-ghc-9.12" },
+  { task = "test:compatibility-ghc-9.12" },
+  { task = "test:distribution-ghc-9.12" },
+]
+
+[tasks."test:ghc-9.10"]
+description = "Run the plugin, compatibility, and distribution checks of GHC 9.10"
+run = [
+  { task = "test:plugin-ghc-9.10" },
+  { task = "test:compatibility-ghc-9.10" },
+  { task = "test:distribution-ghc-9.10" },
+]
+
 [tasks."test:compatibility"]
 description = "Build and run the bundled plugin with GHC 9.14.1 and its frozen dependencies"
-run = """mise x ghc@ref:9.14.1 cabal@3.16.1.0 -- cabal test \\
+run = """mise x {{vars.ghc_9_14_1}} -- cabal test \\
   --project-file=cabal.project.ghc-9.14.1 infector:test:infector-e2e \\
   --test-option=-p --test-option='/builds the bundled plugin without configuration/'"""
 
@@ -146,8 +175,8 @@ run = """mise x ghc@ref:9.14.1 cabal@3.16.1.0 -- cabal test \\
 description = "Build the bundled plugin and run its suites with GHC 9.12.4 and its frozen dependencies"
 run = [
   # Cabal looks up the registered library of the package to run either suite, so the library builds first.
-  "mise x ghc@ref:9.12.4 cabal@3.18.2.0 -- cabal build --project-file=cabal.project.ghc-9.12.4 --builddir=dist-newstyle/ghc-9.12.4 infector-plugin",
-  """mise x ghc@ref:9.12.4 cabal@3.18.2.0 -- cabal test \\
+  "mise x {{vars.ghc_9_12_4}} -- cabal build --project-file=cabal.project.ghc-9.12.4 --builddir=dist-newstyle/ghc-9.12.4 infector-plugin",
+  """mise x {{vars.ghc_9_12_4}} -- cabal test \\
   --project-file=cabal.project.ghc-9.12.4 --builddir=dist-newstyle/ghc-9.12.4 \\
   infector-plugin:test:infector-plugin-test infector-plugin:test:infector-plugin-compile-test""",
 ]
@@ -156,8 +185,8 @@ run = [
 description = "Build the bundled plugin and run its suites with GHC 9.10.3 and its frozen dependencies"
 run = [
   # Cabal looks up the registered library of the package to run either suite, so the library builds first.
-  "mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- cabal build --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 infector-plugin",
-  """mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- cabal test \\
+  "mise x {{vars.ghc_9_10_3}} -- cabal build --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 infector-plugin",
+  """mise x {{vars.ghc_9_10_3}} -- cabal test \\
   --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 \\
   infector-plugin:test:infector-plugin-test infector-plugin:test:infector-plugin-compile-test""",
 ]
@@ -165,15 +194,15 @@ run = [
 [tasks."test:compatibility-ghc-9.12"]
 description = "Build the CLI with GHC 9.12.4 and 9.12.1, run its unit and contract suites, and run campaigns through each build"
 run = [
-  "mise x ghc@ref:9.12.4 cabal@3.18.2.0 -- cabal build --project-file=cabal.project.ghc-9.12.4 --builddir=dist-newstyle/ghc-9.12.4 infector",
-  """mise x ghc@ref:9.12.4 cabal@3.18.2.0 -- cabal test \\
+  "mise x {{vars.ghc_9_12_4}} -- cabal build --project-file=cabal.project.ghc-9.12.4 --builddir=dist-newstyle/ghc-9.12.4 infector",
+  """mise x {{vars.ghc_9_12_4}} -- cabal test \\
   --project-file=cabal.project.ghc-9.12.4 --builddir=dist-newstyle/ghc-9.12.4 \\
   infector:test:infector-test infector:test:infector-contract-test""",
   # The bundled plugin case builds the plugin offline, and the proof cases pin statuses that rest on certificates.
-  """mise x ghc@ref:9.12.4 cabal@3.18.2.0 -- cabal test \\
+  """mise x {{vars.ghc_9_12_4}} -- cabal test \\
   --project-file=cabal.project.ghc-9.12.4 --builddir=dist-newstyle/ghc-9.12.4 infector:test:infector-e2e \\
   --test-option=-p --test-option='/builds the bundled plugin without configuration/ || /Boolean campaign/'""",
-  """mise x ghc@ref:9.12.1 cabal@3.16.1.0 -- cabal test \\
+  """mise x {{vars.ghc_9_12_1}} -- cabal test \\
   --project-file=cabal.project.ghc-9.12.1 --builddir=dist-newstyle/ghc-9.12.1 infector:test:infector-e2e \\
   --test-option=-p --test-option='/builds the bundled plugin without configuration/ || /Boolean campaign/'""",
 ]
@@ -184,21 +213,21 @@ run = '''
 set -eu
 cabal build -v0 infector-policy:exe:check-distribution
 suite=$(cabal list-bin -v0 infector-policy:exe:check-distribution)
-mise x ghc@ref:9.12.4 cabal@3.18.2.0 -- "$suite" -p '/the CLI archive alone/'
+mise x {{vars.ghc_9_12_4}} -- "$suite" -p '/the CLI archive alone/'
 '''
 
 [tasks."test:compatibility-ghc-9.10"]
 description = "Build the CLI with GHC 9.10.3 and 9.10.1, run its unit and contract suites, and run campaigns through each build"
 run = [
-  "mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- cabal build --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 infector",
-  """mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- cabal test \\
+  "mise x {{vars.ghc_9_10_3}} -- cabal build --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 infector",
+  """mise x {{vars.ghc_9_10_3}} -- cabal test \\
   --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 \\
   infector:test:infector-test infector:test:infector-contract-test""",
   # The bundled plugin case builds the plugin offline, and the proof cases pin statuses that rest on certificates.
-  """mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- cabal test \\
+  """mise x {{vars.ghc_9_10_3}} -- cabal test \\
   --project-file=cabal.project.ghc-9.10.3 --builddir=dist-newstyle/ghc-9.10.3 infector:test:infector-e2e \\
   --test-option=-p --test-option='/builds the bundled plugin without configuration/ || /Boolean campaign/'""",
-  """mise x ghc@ref:9.10.1 cabal@3.16.1.0 -- cabal test \\
+  """mise x {{vars.ghc_9_10_1}} -- cabal test \\
   --project-file=cabal.project.ghc-9.10.1 --builddir=dist-newstyle/ghc-9.10.1 infector:test:infector-e2e \\
   --test-option=-p --test-option='/builds the bundled plugin without configuration/ || /Boolean campaign/'""",
 ]
@@ -209,7 +238,7 @@ run = '''
 set -eu
 cabal build -v0 infector-policy:exe:check-distribution
 suite=$(cabal list-bin -v0 infector-policy:exe:check-distribution)
-mise x ghc@ref:9.10.3 cabal@3.18.2.0 -- "$suite" -p '/the CLI archive alone/'
+mise x {{vars.ghc_9_10_3}} -- "$suite" -p '/the CLI archive alone/'
 '''
 
 [tasks.advisories]

@@ -38,8 +38,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           if [ -z "$BASE_SHA" ] || ! git diff --quiet "$BASE_SHA" HEAD -- \
-            'cabal.project*' cabal '*.cabal' '*.project' mise.toml mise.lock .hlint.yaml \
-            policy/app policy/src policy/core-purity.yaml policy/fixtures/advisories; then
+            'cabal.project*' cabal '*.cabal' '*.project' mise.toml mise.lock .hlint.yaml policy; then
             echo 'tools=ghc osv-scanner' >> "$GITHUB_OUTPUT"
           fi
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
@@ -70,3 +69,8 @@ jobs:
             mise run --skip-tools check:packages
           fi
           mise run --skip-tools advisories
+      - name: Run the suite of the gates themselves
+        if: steps.packages.outputs.tools != '' && env.ADVISORIES_ONLY != 'true'
+        env:
+          CABAL_DIR: ${{ runner.temp }}/cabal
+        run: mise run --skip-tools test:gates

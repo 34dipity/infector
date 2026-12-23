@@ -14,9 +14,11 @@ import Control.Exception (onException)
 import Control.Monad (filterM, unless, when)
 import Data.ByteString qualified as ByteString
 import Data.Char (isDigit)
+import Data.Foldable (traverse_)
 import Data.Kind (Type)
 import Data.List (intercalate, isInfixOf, isPrefixOf, sort)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -64,14 +66,36 @@ import System.Directory (
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (equalFilePath, getSearchPath, searchPathSeparator, (</>))
+import System.IO (hPutStrLn, stderr)
 import System.IO.Temp (createTempDirectory, getCanonicalTemporaryDirectory)
-import Test.Tasty (defaultMain, testGroup, withResource)
-import Test.Tasty.HUnit (Assertion, assertFailure, testCase)
+import Test.Tasty (TestTree, defaultIngredients, defaultMainWithIngredients, testGroup, withResource)
+import Test.Tasty.HUnit (Assertion, assertFailure, testCase, (@?=))
+import Test.Tasty.Ingredients (Ingredient (TestManager), tryIngredients)
+import Test.Tasty.Options (OptionSet, lookupOption, setOption, singleOption)
+import Test.Tasty.Patterns.Printer (printAwkExpr)
+import Test.Tasty.Patterns.Types (Expr (Or))
+import Test.Tasty.Runners (TestPattern (TestPattern), parseTestPattern, testsNames)
 
 main :: IO ()
 main = do
     isolateFixtureRepositories
-    defaultMain . withResource startCampaign (removeDirectoryRecursive . campaignScratch) $ \campaign ->
+    defaultMainWithIngredients (refuseEmptySelection : defaultIngredients) (testGroup "infector end to end" [selectionTest, campaignTests])
+
+{- | The entry point's own refusal, which runs without a campaign.
+The test leaves the refusal unrun, so its line on standard error stays out of the report of a passing run.
+-}
+selectionTest :: TestTree
+selectionTest =
+    testCase "takes a run in which one alternative of its pattern matches no test" $
+        isJust (tryIngredients [refuseEmptySelection] selection (testCase "carried" (pure ()))) @?= True
+  where
+    selection :: OptionSet
+    selection = maybe mempty singleOption (parseTestPattern "/carried/ || /a name that no test carries/")
+
+-- | The campaigns, which share one run of infector on a copy of the plain fixture.
+campaignTests :: TestTree
+campaignTests =
+    withResource startCampaign (removeDirectoryRecursive . campaignScratch) $ \campaign ->
         testGroup
             "infector run on a copy of the plain fixture"
             [ testCase "exits with status 1, because one mutant survived and another was never reached" (exitsWithStatusOne =<< campaign)
@@ -88,6 +112,26 @@ main = do
             , gitSelectionTests
             , bundledTests
             ]
+
+{- | Takes the run when an alternative of its pattern matches no test and fails it, and leaves every other run to the next ingredient.
+The tasks that run this suite with another compiler name their tests, and tasty's own reporter passes a run of 0 tests.
+The alternatives are the operands of @||@ at the top of the pattern, so a task that names two tests fails when either name is gone.
+The policy suites hold the same ingredient with its tests, in a module that this package can't list.
+-}
+refuseEmptySelection :: Ingredient
+refuseEmptySelection = TestManager [] $ \options tree ->
+    let TestPattern chosen = lookupOption options
+        matchesNone alternative = null (testsNames (setOption (TestPattern alternative) options) tree)
+     in case filter matchesNone (maybe [Nothing] (map Just . alternatives) chosen) of
+            [] -> Nothing
+            unmatched -> Just (False <$ traverse_ (hPutStrLn stderr . refusal) unmatched)
+  where
+    alternatives :: Expr -> [Expr]
+    alternatives (Or left right) = alternatives left <> alternatives right
+    alternatives expression = [expression]
+
+    refusal :: Maybe Expr -> String
+    refusal = maybe "The suite holds no test." (\expression -> "The pattern " <> printAwkExpr expression <> " matches no test.")
 
 -- | One run of infector on a copy of the plain fixture, and what the assertions inspect after it.
 type Campaign :: Type
