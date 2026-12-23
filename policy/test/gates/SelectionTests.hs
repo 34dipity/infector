@@ -2,7 +2,7 @@
 module SelectionTests (selectionTests) where
 
 import Data.Maybe (isNothing)
-import Selection (refuseEmptySelection)
+import Selection (refuseEmptySelection, selectionIngredients)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
 import Test.Tasty.Ingredients (tryIngredients)
@@ -19,6 +19,9 @@ selectionTests =
         , testCase "leaves a pattern that matches a test, and a run without a pattern, to the next ingredient" $
             [isNothing (tryIngredients [refuseEmptySelection] options selected) | options <- [selecting "/carried/", mempty]]
                 @?= [True, True]
+        , testCase "fails such a run before tasty's own reporter passes it" $ do
+            refused <- sequenceA (tryIngredients selectionIngredients (selecting "/a name that no test carries/") selected)
+            refused @?= Just False
         ]
   where
     selected :: TestTree
