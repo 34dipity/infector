@@ -78,8 +78,8 @@ import Infector.Core.ExitStatus (ExitStatus)
 import Infector.Core.InertText (steersTerminal)
 import Infector.Core.Pipeline (RunOutcome (CampaignStopped, UsageFailed), outcomeExit, standardErrorBytes)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
-import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithSources)
-import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Survived))
+import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithSources, summaryLine)
+import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Survived), summarize)
 import Infector.Core.Workspace (JournalLine (JournalEntry), JournalRecord (recordMutant), decodeJournal)
 import Infector.Protocol.Digest (digestOf, fingerprintOf)
 import Infector.Protocol.Manifest (
@@ -143,6 +143,7 @@ wholeRunTests infector =
         , testCase "writes each line to standard error while the next suite still runs, which waits until the test has read the line" (streamedProgress infector)
         , testCase "ends a campaign with its report and its status also when its standard error can't be written" (closedStandardError infector)
         , testCase "names the build of the bundled plugin on standard error before the build starts, which waits until the test has read the line" (pluginBuildLine infector)
+        , testCase "selects mutants by a diff with a byte beyond ASCII under LANG=C and completes the campaign" (nonAsciiDiff infector)
         , testGroup
             "failures"
             [ testCase "ends a build that failed with the status 4" (cabalEnds infector "1" (ExitFailure 4) (BuildFailedWithStatus 1))
@@ -913,6 +914,19 @@ pluginBuildLine infector = withProject $ \project -> do
     run <- runInfectorReadingError (openingGates project [("infector: building the bundled plugin", "plugin")]) infector (projectRoot project) (projectDirectory project) (bundledArguments project) (bundledEnvironment project scenario)
     passed <- doesFileExist noted
     (runStandardError run, passed, runExitCode run) @?= ("infector: building the bundled plugin, or reusing its cached build\n" <> failureBytes (PluginProvisionFailed "the offline build of lib:infector-plugin failed"), True, ExitFailure 4)
+
+{- | The standard scenario with @--since@ under @LANG=C@, whose Git stand-in writes a changed line with bytes beyond ASCII.
+The line holds a character in UTF-8 and a byte that isn't UTF-8, so neither an ASCII decoder nor a strict UTF-8 decoder takes it.
+The diff covers every line of the file, so the campaign selects every mutant and ends with the standard scenario's counts.
+-}
+nonAsciiDiff :: FilePath -> Assertion
+nonAsciiDiff infector = withProject $ \project -> do
+    (plain, statuses) <- standardScenario project
+    let scenario = plain{scenarioEnvironment = ("LANG", "C") : scenarioEnvironment plain}
+    _ <- prepare infector project scenario
+    writeScript (projectBin project </> "git") ["[ \"$1\" = --literal-pathspecs ] || exit 1", "case \"$2\" in", "  rev-parse) printf '%s\\n' 0123456789abcdef0123456789abcdef01234567 ;;", "  ls-files) ;;", "  diff) printf '@@ -1,0 +1,100 @@\\n+title = \"\\303\\211lan \\351\"\\n' ;;", "  *) exit 1 ;;", "esac"]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
+    (runExitCode run, take 1 (reverse (Char8.lines (runStandardError run)))) @?= (ExitFailure 1, [encodeUtf8 (summaryLine (summarize [status | (_, status, _) <- statuses]))])
 
 {- | Puts a cabal stand-in for the provision of the bundled plugin before the scenario's stand-in, which gets every other command without @XDG_CACHE_HOME@.
 It names GHC 9.14.2 with cabal 3.18.2.0 and a tag of the binary interface, so infector provisions the bundled plugin.

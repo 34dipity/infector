@@ -92,7 +92,7 @@ import Infector.Core.ExitStatus (ExitStatus (Interrupted), ProcessEnd (EndBySign
 import Infector.Core.Interruption (Delivery (SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), RecordedSignal (recordedSignal), recordDelivery)
 import Infector.Core.ProcessEnding (endingOfCode, interruptingSignalOf)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), exitSuccess, exitWith)
-import System.IO (Handle, IOMode (ReadMode, ReadWriteMode), hClose, hGetContents, withBinaryFile)
+import System.IO (Handle, IOMode (ReadMode, ReadWriteMode), hClose, hGetContents, hSetEncoding, mkTextEncoding, withBinaryFile)
 import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.Posix.IO (FdOption (NonBlockingRead), fdToHandle, setFdOption)
 import System.Posix.Process (exitImmediately, getProcessID)
@@ -401,15 +401,18 @@ For a group whose only members are zombies, such as a leader that ended before i
 signalGroup :: Signal -> ProcessID -> IO ()
 signalGroup signal group = void (tryJust (\failure -> guard (isDoesNotExistError failure || isPermissionError failure)) (signalProcessGroup signal group))
 
-{- | Runs the command as a supervised child and gives its exit code and its whole standard output, decoded as the locale says.
+{- | Runs the command as a supervised child and gives its exit code and its whole standard output.
+The output decodes as UTF-8 under any locale, and a byte that isn't UTF-8 becomes a lone surrogate, as in a path that @main@ decodes.
 Its standard input and standard error are @\/dev\/null@.
 A thread reads the output while the supervisor waits, so a child that writes much never blocks on a full pipe.
 After the child's end the supervisor polls for the whole output, since a process outside the child's group may still hold it.
 The record and any other exception end the read as 'stopReading' says.
 -}
 capturedText :: Supervisor -> Ending -> CreateProcess -> IO (ExitCode, String)
-capturedText supervisor ending command =
+capturedText supervisor ending command = do
+    encoding <- mkTextEncoding "UTF-8//ROUNDTRIP"
     withOutput supervisor ending command $ \output child -> do
+        hSetEncoding output encoding
         text <- newEmptyMVar
         reader <- forkIO (try @IOException (hGetContents output >>= \whole -> whole <$ evaluate (length whole)) >>= putMVar text)
         flip onException (stopReading reader output) $ do
