@@ -158,6 +158,8 @@ data InspectionFailure
       UnrepresentableSpan Text Int Int Int Int SpanRejection
     | -- | The type checker reported these rendered errors while the plugin inspected or rewrote the module.
       TypecheckerErrors [String]
+    | -- | Core Lint reported these rendered errors for the Core that the plugin built for the binding with this name.
+      IllTypedBinding String String
     | -- | Inspecting or rewriting the module raised this exception.
       UnexpectedException SomeException
     deriving stock (Show)
@@ -174,6 +176,7 @@ renderInspectionFailure failure = Text.pack $ case failure of
     UnrepresentableSpan file startLine startColumn endLine endColumn rejection ->
         "the span of a candidate in " <> Text.unpack file <> " from " <> position startLine startColumn <> " to " <> position endLine endColumn <> " is no source span: " <> show rejection
     TypecheckerErrors errors -> "the type checker reported errors while the plugin inspected the module: " <> intercalate "; " errors
+    IllTypedBinding binder errors -> "Core Lint rejected the Core that the plugin built for the binding " <> binder <> ": " <> errors
     UnexpectedException exception -> "inspecting the module raised an exception: " <> displayException exception
   where
     rendered :: AbsolutePath -> String

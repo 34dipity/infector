@@ -11,14 +11,28 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
 import Data.Foldable (for_)
 import Data.Kind (Type)
-import GHC.Driver.Plugins (Plugin)
+import GHC.Builtin.Names (ioTyConName)
+import GHC.Builtin.Types (boolTy, stringTy)
+import GHC.Core.Type (mkTyConApp, mkVisFunTyMany)
+import GHC.Driver.Plugins (Plugin (typeCheckResultAction), defaultPlugin)
+import GHC.Iface.Env (lookupOrig)
+import GHC.Tc.Types (TcM)
+import GHC.Tc.Utils.Env (tcLookupId, tcLookupTyCon)
+import GHC.Tc.Utils.Monad (updateEps_)
+import GHC.Types.Id (mkVanillaGlobal)
+import GHC.Types.Name.Occurrence (mkVarOcc)
+import GHC.Types.TyThing (TyThing (AnId))
+import GHC.Types.TypeEnv (extendTypeEnv)
+import GHC.Unit.External (ExternalPackageState (eps_PTE))
+import GHC.Unit.Types (ghcInternalUnit, mkModule)
 import Harness.Observation (Observation, comparisonDeadline, firstDifference, observeRun)
-import Harness.Session (Harness, Optimisation, PluginUse (WithHelper, WithPlugin))
+import Harness.Session (CompileResult (resultOutcome), Diagnostic (diagnosticText), Harness, Optimisation (O0), Outcome (Compiled, NotCompiled), PluginUse (WithHelper, WithPlugin), compile)
 import Harness.SourceChange (SourceChange (AppendToSource, RemoveSource), changingSource)
 import Harness.Workspace (Workspace (workspaceOutput), copyFixture, withWorkspace)
 import Infector.Protocol.Manifest (ModuleOutcome (InternalError))
+import Language.Haskell.Syntax.Module.Name (mkModuleName)
 import PluginSessions (interfaceOf, manifestOf, manifestSuffix, manifestsBelow)
-import SwitchBuilds (activeEnvironment, buildInstrumented, buildPlain, buildWith, executableIn)
+import SwitchBuilds (activeEnvironment, buildInstrumented, buildPlain, buildWith, executableIn, instrumentedRequest, programSession)
 import SwitchPrograms (
     Occurrence,
     Program (programDirectory),
@@ -46,6 +60,37 @@ absorbedFailureTests harness =
         , optimisation <- [minBound .. maxBound]
         ]
             <> [unrepresentableTest harness optimisation | optimisation <- [minBound .. maxBound]]
+            <> [ testCase "compiles the module unchanged and records internal-error when the Core of the probe is ill-typed" . withWorkspace $ \plainWorkspace -> withWorkspace $ \workspace -> do
+                    buildPlain harness plainWorkspace O0 absorbed
+                    source <- ByteString.readFile (programDirectory absorbed </> "Absorbed.hs")
+                    session <- programSession workspace absorbed ["Absorbed.hs"]
+                    result <- compile harness (instrumentedRequest (WithHelper retypedLookup) workspace O0 absorbed session)
+                    failures result @?= []
+                    written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Absorbed"
+                    expected <- manifestOf workspace session "Absorbed" source "Absorbed.hs" (InternalError "")
+                    assertInternalError expected written
+                    assertPlainBehaviour plainWorkspace workspace [siteOccurrence absorbedSite]
+               ]
+
+-- | The first line of each message of a compilation that failed, and nothing for one that succeeded.
+failures :: CompileResult -> [String]
+failures result = case resultOutcome result of
+    Compiled _ -> []
+    NotCompiled messages -> map (takeWhile (/= '\n') . diagnosticText) messages
+
+{- | A helper plugin that gives @lookupEnv@ the type @String -> IO Bool@ in the session's table of imported entities.
+The probe that the plugin under test builds then binds a @Bool@ where it expects what @lookupEnv@ gives, so its Core is ill-typed.
+The helper looks the entity up before it replaces the entry, so that no later load of the interface restores the entry.
+-}
+retypedLookup :: Plugin
+retypedLookup = defaultPlugin{typeCheckResultAction = \_ _ env -> env <$ retype}
+  where
+    retype :: TcM ()
+    retype = do
+        name <- lookupOrig (mkModule ghcInternalUnit (mkModuleName "GHC.Internal.System.Environment")) (mkVarOcc "lookupEnv")
+        io <- tcLookupTyCon ioTyConName
+        _ <- tcLookupId name
+        updateEps_ (\eps -> eps{eps_PTE = extendTypeEnv (eps_PTE eps) (AnId (mkVanillaGlobal name (mkVisFunTyMany stringTy (mkTyConApp io [boolTy]))))})
 
 -- | How a test breaks the source file of its copy of the fixture.
 type Breakage :: Type
