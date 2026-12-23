@@ -12,6 +12,7 @@ module Harness.Session (
     CompileRequest (..),
     compile,
     compileWithCoverage,
+    compileWithPackages,
     compileAgain,
     simplifiedCore,
     CompileResult (..),
@@ -169,6 +170,10 @@ compile = compileWithFlags []
 -- | Compile with source coverage and write each module's mix file below the given directory.
 compileWithCoverage :: Harness -> FilePath -> CompileRequest -> IO CompileResult
 compileWithCoverage harness directory = compileWithFlags ["-fhpc", "-hpcdir", directory] harness
+
+-- | Compile with these packages exposed beside the base package.
+compileWithPackages :: [String] -> Harness -> CompileRequest -> IO CompileResult
+compileWithPackages packages = compileWithFlags (concatMap (\package -> ["-package", package]) packages)
 
 compileWithFlags :: [String] -> Harness -> CompileRequest -> IO CompileResult
 compileWithFlags extraFlags harness request = withMVar (harnessLock harness) $ \() -> do
