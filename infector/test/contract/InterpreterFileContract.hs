@@ -7,6 +7,7 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
 import Data.List (sort)
 import Data.Set qualified as Set
+import Infector.Adapter.CampaignInterpreter (perform)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     Step (
@@ -25,9 +26,11 @@ import Infector.Core.CampaignProgram (
         RegularFilesInSubtrees,
         RemoveRuns,
         RemoveTemporary,
+        ResolveReportDestination,
         WriteFileAtomically,
         WriteFileDurably
     ),
+    abortLine,
     temporaryPath,
  )
 import InterpreterTree (abortsWithItsLine, answer, exactBytes, expectedBytes, expectedMode, namesIn, runNamed, superuser, withBase, withMode)
@@ -56,6 +59,7 @@ interpreterFileTests =
             , testCaseInfo "gives nothing for a missing path, a dangling link, a directory, and a file without read permission" readNothing
             , testCase "gives the subset of the paths as given that name regular files, unreadable ones included, links followed, and paths that lead nowhere left out" existingRegularFiles
             , testCase "resolves symbolic links and .. to the canonical path of an existing entry, a directory included" canonicalPath
+            , testCase "resolves a report destination through the links of its directory, and ends with its line where that directory doesn't exist" reportDestination
             , testCase "gives the asked count of random bytes, and two answers of 16 bytes differ" randomBytes
             , testCase "lists the names of a directory without . and .., whatever each entry is" directoryEntries
             , testCase "walks every depth, a named link to a directory through its target, follows no link below, lists an unreadable file, and gives nothing for a path that leads nowhere or to a regular file" regularFilesBelow
@@ -150,6 +154,15 @@ canonicalPath = withBase $ \base -> do
     paths @?= replicate 3 (base </> "real" </> "File.hs")
     directory <- answer (CanonicalPath (base </> "linked-directory") id)
     directory @?= base </> "real"
+
+reportDestination :: Assertion
+reportDestination = withBase $ \base -> do
+    createDirectory (base </> "real")
+    ByteString.writeFile (base </> "real" </> "old.json") "{}\n"
+    createDirectoryLink (base </> "real") (base </> "linked")
+    let destinations = [base </> "linked" </> "new.json", base </> "linked" </> "old.json", base </> "missing" </> "new.json", base </> "real" </> "old.json" </> "new.json"]
+    results <- traverse (\path -> perform (ResolveReportDestination path id)) destinations
+    results @?= [Right (base </> "real" </> name) | name <- ["new.json", "old.json"]] <> [Left (abortLine (ResolveReportDestination path id)) | path <- drop 2 destinations]
 
 randomBytes :: Assertion
 randomBytes = do

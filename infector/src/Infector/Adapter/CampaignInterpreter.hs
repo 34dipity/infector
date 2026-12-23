@@ -161,7 +161,7 @@ performWith supervisor inspect workers step = case step of
     ReadInterfaceEvidence compiler path manifest continue ->
         Right . continue <$> wait (either (\(_ :: IOException) -> UnknownInterface) id <$> try (readInterfaceEvidence inspect compiler path manifest))
     ExistingRegularFiles directory candidates continue -> answered (continue <$> existingRegularFiles directory candidates)
-    ResolveReportDestination path continue -> answered (continue <$> canonicalizePath path)
+    ResolveReportDestination path continue -> answered (continue <$> (requireDirectory (takeDirectory path) >> canonicalizePath path))
     CanonicalPath path continue -> answered (continue <$> existingCanonicalPath path)
     EnvironmentEntries continue -> answered (continue <$> getEnvironment)
     RandomBytes count continue -> answered (continue <$> randomBytes count)
