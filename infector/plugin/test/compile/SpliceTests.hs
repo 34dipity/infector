@@ -1,14 +1,22 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 {- | Code that a splice or a quasi-quote generates, beside written code of the same module.
 The fixtures import the @template-haskell@ package, which a session exposes on request alone.
 -}
 module SpliceTests (spliceTests) where
 
 import Control.Monad (filterM)
-import Harness.Session (Harness, Optimisation (O0), compileWithPackages)
+import Data.ByteString qualified as ByteString
+import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Text (Text)
+import Data.Text qualified as Text
+import Harness.Session (Harness, Optimisation (O0), PluginUse (WithPlugin), compileWithPackages)
 import Harness.Workspace (withWorkspace)
+import Infector.Protocol.Manifest (SkipReason (SpliceOutput), SkippedRegion (SkippedRegion))
 import Outcomes (assertCompiled)
-import SwitchBuilds (plainRequest, printing, runProgram)
-import SwitchPrograms (Program (Program, programBaseline, programDirectory, programModules))
+import PluginSessions (interfaceOf, manifestSuffix)
+import SwitchBuilds (instrumentedRequest, moduleManifestSkipping, plainRequest, printing, programSession, runProgram)
+import SwitchPrograms (Occurrence (Occurrence), Program (Program, programBaseline, programDirectory, programModules), Site (Site), Variant (Swap), mutantRecord, occurrenceSpan)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
@@ -24,6 +32,15 @@ spliceTests harness =
             compileWithPackages ["template-haskell"] harness (plainRequest workspace O0 splices) >>= assertCompiled
             run <- runProgram workspace []
             run @?= printing (programBaseline splices)
+        , testCase "lists each splice as a skipped region and no candidate from its output" . withWorkspace $ \workspace -> do
+            session <- programSession workspace splices ["Main.hs"]
+            result <- compileWithPackages ["template-haskell"] harness (instrumentedRequest WithPlugin workspace O0 splices session)
+            assertCompiled result
+            mutants <- traverse mutantRecord writtenConditions
+            regions <- traverse (fmap (`SkippedRegion` SpliceOutput) . occurrenceSpan) spliceRuns
+            expected <- moduleManifestSkipping workspace session splices "Main" "Main.hs" mutants [] regions
+            written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main"
+            written @?= expected
         ]
 
 -- | A program whose module @Main@ holds written conditions beside splices and a quasi-quote, which generate conditions and plus signs.
@@ -33,3 +50,28 @@ splices =
         "fixtures/switch/splices"
         ["Generators.hs", "Main.hs"]
         ["splice: 2", "quasi-quote: 2", "declaration splice: 2", "typed splice: 2", "untyped condition: 7", "typed condition: 7", "written: 'a'"]
+
+{- | The conditions that the text of @Main@ holds, with the line that each negation changes.
+A whole splice in the position of a condition is such a condition, since its negation applies @not@ to the splice.
+-}
+writtenConditions :: [Site]
+writtenConditions =
+    [ negated "untypedCondition" 20 25 "$(flag)" (4, "untyped condition: 0")
+    , negated "typedCondition" 23 23 "$$(typedFlag)" (5, "typed condition: 0")
+    , negated "written" 26 16 "p" (6, "written: 'b'")
+    ]
+  where
+    negated :: Text -> Int -> Int -> Text -> (Int, String) -> Site
+    negated binding line column text change =
+        Site (Text.unpack binding) (Swap "condition-negation" "" text ("not (" <> text <> ")")) (Occurrence "Main.hs" line column (column + Text.length text) text) (binding :| []) [change]
+
+-- | The expression that each splice of @Main@ ran, whose span GHC gives every node of the splice's output.
+spliceRuns :: [Occurrence]
+spliceRuns =
+    [ Occurrence "Main.hs" 9 12 20 "(chosen)"
+    , Occurrence "Main.hs" 12 18 27 "ignored|]"
+    , Occurrence "Main.hs" 14 2 11 "(chooser)"
+    , Occurrence "Main.hs" 17 11 24 "(typedChosen)"
+    , Occurrence "Main.hs" 20 26 32 "(flag)"
+    , Occurrence "Main.hs" 23 25 36 "(typedFlag)"
+    ]

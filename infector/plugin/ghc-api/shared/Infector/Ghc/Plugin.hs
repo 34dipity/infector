@@ -17,6 +17,7 @@ import Data.ByteString qualified as ByteString
 import Data.Char (isAlphaNum)
 import Data.Containers.ListUtils (nubOrdOn)
 import Data.Data (Data, cast, gmapQ)
+import Data.Dynamic (fromDynamic, toDyn)
 import Data.Kind (Type)
 import Data.List (find, sort)
 import Data.List.NonEmpty (NonEmpty)
@@ -27,6 +28,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient)
+import Data.Typeable (Proxy (Proxy), typeRep)
 
 import GHC.Builtin.Names (gHC_CLASSES, gHC_INTERNAL_BASE)
 import GHC.Core (CoreExpr)
@@ -44,7 +46,7 @@ import GHC.Driver.Config.Core.Lint (initLintConfig)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.DynFlags (DynFlags (pluginModNameOpts), getDynFlags, initSDocContext)
 import GHC.Driver.Env (HscEnv (hsc_dflags, hsc_plugins))
-import GHC.Driver.Plugins (CommandLineOption, ExternalPlugin (epModule, epPlugin), Plugin (driverPlugin, installCoreToDos, pluginRecompile, renamedResultAction, typeCheckResultAction), PluginRecompile (MaybeRecompile), PluginWithArgs (paArguments, paPlugin), Plugins (externalPlugins), defaultPlugin, keepRenamedSource, purePlugin)
+import GHC.Driver.Plugins (CommandLineOption, ExternalPlugin (epModule, epPlugin), Plugin (driverPlugin, installCoreToDos, pluginRecompile, renamedResultAction, spliceRunAction, typeCheckResultAction), PluginRecompile (MaybeRecompile), PluginWithArgs (paArguments, paPlugin), Plugins (externalPlugins), defaultPlugin, keepRenamedSource, purePlugin)
 import GHC.Driver.Session (GeneralFlag (Opt_Pp), gopt, xopt)
 import GHC.Hs (GhcRn, GhcTc, HsGroup, LHsBind, LHsExpr, LMatch)
 import GHC.Hs.Utils (CollectFlag (CollNoDictBinders), collectPatsBinders)
@@ -55,16 +57,16 @@ import GHC.LanguageExtensions (Extension (Cpp, LexicalNegation))
 import GHC.Parser.Annotation (getLocA)
 import GHC.Parser.Lexer (ParserOpts)
 import GHC.Tc.Errors.Types (TcRnMessage)
-import GHC.Tc.Types (TcGblEnv (tcg_binds, tcg_mod, tcg_rdr_env, tcg_rn_decls, tcg_tcs), TcM)
+import GHC.Tc.Types (TcGblEnv (tcg_binds, tcg_mod, tcg_rdr_env, tcg_rn_decls, tcg_tcs, tcg_th_state), TcM)
 import GHC.Tc.Types.TcRef (TcRef)
 import GHC.Tc.Utils.Env (tcLookupDataCon, tcLookupId)
-import GHC.Tc.Utils.Monad (addDependentFiles, getNamePprCtx, getTopEnv, newTcRef, readTcRef, tryTc, updTcRef, writeTcRef)
+import GHC.Tc.Utils.Monad (addDependentFiles, getGblEnv, getNamePprCtx, getTopEnv, newTcRef, readTcRef, tryTc, updTcRef, writeTcRef)
 import GHC.Types.Error (Messages, getErrorMessages)
 import GHC.Types.GREInfo (GREInfo)
 import GHC.Types.Name (Name, getOccName, isInternalName, isVarName, nameModule_maybe)
 import GHC.Types.Name.Occurrence (isDataOcc, mkVarOcc, occNameString)
 import GHC.Types.Name.Reader (FieldsOrSelectors (WantNormal), LookupGRE (LookupRdrName), RdrName (Qual), WhichGREs (RelevantGREs, SameNameSpace, includeFieldSelectors, lookupTyConsAsWell, lookupVariablesForFields), greName, greRdrNames, lookupGRE, lookupGRE_Name, mkRdrQual, mkRdrUnqual)
-import GHC.Types.SrcLoc (BufPos (bufPos), BufSpan (bufSpanEnd, bufSpanStart), GenLocated (L), RealSrcSpan, SrcSpan (RealSrcSpan), getLoc, srcSpanEndCol, srcSpanEndLine, srcSpanFile, srcSpanStartCol, srcSpanStartLine)
+import GHC.Types.SrcLoc (BufPos (bufPos), BufSpan (bufSpanEnd, bufSpanStart), GenLocated (L), RealSrcSpan, SrcSpan (RealSrcSpan), containsSpan, getLoc, mkRealSrcLoc, mkRealSrcSpan, realSrcSpanEnd, srcSpanEndCol, srcSpanEndLine, srcSpanFile, srcSpanStartCol, srcSpanStartLine)
 import GHC.Types.Var (Id, varName)
 import GHC.Unit.Module (ModuleName)
 import GHC.Unit.Module.Location (ml_hs_file)
@@ -130,12 +132,14 @@ import Infector.Ghc.WrittenName (opensLayout)
 import Infector.Protocol.BooleanProof (ProofInput (PeerProof), certifiesPair, certifiesPositions, encodeRuleScope, provesRegion)
 import Infector.Protocol.Digest (fingerprintDigest)
 import Infector.Protocol.Manifest (
-    Instrumentation (instrumentationMutants),
+    Instrumentation (instrumentationMutants, instrumentationSkippedRegions),
     ModuleOutcome (InternalError),
     MutantRecord (mutantOccurrences),
     PluginIdentity (pluginBuild),
     RejectedCandidate (RejectedCandidate),
     RejectionReason (CoreLint, DesugarDiagnostic, OtherFile, PatternMatchCoverage, ReplacementNotInScope, ReplacementShadowed, SpanTextMismatch, TypeMismatch),
+    SkipReason (SpliceOutput),
+    SkippedRegion (SkippedRegion),
     SourceFile (sourceFilePath),
     encodeManifest,
     mutantRecordId,
@@ -188,9 +192,34 @@ mkModulePlugin catalog identity =
         { driverPlugin = \options env -> pure (sessionRecompilation options env)
         , installCoreToDos = installMutationOffsets
         , renamedResultAction = keepRenamedSource
+        , spliceRunAction = const recordSpliceRun
         , typeCheckResultAction = \options summary env -> recordModule (catalog (tcg_tcs env)) identity options summary env
         , pluginRecompile = pure . MaybeRecompile . recompilationFingerprint identity
         }
+
+-- | The spans of the expressions that the module's splices and quasi-quotes ran so far.
+type SpliceRuns :: Type
+newtype SpliceRuns = SpliceRuns [RealSrcSpan]
+
+-- | Keeps the span of the expression that a splice runs, which GHC gives to every node of the splice's output, in the module's Template Haskell state.
+recordSpliceRun :: LHsExpr GhcTc -> TcM (LHsExpr GhcTc)
+recordSpliceRun expression = do
+    env <- getGblEnv
+    known <- spliceRuns env
+    updTcRef (tcg_th_state env) (Map.insert (typeRep (Proxy @SpliceRuns)) (toDyn (SpliceRuns ([site | RealSrcSpan site _ <- [getLocA expression]] <> known))))
+    pure expression
+
+spliceRuns :: TcGblEnv -> TcM [RealSrcSpan]
+spliceRuns env = do
+    state <- readTcRef (tcg_th_state env)
+    pure (maybe [] (\(SpliceRuns sites) -> sites) (fromDynamic =<< Map.lookup (typeRep (Proxy @SpliceRuns)) state))
+
+-- | Whether the span lies in the expression that one of these splices ran, widened to the left by the columns of a typed splice's dollar signs, where its outermost node starts.
+spliceOutput :: Int -> [RealSrcSpan] -> SrcSpan -> Bool
+spliceOutput margin runs (RealSrcSpan site _) = any ((`containsSpan` site) . widened) runs
+  where
+    widened run = mkRealSrcSpan (mkRealSrcLoc (srcSpanFile run) (srcSpanStartLine run) (max 1 (srcSpanStartCol run - margin))) (realSrcSpanEnd run)
+spliceOutput _ _ _ = False
 
 -- | GHC checks external plugin arguments separately from the module options cleared by @-fclear-plugins@.
 sessionRecompilation :: [CommandLineOption] -> HscEnv -> HscEnv
@@ -281,6 +310,7 @@ inspect catalog target summary env = do
         methods = foldMap (methodDeclarations context) (tcg_rn_decls env)
         patterns = foldMap renamedPatternBindings (tcg_rn_decls env)
     condition <- if any ((== "condition-negation") . catalogOperator) catalog then Just <$> conditionNames env else pure Nothing
+    runs <- spliceRuns env
     let operands = maybe (const Nothing) booleanOperands (tcg_rn_decls env)
         canProve = proofEnvironment (ms_hspp_opts summary) compiler env
         scalars = scalarEvidence (ms_hspp_opts summary) env
@@ -299,6 +329,9 @@ inspect catalog target summary env = do
                     writeTcRef proofInputs (Map.unionWith (<>) outside (Map.union parents children))
                     pure rewritten
             | otherwise = Nothing
+        region node
+            | spliceOutput 2 runs (getLocA node) = Just (const (pure node))
+            | otherwise = proofRegion Just node
         rewrite declaration =
             let bound = declarationSpellings patterns declaration
                 predicate = case condition of
@@ -310,7 +343,7 @@ inspect catalog target summary env = do
                             let pairs = conditionPairs scalars switches node result
                             updTcRef pairInputs (Map.unionWith (<>) (Map.fromListWith (<>) [(key, [term]) | (key, term) <- pairs]))
                         pure result
-             in rewriteOccurrences methods (Visitor (visitOccurrence inspection bound) (proofRegion Just) (proofRegion guardedTree) (maybe (const Nothing) (const operands) condition) predicate) declaration
+             in rewriteOccurrences methods (Visitor (visitOccurrence inspection bound) region (proofRegion guardedTree) (maybe (const Nothing) (const operands) condition) (\declarations coverage form node body -> if spliceOutput 0 runs (getLocA node) then pure body else predicate declarations coverage form node body)) declaration
     rewritten <- traverse rewrite (tcg_binds env)
     switched <- Map.toList . fmap fst <$> readTcRef guards
     result <-
@@ -320,7 +353,8 @@ inspect catalog target summary env = do
     decided <- reverse <$> readTcRef decisions
     evidence <- readTcRef proofInputs
     peers <- readTcRef pairInputs
-    let records = instrumentation decided
+    skipped <- catMaybes <$> traverse (spliceRegion inspection) (Set.toList (Set.fromList runs))
+    let records = (instrumentation decided){instrumentationSkippedRegions = skipped}
         file = sourceFilePath (mutableSourceFile target)
         originalProofs
             | Map.null evidence = Map.empty
@@ -332,6 +366,14 @@ inspect catalog target summary env = do
     directives <- ignoreDirectives (\path line -> inOwnFile inspection (Text.unpack (sourceFileAt buffer path line))) summary buffer text (tcg_rn_decls env) file (instrumentationMutants records)
     manifest <- liftIO (evaluate (encodeManifest (mutableManifest target (withIgnoreDirectives directives (withProofInputs records proofs)))))
     pure (result, manifest)
+
+-- | The skipped region of a splice whose expression stands in the module's own source file.
+spliceRegion :: Inspection -> RealSrcSpan -> TcM (Maybe SkippedRegion)
+spliceRegion inspection run = do
+    let (file, a, b, c, d) = (Text.pack (unpackFS (srcSpanFile run)), srcSpanStartLine run, srcSpanStartCol run, srcSpanEndLine run, srcSpanEndCol run)
+    own <- inOwnFile inspection (Text.unpack (sourceFileAt (inspectionLexedSource inspection) file a))
+    site <- orAbsorb (first (UnrepresentableSpan file a b c d) (sourceSpan a b c d))
+    pure (if own then Just (SkippedRegion site SpliceOutput) else Nothing)
 
 -- | What the visit of each use of an identifier needs and collects while the plugin inspects a module.
 type Inspection :: Type
