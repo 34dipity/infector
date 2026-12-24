@@ -6,7 +6,7 @@ import AdvisoriesTests (advisoriesTests)
 import CommandTests (commandTests)
 import CommitMessageTests (commitMessageTests)
 import CompilerDiagnosticsTests (compilerDiagnosticsTests)
-import Data.Char (isAlphaNum)
+import Data.Char (isAlphaNum, isUpper)
 import Data.Foldable (for_)
 import Data.Kind (Type)
 import Data.List (tails)
@@ -139,9 +139,9 @@ publicModuleTests =
     testGroup
         "public modules"
         [ testCase "the packaged campaign client imports no module of the project outside the two public libraries" $
-            hiddenImports pure ("policy" </> "fixtures" </> "distribution" </> "campaign-client" </> "Main.hs") >>= (@?= [])
-        , testCase "the instructions that the package ships import no module of the project outside the two public libraries" $
-            hiddenImports markdownSources ("infector" </> "docs" </> "README.md") >>= (@?= [])
+            shipped hiddenModules ("policy" </> "fixtures" </> "distribution" </> "campaign-client" </> "Main.hs") >>= (@?= [])
+        , testCase "the instructions that the package ships name no module of the project outside the two public libraries" $
+            shipped namedModules ("infector" </> "docs" </> "README.md") >>= (@?= [])
         , testCase "an import of a hidden module counts in every form of the import declaration" $
             hiddenModules
                 ( Text.unlines
@@ -186,38 +186,31 @@ publicModuleTests =
                     ]
                 )
                 @?= ["Infector.Core.Result", "Infector.Core.Pipeline"]
-        , testCase "a comment that the prose of the instructions opens ends with its line, and each fenced block is one source" $
-            concatMap
-                hiddenModules
-                ( markdownSources
-                    ( Text.unlines
-                        [ "A block comment opens with `{-`."
-                        , "```haskell"
-                        , "import Infector.Core.Report"
-                        , "```"
-                        , "```haskell"
-                        , "{-"
-                        , "import Infector.Core.Result"
-                        , "-}"
-                        , "import Infector.Core.Pipeline"
-                        , "```"
-                        ]
-                    )
+        , testCase "a module of the project counts wherever the instructions name it, and a name inside the two public libraries doesn't" $
+            namedModules
+                ( Text.unlines
+                    [ "Import `Infector.Core.Report`, not `Infector.Plugin`."
+                    , "ghc -e 'import Infector.Ghc.Plugin'"
+                    , "It ships with Infector. See docs/Infector.html and call Infector.Plugin.identity."
+                    ]
                 )
-                @?= ["Infector.Core.Report", "Infector.Core.Pipeline"]
+                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin"]
         ]
   where
-    hiddenImports :: (Text -> [Text]) -> FilePath -> IO [Text]
-    hiddenImports sources file = do
+    shipped :: (Text -> [Text]) -> FilePath -> IO [Text]
+    shipped modules file = do
         environment <- locateEnvironment
-        concatMap hiddenModules . sources <$> Text.readFile (repositoryRoot environment </> file)
+        modules <$> Text.readFile (repositoryRoot environment </> file)
 
-    markdownSources :: Text -> [Text]
-    markdownSources document = case break fence (Text.lines document) of
-        (prose, _ : fenced) | (block, rest) <- break fence fenced -> prose <> (Text.unlines block : markdownSources (Text.unlines (drop 1 rest)))
-        (prose, _) -> prose
+    namedModules :: Text -> [Text]
+    namedModules document =
+        [ name
+        | word <- Text.split (\character -> not (isAlphaNum character || character `elem` ['.', '_'])) document
+        , name <- projectModule (Text.intercalate "." (takeWhile capitalized (Text.splitOn "." word)))
+        , name `notElem` ["Infector", "Infector.Plugin"]
+        ]
       where
-        fence = Text.isPrefixOf "```" . Text.stripStart
+        capitalized = any (isUpper . fst) . Text.uncons
 
     hiddenModules :: Text -> [Text]
     hiddenModules source =
