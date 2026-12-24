@@ -9,7 +9,7 @@ import CompilerDiagnosticsTests (compilerDiagnosticsTests)
 import Data.Char (isAlphaNum, isUpper)
 import Data.Foldable (for_)
 import Data.Kind (Type)
-import Data.List (tails)
+import Data.List (find, inits, tails)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Maybe (isJust)
@@ -140,8 +140,12 @@ publicModuleTests =
         "public modules"
         [ testCase "the packaged campaign client imports no module of the project outside the two public libraries" $
             shipped hiddenModules ("policy" </> "fixtures" </> "distribution" </> "campaign-client" </> "Main.hs") >>= (@?= [])
-        , testCase "the instructions that the package ships name no module of the project outside the two public libraries" $
-            shipped namedModules ("infector" </> "docs" </> "README.md") >>= (@?= [])
+        , testCase "the instructions that the package ships name no module of the project outside the two public libraries" $ do
+            hidden <- packagedModules
+            shipped (namedModules hidden) ("infector" </> "docs" </> "README.md") >>= (@?= [])
+        , testCase "the package descriptions list the hidden modules and neither public module" $ do
+            hidden <- packagedModules
+            filter (`elem` hidden) ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector", "Infector.Plugin"] @?= ["Infector.Core.Report", "Infector.Ghc.Plugin"]
         , testCase "an import of a hidden module counts in every form of the import declaration" $
             hiddenModules
                 ( Text.unlines
@@ -197,13 +201,15 @@ publicModuleTests =
                 @?= ["Infector.Core.Report"]
         , testCase "a module of the project counts wherever the instructions name it, and a name inside the two public libraries doesn't" $
             namedModules
+                ["Infector.Core.Report", "Infector.Ghc.Plugin"]
                 ( Text.unlines
                     [ "Import `Infector.Core.Report`, not `Infector.Plugin`."
                     , "ghc -e 'import Infector.Ghc.Plugin'"
                     , "It ships with Infector. See docs/Infector.html and call Infector.Plugin.identity."
+                    , "A campaign takes Infector.RunOptions and writes Infector.Core.Report.Report."
                     ]
                 )
-                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin"]
+                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Core.Report"]
         ]
   where
     shipped :: (Text -> [Text]) -> FilePath -> IO [Text]
@@ -211,15 +217,23 @@ publicModuleTests =
         environment <- locateEnvironment
         modules <$> Text.readFile (repositoryRoot environment </> file)
 
-    namedModules :: Text -> [Text]
-    namedModules document =
+    packagedModules :: IO [Text]
+    packagedModules = concat <$> traverse (shipped listedModules) ["infector" </> "infector.cabal", "infector" </> "plugin" </> "infector-plugin.cabal"]
+
+    listedModules :: Text -> [Text]
+    listedModules description = [name | word <- nameWords description, name <- projectModule word, name `notElem` ["Infector", "Infector.Plugin"]]
+
+    namedModules :: [Text] -> Text -> [Text]
+    namedModules hidden document =
         [ name
-        | word <- Text.split (\character -> not (isAlphaNum character || character `elem` ['.', '_'])) document
-        , name <- projectModule (Text.intercalate "." (takeWhile capitalized (Text.splitOn "." word)))
-        , name `notElem` ["Infector", "Infector.Plugin"]
+        | word <- nameWords document
+        , Just name <- [find (`elem` hidden) (reverse (Text.intercalate "." <$> inits (takeWhile capitalized (Text.splitOn "." word))))]
         ]
       where
         capitalized = any (isUpper . fst) . Text.uncons
+
+    nameWords :: Text -> [Text]
+    nameWords = Text.split (\character -> not (isAlphaNum character || character `elem` ['.', '_']))
 
     hiddenModules :: Text -> [Text]
     hiddenModules source =
