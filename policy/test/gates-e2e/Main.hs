@@ -39,7 +39,7 @@ import Infector.Policy.Report (GateResult (Ran), Report (reportStandardOutput), 
 import Infector.Policy.Run (runGate)
 import Infector.Policy.SuiteRun (BuildEnding (BuildEnded), SuiteRun (SuiteRun), suiteRunReport)
 import Infector.Policy.Suites (SuiteTarget (SuiteTarget), fastSuites, renderSuiteTarget)
-import Selection (runSelectedTests)
+import Selection (refusesOwnEmptySelection, runSelectedTests)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, emptyPermissions, findExecutable, listDirectory, removeDirectoryRecursive, removeFile, setOwnerExecutable, setOwnerReadable, setPermissions)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
@@ -62,7 +62,8 @@ main =
     runSelectedTests $
         testGroup
             "gates-e2e"
-            [ testGroup
+            [ refusesOwnEmptySelection
+            , testGroup
                 "warnings"
                 [ rejects "missing-signature" "Greeting.hs"
                 , rejects "type-error" "Count.hs"

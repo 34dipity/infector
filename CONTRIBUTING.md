@@ -40,6 +40,7 @@ For a packaging change, run `mise run test:distribution` to check both source ar
 Run `mise run check:local` for the full local verification before merging a release proposal.
 GitHub runs `mise run check`, `mise run e2e`, and `mise run test:compilers` on Linux every week, and no pull request waits for that run.
 To run them on a branch, such as the release proposal's, run `gh workflow run full-verification.yml --ref release-please--branches--main`.
+A branch takes that run once it holds the workflow file, which the update in [Prepare a GitHub release](#prepare-a-github-release) brings from `main`.
 In a pull request, link the issue and include the command and result that verify the change.
 
 ## Check package dependencies
@@ -58,7 +59,8 @@ Run `mise run test:plugin-ghc-9.10` to run the plugin's suites with GHC 9.10.3, 
 Run `mise run test:compatibility-ghc-9.10` to build the CLI with GHC 9.10.3 and run its unit and contract suites.
 The task then runs campaigns through that build and through a build with GHC 9.10.1, cabal-install 3.16.1.0, and `cabal.project.ghc-9.10.1.freeze`.
 Run `mise run test:distribution-ghc-9.10` to install the CLI from its source archive with GHC 9.10.3 and run a campaign with it.
-`mise run test:ghc-9.12` and `mise run test:ghc-9.10` each run the three tasks of their series, and `mise run test:compilers` runs every task of this section.
+`mise run test:ghc-9.12` and `mise run test:ghc-9.10` each run the three tasks of their series.
+`mise run test:compilers` runs `mise run test:compatibility` and then those two tasks.
 The table `vars` of `mise.toml` names each of those compilers with its cabal-install once, and the tasks read the pair from there.
 
 ## Prepare a GitHub release

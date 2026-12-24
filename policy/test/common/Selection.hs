@@ -1,9 +1,13 @@
 -- | The entry point of a suite that fails a run whose pattern selects no test, which tasty's own reporter passes as a run of 0 tests.
-module Selection (runSelectedTests, selectionIngredients, refuseEmptySelection) where
+module Selection (runSelectedTests, selectionIngredients, refuseEmptySelection, refusesOwnEmptySelection) where
 
 import Data.Foldable (traverse_)
+import System.Environment (getExecutablePath)
+import System.Exit (ExitCode (ExitFailure))
 import System.IO (hPutStrLn, stderr)
+import System.Process (readProcessWithExitCode)
 import Test.Tasty (TestTree, defaultIngredients, defaultMainWithIngredients)
+import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
 import Test.Tasty.Ingredients (Ingredient (TestManager))
 import Test.Tasty.Options (lookupOption, setOption)
 import Test.Tasty.Patterns.Printer (printAwkExpr)
@@ -36,3 +40,17 @@ refuseEmptySelection = TestManager [] $ \options tree ->
 
     refusal :: Maybe Expr -> String
     refusal = maybe "The suite holds no test." (\expression -> "The pattern " <> printAwkExpr expression <> " matches no test.")
+
+{- | Starts the suite's own executable with a pattern that no test matches, and expects status 1 and the line that names the pattern.
+An entry point lists this test among its own, so that a return to tasty's own entry point fails the suite.
+-}
+refusesOwnEmptySelection :: TestTree
+refusesOwnEmptySelection =
+    testCase "ends its own run with status 1 when the pattern selects no test" $ do
+        executable <- getExecutablePath
+        (status, _, errors) <- readProcessWithExitCode executable ["--pattern", unmatched] ""
+        assertEqual ("the status of a run with this standard error:\n" <> errors) (ExitFailure 1) status
+        assertBool ("standard error names no unmatched pattern:\n" <> errors) (("The pattern " <> unmatched <> " matches no test.") `elem` lines errors)
+  where
+    unmatched :: String
+    unmatched = "/a name that no test of the suite carries/"
