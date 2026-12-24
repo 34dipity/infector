@@ -5,6 +5,7 @@
 Each program holds one function of three arguments for each term, and it prints each function's result for a fixed list of arguments.
 An argument holds a value or fails with its slot, and at most one argument of a call fails, so that GHC's order of evaluation can't change which failure a call shows.
 The arguments are Boolean for the Boolean notation and integers for the numeric notations.
+A path over a machine type takes arguments of that type instead, and a path with a flag takes a truth value as its third argument.
 -}
 module BooleanRegionTests (booleanRegionTests) where
 
@@ -96,6 +97,13 @@ booleanRegionTests harness =
             map snd (proofMembers "peer-replacement" manifest) @?= ["%?g01uu"]
             map (uncurry (==)) paired @?= [True]
             map ((== printing (functionLines functions)) . fst) paired @?= [False]
+        , testCase "proves a mutant of a path beyond 64 tokens in the branch notation, which no reading holds" $ do
+            let end = Tested (Relate Less (Slot 0) (Slot 1))
+                order below = Ordered (Slot 0) (Slot 1) below below below
+                long = Walking Conditional (Branch (Truth True) (order (order end)) (order (order end)))
+            (manifest, _, _) <- certifiedRuns harness O1 (`writtenFunctions` [long])
+            filter ((== "@") . take 1) (nub (map (Text.unpack . snd) (proofMembers "original" manifest))) @?= ["@?tuu"]
+            filter ((== "@") . take 1) (readings long) @?= []
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
@@ -158,6 +166,7 @@ Three of the last four functions take arguments of @Int@, of @Word@, and of @Cha
 The manifest holds the notation of each of the last ten functions.
 The replacement of one input in the guard path notation holds a changed end, since a mutant of the sum at an end that no argument reaches keeps every result.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
+The comparison leaves out an original in the branch notation, which the plugin takes for a free path of more than 64 tokens.
 The run with each certified mutant prints the lines that the reference evaluators give for the original functions.
 The runs of both mutants of each pair proof print the same lines.
 -}
@@ -175,7 +184,7 @@ numericProjection harness = withTests 8 . withShrinks 0 . property $ do
     for_ paired (uncurry (===))
     assert (or [Text.any (== 'v') replacement | (_, replacement) <- proofMembers "replacement" manifest, "%" `Text.isPrefixOf` replacement])
     for_ (concatMap (take 1 . readings) decided) $ \whole -> assert (canonical whole `elem` originals)
-    for_ originals $ \original -> assert (original `elem` map canonical (concatMap readings functions))
+    for_ (filter ((/= "@") . take 1) originals) $ \original -> assert (original `elem` map canonical (concatMap readings functions))
     runs === map (const (printing (functionLines functions))) runs
 
 {- | Six functions with a mutant that the plugin certifies under the whole function.
@@ -205,7 +214,7 @@ genDecided = Gen.resize 6 $ do
 {- | A path over a machine type with a mutant that the plugin certifies under the whole function.
 An order relates an argument to a literal, and its lower branch decides the inclusive form of that order.
 The three machine types take the literals 0, 2, and 3, and the arguments of the calls reach each branch of the order.
-Each other path of a program takes the literal 1 alone, so no other function has the notation of this path.
+No other path of a program orders an argument against one of those literals, so no other function has the notation of this path.
 The branch of equal operands relates the argument to an argument, and the upper branch relates it to the literal 1.
 The program writes an even literal of @Int@ or @Word@ beyond the range of its type and an odd literal within the range.
 The plugin reads the value that the type holds for both, so each program holds both spellings for both types.

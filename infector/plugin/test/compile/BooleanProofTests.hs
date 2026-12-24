@@ -132,7 +132,7 @@ integerReferenceTest = testCase "equates a strict integer comparison with its in
     [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False, False]
 
 {- | Comparisons of opposite directions over operands of equal value, which have the same result at every argument when both are strict or both inclusive.
-A strict one differs from an inclusive one at every argument, so each row fails for a checker that reads the strict relation of one direction as its inclusive one.
+A strict one differs from an inclusive one at every argument, so each row with the strict relation of a direction fails for a checker that reads that relation as the inclusive one.
 -}
 directionReferenceTest :: TestTree
 directionReferenceTest = testCase "equates integer comparisons of opposite directions over equal operands when both are strict or both inclusive" $ do
