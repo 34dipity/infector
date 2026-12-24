@@ -2,8 +2,8 @@
 
 module BooleanProofTests (booleanProofTests) where
 
-import BooleanTermModel (Number (Minus, Plus, Slot), Term (And, Input, Not, Or), agree, agreeOn, genNumberPair, genPair, notation, quantity, scalarNotation, tokens)
-import Control.Monad (forM)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Relation (AtMost, Less), Term (And, Input, Not, Or), agree, agreeOn, calculated, genCalculationPair, genNumberPair, genPair, integerNotation, literalBound, notation, quantity, scalarNotation, tokens)
+import Control.Monad (forM, when)
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
@@ -19,6 +19,7 @@ import GHC.Types.SrcLoc (GenLocated (L), generatedSrcSpan, mkGeneralSrcSpan)
 import GHC.Types.Var (varName)
 import Harness.Workspace (Workspace (workspaceRoot), withWorkspace)
 import Hedgehog (Property, cover, forAll, property, withTests, (===))
+import Hedgehog.Gen qualified as Gen
 import Infector.Ghc.BooleanRegion (booleanRegion, regionInputs)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
 import Infector.Protocol.MutantIdentity (parseMutantId)
@@ -46,7 +47,38 @@ numericDecisions :: [TestTree]
 numericDecisions =
     [ scalarReferenceTest
     , testProperty "certifies two scalar terms exactly when the reference evaluator equates them" scalarDecision
+    , integerReferenceTest
+    , testProperty "certifies no two integer terms that the reference evaluator separates" integerDecision
     ]
+
+-- | A change of the boundary of a comparison, which moves the result only where an argument makes both sides equal.
+integerReferenceTest :: TestTree
+integerReferenceTest = testCase "equates a strict integer comparison with its inclusive form unless both sides can be equal" $ do
+    let twice = Plus (Slot 0) (Slot 0)
+        pairs = [(Compare Less operand (Literal 1), Compare AtMost operand (Literal 1)) | operand <- [twice, Slot 0]]
+        notations = [(integerNotation before, integerNotation after) | (before, after) <- pairs]
+    notations @?= [("#<+xx[1]", "#l+xx[1]"), ("#<x[1]", "#lx[1]")]
+    [agreeOn [-2 .. 2] [0] (calculated before) (calculated after) | (before, after) <- pairs] @?= [True, False]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False]
+
+{- | The checker on the integer notation and the reference evaluator.
+The evaluator gives the argument a failure and every integer up to the sum of the literals, beyond which no comparison of two linear terms changes.
+The checker decides two numbers, and two comparisons of the same operands, exactly as the evaluator does.
+-}
+integerDecision :: Property
+integerDecision = withTests 400 . property $ do
+    (left, right) <- forAll (Gen.resize 8 genCalculationPair)
+    let terms = map integerNotation [left, right]
+        reach = literalBound * toInteger (sum (map tokens terms))
+        equated = all ((<= 64) . tokens) terms && agreeOn [negate reach .. reach] [0] (calculated left) (calculated right)
+        decided = case (left, right) of
+            (Quantity _, Quantity _) -> True
+            (Compare _ a b, Compare _ c d) -> (a, b) == (c, d)
+            _ -> False
+        certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
+    cover 10 "calculations that the checker certifies" certified
+    cover 5 "comparisons of the same operands that the evaluator separates" (decided && not equated && left /= right)
+    when (certified || decided) (certified === equated)
 
 -- | The evaluator of numbers on two pairs: a law that keeps the form and the order of the demands, and a swap of operands that changes which failure comes first.
 scalarReferenceTest :: TestTree

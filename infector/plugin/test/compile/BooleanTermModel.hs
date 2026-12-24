@@ -1,9 +1,9 @@
 {-# LANGUAGE DerivingStrategies #-}
 
-{- | A model of the Boolean terms of the proof notation: their generator and a reference evaluator.
-The evaluator shares no code with the extracted kernel or with the modules that map GHC syntax to terms.
+{- | A model of the terms of the proof notations: their generators and their reference evaluators.
+No evaluator shares code with the extracted kernel or with the modules that map GHC syntax to terms.
 -}
-module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, quantity, agreeOn, genNumberPair) where
+module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, quantity, agreeOn, genNumberPair, literalBound, Relation (..), Calculation (..), integerNotation, calculated, genCalculationPair) where
 
 import Control.Monad (join)
 import Data.Kind (Type)
@@ -134,12 +134,16 @@ agreeOn values slots left right = and [left (given assignment) == right (given a
     given :: [(Int, Maybe Integer)] -> Int -> Maybe Integer
     given assignment slot = join (lookup slot assignment)
 
+-- | The largest absolute value of a literal that the generators write.
+literalBound :: Integer
+literalBound = 3
+
 -- | A number over the first slots with small literals, whose size follows the size of the generator.
 genNumber :: Int -> Gen Number
 genNumber slots =
     Gen.recursive
         Gen.choice
-        [Slot <$> Gen.int (Range.constant 0 (slots - 1)), Literal <$> Gen.integral (Range.linearFrom 0 (-3) 3)]
+        [Slot <$> Gen.int (Range.constant 0 (slots - 1)), Literal <$> Gen.integral (Range.linearFrom 0 (negate literalBound) literalBound)]
         [Gen.subterm2 number number Plus, Gen.subterm2 number number Minus]
   where
     number = genNumber slots
@@ -159,3 +163,61 @@ rewrittenNumber number = Gen.choice (below <> [pure (Plus number (Literal 0)), p
         Plus left right -> [pure (Minus left right), pure (Plus right left), Plus left <$> rewrittenNumber right]
         Minus left right -> [pure (Plus left right), (`Minus` right) <$> rewrittenNumber left]
         _ -> []
+
+-- | A relation between two numbers, which reads as Haskell's operator of the same meaning.
+type Relation :: Type
+data Relation = Less | AtMost | Greater | AtLeast | Equal | Unequal
+    deriving stock (Bounded, Enum, Eq, Show)
+
+-- | The character of the relation in the notations.
+relationSymbol :: Relation -> Char
+relationSymbol relation = case relation of
+    Less -> '<'
+    AtMost -> 'l'
+    Greater -> '>'
+    AtLeast -> 'g'
+    Equal -> '='
+    Unequal -> '/'
+
+-- | Whether the relation holds between two integers, by Haskell's own operator.
+holds :: Relation -> Integer -> Integer -> Bool
+holds relation = case relation of
+    Less -> (<)
+    AtMost -> (<=)
+    Greater -> (>)
+    AtLeast -> (>=)
+    Equal -> (==)
+    Unequal -> (/=)
+
+-- | A term of the integer notation: a number, or a comparison of two numbers by one of the four relations of order.
+type Calculation :: Type
+data Calculation = Quantity Number | Compare Relation Number Number
+    deriving stock (Eq, Show)
+
+-- | The calculation in the integer notation with its prefix, where every slot is the one argument.
+integerNotation :: Calculation -> String
+integerNotation calculation =
+    '#' : case calculation of
+        Quantity number -> numberNotation (const "x") number
+        Compare relation left right -> relationSymbol relation : concatMap (numberNotation (const "x")) [left, right]
+
+-- | The result of the calculation, a truth value or a number, or the slot of the failure that the reading meets first.
+calculated :: Calculation -> (Int -> Maybe Integer) -> Either Int (Either Bool Integer)
+calculated calculation inputs = case calculation of
+    Quantity number -> Right <$> quantity inputs number
+    Compare relation left right -> fmap Left (holds relation <$> quantity inputs left <*> quantity inputs right)
+
+-- | A calculation with itself, with a change of its relation or of one number, or with another calculation.
+genCalculationPair :: Gen (Calculation, Calculation)
+genCalculationPair = do
+    left <- calculation
+    right <- Gen.choice [pure left, changed left, calculation]
+    pure (left, right)
+  where
+    orders :: Gen Relation
+    orders = Gen.element [Less, AtMost, Greater, AtLeast]
+    calculation :: Gen Calculation
+    calculation = Gen.choice [Quantity <$> genNumber 1, Compare <$> orders <*> genNumber 1 <*> genNumber 1]
+    changed term = case term of
+        Quantity number -> Quantity <$> rewrittenNumber number
+        Compare relation left right -> Gen.choice [(\other -> Compare other left right) <$> orders, Compare relation left <$> rewrittenNumber right]
