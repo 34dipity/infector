@@ -3,8 +3,9 @@
 {- | A model of the Boolean terms of the proof notation: their generator and a reference evaluator.
 The evaluator shares no code with the extracted kernel or with the modules that map GHC syntax to terms.
 -}
-module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair) where
+module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, quantity, agreeOn, genNumberPair) where
 
+import Control.Monad (join)
 import Data.Kind (Type)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
@@ -85,4 +86,76 @@ rewriting term = Gen.choice (below <> [pure (Not (Not term)), pure (And term (Co
         And left right -> [And left <$> rewriting right, pure (Or left right), pure (And right left)]
         Or left right -> [(`Or` right) <$> rewriting left, pure (And left right), pure (Not (And (Not left) (Not right)))]
         If test yes no -> [pure (If (Not test) no yes), If test yes <$> rewriting no, pure (If test no yes)]
+        _ -> []
+
+{- | A number of the numeric notations, whose inputs are the slots from 0 to 7.
+The integer notation writes every slot as its one argument.
+-}
+type Number :: Type
+data Number = Slot Int | Literal Integer | Plus Number Number | Minus Number Number
+    deriving stock (Eq, Show)
+
+-- | The number in prefix notation, with each slot as the function writes it and each literal in brackets.
+numberNotation :: (Int -> String) -> Number -> String
+numberNotation slot number = case number of
+    Slot index -> slot index
+    Literal value -> "[" <> show value <> "]"
+    Plus left right -> '+' : numberNotation slot left <> numberNotation slot right
+    Minus left right -> '-' : numberNotation slot left <> numberNotation slot right
+
+-- | The number in the scalar notation with its prefix.
+scalarNotation :: Number -> String
+scalarNotation = ('~' :) . numberNotation show
+
+-- | How many tokens follow the prefix of a notation, where a literal in brackets is one token.
+tokens :: String -> Int
+tokens = count . drop 1
+  where
+    count :: String -> Int
+    count text = case text of
+        [] -> 0
+        '[' : rest -> 1 + count (drop 1 (dropWhile (/= ']') rest))
+        _ : rest -> 1 + count rest
+
+-- | The value of the number, or the slot of the input whose failure a reading from the left meets first.
+quantity :: (Int -> Maybe Integer) -> Number -> Either Int Integer
+quantity inputs number = case number of
+    Slot index -> maybe (Left index) Right (inputs index)
+    Literal value -> Right value
+    Plus left right -> (+) <$> quantity inputs left <*> quantity inputs right
+    Minus left right -> (-) <$> quantity inputs left <*> quantity inputs right
+
+-- | Whether both readings give the same result whenever each of the slots holds one of the values or fails.
+agreeOn :: (Eq result) => [Integer] -> [Int] -> ((Int -> Maybe Integer) -> result) -> ((Int -> Maybe Integer) -> result) -> Bool
+agreeOn values slots left right = and [left (given assignment) == right (given assignment) | assignment <- traverse options slots]
+  where
+    options :: Int -> [(Int, Maybe Integer)]
+    options slot = [(slot, value) | value <- Nothing : map Just values]
+    given :: [(Int, Maybe Integer)] -> Int -> Maybe Integer
+    given assignment slot = join (lookup slot assignment)
+
+-- | A number over the first slots with small literals, whose size follows the size of the generator.
+genNumber :: Int -> Gen Number
+genNumber slots =
+    Gen.recursive
+        Gen.choice
+        [Slot <$> Gen.int (Range.constant 0 (slots - 1)), Literal <$> Gen.integral (Range.linearFrom 0 (-3) 3)]
+        [Gen.subterm2 number number Plus, Gen.subterm2 number number Minus]
+  where
+    number = genNumber slots
+
+-- | A number with itself, with a rewriting of itself that may keep or change its value, or with another number.
+genNumberPair :: Int -> Gen (Number, Number)
+genNumberPair slots = do
+    left <- genNumber slots
+    right <- Gen.choice [pure left, rewrittenNumber left, rewrittenNumber left >>= rewrittenNumber, genNumber slots]
+    pure (left, right)
+
+-- | The number with one law or one change applied at its root or below it.
+rewrittenNumber :: Number -> Gen Number
+rewrittenNumber number = Gen.choice (below <> [pure (Plus number (Literal 0)), pure (Minus (Plus number number) number)])
+  where
+    below = case number of
+        Plus left right -> [pure (Minus left right), pure (Plus right left), Plus left <$> rewrittenNumber right]
+        Minus left right -> [pure (Plus left right), (`Minus` right) <$> rewrittenNumber left]
         _ -> []

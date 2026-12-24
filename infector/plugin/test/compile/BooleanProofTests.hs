@@ -2,7 +2,7 @@
 
 module BooleanProofTests (booleanProofTests) where
 
-import BooleanTermModel (Term (And, Input, Not, Or), agree, genPair, notation)
+import BooleanTermModel (Number (Minus, Plus, Slot), Term (And, Input, Not, Or), agree, agreeOn, genNumberPair, genPair, notation, quantity, scalarNotation, tokens)
 import Control.Monad (forM)
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
@@ -39,7 +39,23 @@ The test of the proof check reads the repository's proof sources, which a copy o
 booleanProofTests :: IO TestTree
 booleanProofTests = do
     audited <- doesFileExist (proofSources </> "Check.hs")
-    pure (testGroup "Boolean proofs" (jointTest : referenceTest : [auditTest | audited] <> (testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : map directTest ["-O0", "-O1"])))
+    pure (testGroup "Boolean proofs" (jointTest : referenceTest : [auditTest | audited] <> (testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : numericDecisions <> map directTest ["-O0", "-O1"])))
+
+-- | The tests of the checker on the numeric notations: for each notation its examples, then its property.
+numericDecisions :: [TestTree]
+numericDecisions =
+    [ scalarReferenceTest
+    , testProperty "certifies two scalar terms exactly when the reference evaluator equates them" scalarDecision
+    ]
+
+-- | The evaluator of numbers on two pairs: a law that keeps the form and the order of the demands, and a swap of operands that changes which failure comes first.
+scalarReferenceTest :: TestTree
+scalarReferenceTest = testCase "equates a scalar sum with a form that cancels and separates it from its swapped form" $ do
+    let total = Plus (Slot 0) (Slot 1)
+        others = [Minus (Plus total total) total, Plus (Slot 1) (Slot 0)]
+    map (agreeOn [0, 1] [0, 1] (`quantity` total) . flip quantity) others @?= [True, False]
+    map scalarNotation (total : others) @?= ["~+01", "~-++01+01+01", "~+10"]
+    map (\after -> certifies 1 [LocatedProof [1] "~+01" (Text.pack (scalarNotation after))]) others @?= [True, False]
 
 -- | The repository's proof sources, which stand beside the packages.
 proofSources :: FilePath
@@ -97,6 +113,18 @@ kernelDecision = withTests 400 . property $ do
     cover 1 "a term outside the notation" (any ((> 64) . length . notation) [left, right])
     certifies 1 [ProofInput 1 before after] === expected
     certifies 1 [LocatedProof [1] before after] === expected
+
+{- | The checker on the scalar notation and the reference evaluator, which gives each slot the values 0 and 1 and a failure.
+Two linear terms with the same results there have the same form and the same order of first demands.
+-}
+scalarDecision :: Property
+scalarDecision = withTests 400 . property $ do
+    (left, right) <- forAll (genNumberPair 3)
+    let terms = map scalarNotation [left, right]
+        expected = all ((<= 64) . tokens) terms && agreeOn [0, 1] [0 .. 2] (`quantity` left) (`quantity` right)
+    cover 15 "numbers that the reference evaluator equates" expected
+    cover 15 "numbers that the reference evaluator separates" (not expected)
+    certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]] === expected
 
 jointTest :: TestTree
 jointTest = testCase "specializes two switches with one identity simultaneously" $ do
