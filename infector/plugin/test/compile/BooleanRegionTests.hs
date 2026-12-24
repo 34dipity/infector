@@ -8,7 +8,7 @@ The arguments are Boolean for the Boolean notation and integers for the numeric 
 -}
 module BooleanRegionTests (booleanRegionTests) where
 
-import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Outcome (Failed, Value), Path (Branch, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate, Truth), Relation (AtLeast, AtMost, Equal, Less, Unequal), Term (And, Constant, If, Input, Not, Or), calculated, destination, genPair, genTerm, integerNotation, notation, outcome, pathNotation, quantity, scalarNotation)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Outcome (Failed, Value), Path (Branch, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate, Truth), Relation (AtLeast, AtMost, Equal, Greater, Less, Unequal), Term (And, Constant, If, Input, Not, Or), calculated, destination, genPair, genTerm, integerNotation, notation, outcome, pathNotation, quantity, scalarNotation)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Char (isDigit)
@@ -60,6 +60,9 @@ booleanRegionTests harness =
         , testCase "reads a guard path in each notation that can hold one of its parts" $ do
             readings (Walking (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)) @?= ["%?<2[12]uu", "?<2[12]uu", "%?<2[12]uu", "<2[12]", "#<x[12]", "~2", "#x", "~[12]", "#[12]"]
             map canonical ["%?<2[12]uu", "~+2-1[12]"] @?= ["%?<0[BC]uu", "~+0-1[BC]"]
+        , testCase "gives the notation of a whole function as its first reading" $
+            concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking (Tested (Truth True))] @?= ["#x", "~+1[0]", "%Pt"]
+        , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
 
 {- | The plugin's proof inputs for a generated program, whose last function always has a certified mutant.
@@ -99,6 +102,74 @@ certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
     inputs <- proofInputs <$> (ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main")
     runs <- traverse (runProgram workspace . activeEnvironment . Text.unpack) (nub (map fst inputs))
     pure (inputs, runs)
+
+{- | The plugin's proof inputs for a generated program over the integers, whose last three functions always have a certified mutant.
+The manifest holds the notation of each of those three functions.
+The original term of each input is a reading of a part of one function, up to the names of the slots.
+The run with each certified mutant prints the lines that the reference evaluators give for the original functions.
+-}
+numericProjection :: Harness -> Property
+numericProjection harness = withTests 8 . withShrinks 0 . property $ do
+    free <- forAll (Gen.list (Range.linear 0 2) genFunction)
+    decided <- forAll genDecided
+    optimisation <- forAll Gen.enumBounded
+    let functions = free <> decided
+    (inputs, runs) <- evalIO (certifiedRuns harness optimisation (`writtenFunctions` functions))
+    annotateShow inputs
+    let originals = map (canonical . Text.unpack . snd) inputs
+    for_ (concatMap (take 1 . readings) decided) $ \whole -> assert (canonical whole `elem` originals)
+    for_ originals $ \original -> assert (original `elem` map canonical (concatMap readings functions))
+    runs === map (const (printing (functionLines functions))) runs
+
+{- | Three functions with a mutant that the plugin certifies under the whole function, one function for each numeric notation.
+No integer makes twice a number equal to 1, so the inclusive comparison of both is the strict one.
+A sum with 0 is the difference with 0, and the lower branch of an order decides the inclusive form of that order.
+The sizes keep each whole function within the 64 tokens of a notation.
+-}
+genDecided :: Gen [Function]
+genDecided = Gen.resize 6 $ do
+    single <- genNatural 1
+    several <- genNatural 3
+    (left, right) <- (,) <$> genOperand <*> genOperand
+    rest <- Gen.resize 4 (genEnded (pure Kept))
+    pure
+        [ Calculating (Compare AtMost (Plus single single) (Literal 1))
+        , Scaling (Plus (Plus (Plus (Slot 0) (Slot 1)) several) (Literal 0))
+        , Walking (Ordered left right (Branch (Relate AtMost left right) Kept Kept) rest Kept)
+        ]
+
+-- | A function with literals up to 3, whose conditions relate few operands so that one condition often decides another.
+genFunction :: Gen Function
+genFunction = Gen.resize 6 (Gen.choice [Calculating <$> calculation, Scaling <$> genNatural 3, Walking <$> (Gen.element [pure Kept, Tested <$> genCondition] >>= genEnded)])
+  where
+    calculation :: Gen Calculation
+    calculation = Gen.choice [Quantity <$> genNatural 1, Compare <$> Gen.element [Less, AtMost, Greater, AtLeast] <*> genNatural 1 <*> genNatural 1]
+
+-- | A number over the first slots, whose literals a program writes without a sign.
+genNatural :: Int -> Gen Number
+genNatural slots = Gen.recursive Gen.choice [Slot <$> Gen.int (Range.constant 0 (slots - 1)), Literal <$> Gen.integral (Range.constant 0 3)] [Gen.subterm2 number number Plus, Gen.subterm2 number number Minus]
+  where
+    number = genNatural slots
+
+-- | One of the few operands that the conditions and the orders of a path relate.
+genOperand :: Gen Number
+genOperand = Gen.element [Slot 0, Slot 1, Slot 2, Literal 1]
+
+-- | A condition over the operands of a path.
+genCondition :: Gen Predicate
+genCondition = Gen.recursive Gen.choice [Relate <$> Gen.enumBounded <*> genOperand <*> genOperand, Truth <$> Gen.bool] [Gen.subterm genCondition Complement, Gen.subterm2 genCondition genCondition Both, Gen.subterm2 genCondition genCondition OneOf]
+
+-- | A path whose every end comes from the generator.
+genEnded :: Gen Path -> Gen Path
+genEnded end =
+    Gen.recursive
+        Gen.choice
+        [end]
+        [ Gen.subtermM2 path path (\yes no -> (\test -> Branch test yes no) <$> genCondition)
+        , Gen.subtermM3 path path path (\lower equal upper -> (\left right -> Ordered left right lower equal upper) <$> genOperand <*> genOperand)
+        ]
+  where
+    path = genEnded end
 
 {- | Every notation that can hold a part of the function.
 A part has one reading for each such notation, so the list also holds readings that the plugin never writes.
