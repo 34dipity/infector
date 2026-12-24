@@ -154,6 +154,7 @@ wholeRunTests infector =
             , testCase "ends a run without cabal on the search path with the status 5" (cabalMissing infector)
             , testCase "ends a report destination in a missing directory with the status 5 before the dry run of a project file makes the workspace" (missingReportDirectory infector)
             , testCase "makes no dist-infector where a Stryker destination lies in it and the directory of a native one is missing" (nothingMadeAfterRefusal ["stryker=dist-infector/report.json", "json=missing/report.json"] "missing/report.json" infector)
+            , testCase "ends a destination spelled through .. into dist-infector with the status 5 beside one directly in it, and makes nothing" (nothingMadeAfterRefusal ["json=dist-infector/a.json", "stryker=src/../dist-infector/b.json"] "src/../dist-infector/b.json" infector)
             , testCase "relays the end of a failed plugin build's standard error, which is more than a pipe holds, before the provision's line" (failedPluginBuild infector)
             , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
             , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
