@@ -6,8 +6,10 @@ import AdvisoriesTests (advisoriesTests)
 import CommandTests (commandTests)
 import CommitMessageTests (commitMessageTests)
 import CompilerDiagnosticsTests (compilerDiagnosticsTests)
+import Data.Char (isAlphaNum, isUpper)
 import Data.Foldable (for_)
 import Data.Kind (Type)
+import Data.List (find, inits, tails)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Maybe (isJust)
@@ -31,7 +33,7 @@ import Infector.Policy.Gate (
     Check (RunTool),
     Environment (repositoryRoot, toolSearchPath),
     Executable (Executable),
-    Gate (gateChecks, gateName, gateRepairInvocations),
+    Gate (gateChecks, gateDefaultTargets, gateName, gateRepairInvocations),
     GateName (gateNameText),
     Invocation (invocationArguments),
     Outcome (Completed, Unavailable),
@@ -39,6 +41,7 @@ import Infector.Policy.Gate (
     Rejection (EmptyCoverage, MissingTarget, MissingTool),
     Target (Target),
     Verdict (Accepted, Rejected),
+    holds,
     judge,
  )
 import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, ghcFreeComponents, guardedIgnores, lint, listedTestSuites, outsidePackageRule, warnings, workflowSecurity, workflowSyntax)
@@ -89,6 +92,8 @@ main =
             , refusesOwnEmptySelection
             , repairTests
             , restrictionRunTests
+            , defaultTargetTests
+            , publicModuleTests
             ]
 
 {- | The command lines of @lint@ and @core-purity@: a run with every hint of the configuration, and a run of the restriction hints alone with @--show@.
@@ -117,6 +122,179 @@ restrictionRunTests =
     toolArguments :: Check -> Maybe [String]
     toolArguments (RunTool invocation) = Just (invocationArguments invocation)
     toolArguments _ = Nothing
+
+defaultTargetTests :: TestTree
+defaultTargetTests =
+    testGroup
+        "default targets"
+        [ testCase "the format, lint, and core-purity gates hold the module of the public library" $
+            [gateNameText (gateName gate) | gate <- [formatHaskell, lint, corePurity], not (any (`holds` publicModule) (gateDefaultTargets gate))]
+                @?= []
+        ]
+  where
+    publicModule :: FilePath
+    publicModule = "infector" </> "public" </> "Infector.hs"
+
+publicModuleTests :: TestTree
+publicModuleTests =
+    testGroup
+        "public modules"
+        [ testCase "the packaged campaign client imports no module of the project outside the two public libraries" $
+            shipped hiddenModules ("policy" </> "fixtures" </> "distribution" </> "campaign-client" </> "Main.hs") >>= (@?= [])
+        , testCase "the instructions that the package ships name no module of the project outside the two public libraries" $ do
+            hidden <- packagedModules
+            named <- traverse (shipped (namedModules hidden)) ["infector" </> "README.md", "infector" </> "docs" </> "README.md"]
+            concat named @?= []
+        , testCase "the package descriptions list the hidden modules and neither public module" $ do
+            hidden <- packagedModules
+            filter (`elem` hidden) ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Plugin.BuildFingerprint", "Infector.Policy.Gates", "Infector", "Infector.Plugin"]
+                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Plugin.BuildFingerprint", "Infector.Policy.Gates"]
+        , testCase "an import of a hidden module counts in every form of the import declaration" $
+            hiddenModules
+                ( Text.unlines
+                    [ "import safe Infector.Core.Report (Report)"
+                    , "import \"infector\" Infector.Core.Result"
+                    , "    import qualified Infector.Adapter.Supervisor as Supervisor"
+                    , "import Infector.Protocol.Digest(Digest)"
+                    , "import {-# SOURCE #-} Infector.Core.Interruption"
+                    , "import Infector.Plugin(identity)"
+                    , "import Infector.Plugin.BuildFingerprint (buildFingerprint)"
+                    , "import Infector (RunOptions(..))"
+                    , "import splice qualified Infector.Adapter.GitDiff as GitDiff"
+                    , "import quote Infector.Core.Workspace"
+                    , "-- import Infector.Core.Pipeline"
+                    ]
+                )
+                @?= [ "Infector.Core.Report"
+                    , "Infector.Core.Result"
+                    , "Infector.Adapter.Supervisor"
+                    , "Infector.Protocol.Digest"
+                    , "Infector.Core.Interruption"
+                    , "Infector.Plugin.BuildFingerprint"
+                    , "Infector.Adapter.GitDiff"
+                    , "Infector.Core.Workspace"
+                    ]
+        , testCase "an import declaration that continues on the next line counts" $
+            hiddenModules (Text.unlines ["import", "    Infector.Core.Report ()", "import qualified", "", "    Infector.Core.Result as Result"])
+                @?= ["Infector.Core.Report", "Infector.Core.Result"]
+        , testCase "a comment after an import declaration names no imported module" $
+            hiddenModules (Text.unlines ["import Infector -- replaces Infector.Core.Report", "import Infector.Core.Result -- not Infector.Core.Pipeline"])
+                @?= ["Infector.Core.Result"]
+        , testCase "a comment between the words of an import declaration hides no module" $
+            hiddenModules
+                ( Text.unlines
+                    [ "import {- explanation -} Infector.Core.Report ()"
+                    , "import -- a note about {-"
+                    , "    Infector.Core.Result"
+                    , "import qualified {- one {- nested -} -} Infector.Adapter.Supervisor as Supervisor"
+                    , "import{-# SOURCE #-}Infector.Core.Interruption"
+                    , "import {- not -- a line comment -} Infector.Protocol.Digest"
+                    ]
+                )
+                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Core.Interruption", "Infector.Protocol.Digest"]
+        , testCase "a comment that holds an import line names no module, and an import after a comment's end counts" $
+            hiddenModules
+                ( Text.unlines
+                    [ "{-"
+                    , "import Infector.Core.Report"
+                    , "-}"
+                    , "module Main where {- one"
+                    , "two -} import Infector.Core.Result"
+                    , "opening = \"{-\""
+                    , "import Infector.Core.Pipeline"
+                    , "escaped = \"\\\" {-\""
+                    , "import Infector.Core.Interruption"
+                    , "closing = \"-}\""
+                    ]
+                )
+                @?= ["Infector.Core.Result", "Infector.Core.Pipeline", "Infector.Core.Interruption"]
+        , testCase "a comment that never ends hides no import" $
+            hiddenModules (Text.unlines ["{- never closed", "import Infector.Core.Report"])
+                @?= ["Infector.Core.Report"]
+        , testCase "a module of the project counts wherever the instructions name it, and a name inside the two public libraries doesn't" $
+            namedModules
+                ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Plugin.BuildFingerprint"]
+                ( Text.unlines
+                    [ "Import `Infector.Core.Report`, not `Infector.Plugin`."
+                    , "ghc -e 'import Infector.Ghc.Plugin'"
+                    , "It ships with Infector. See docs/Infector.html and call Infector.Plugin.identity."
+                    , "A campaign takes Infector.RunOptions and writes Infector.Core.Report.Report."
+                    , "The splice is Infector.Plugin.BuildFingerprint.buildFingerprint."
+                    ]
+                )
+                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Core.Report", "Infector.Plugin.BuildFingerprint"]
+        , testCase "a name counts as the longest hidden module that its whole parts spell" $ do
+            namedModules ["Infector.Core", "Infector.Core.Report"] "Import Infector.Core.Report." @?= ["Infector.Core.Report"]
+            namedModules ["Infector.Core.Report"] "Infector.Core.Reporter" @?= []
+        ]
+  where
+    shipped :: (Text -> [Text]) -> FilePath -> IO [Text]
+    shipped modules file = do
+        environment <- locateEnvironment
+        modules <$> Text.readFile (repositoryRoot environment </> file)
+
+    packagedModules :: IO [Text]
+    packagedModules =
+        concat <$> traverse (shipped listedModules) ["infector" </> "infector.cabal", "infector" </> "plugin" </> "infector-plugin.cabal", "policy" </> "infector-policy.cabal"]
+
+    listedModules :: Text -> [Text]
+    listedModules description = [name | word <- nameWords description, name <- projectModule word, name `notElem` ["Infector", "Infector.Plugin"]]
+
+    namedModules :: [Text] -> Text -> [Text]
+    namedModules hidden document =
+        [ name
+        | word <- nameWords document
+        , Just name <- [find (`elem` hidden) (reverse (Text.intercalate "." <$> inits (takeWhile capitalized (Text.splitOn "." word))))]
+        ]
+      where
+        capitalized = any (isUpper . fst) . Text.uncons
+
+    nameWords :: Text -> [Text]
+    nameWords = Text.split (\character -> not (isAlphaNum character || character `elem` ['.', '_']))
+
+    hiddenModules :: Text -> [Text]
+    hiddenModules source =
+        [ name
+        | declaration : following <- tails (Text.lines (withoutComments source))
+        , Just afterKeyword <- [Text.stripPrefix "import" (Text.stripStart declaration)]
+        , not (any (moduleNameCharacter . fst) (Text.uncons afterKeyword))
+        , name <- projectModule (importedModule (Text.unlines (afterKeyword : following)))
+        , name `notElem` ["Infector", "Infector.Plugin"]
+        ]
+
+    importedModule :: Text -> Text
+    importedModule text
+        | Just package <- Text.stripPrefix "\"" start = importedModule (Text.drop 1 (Text.dropWhile (`notElem` ['"', '\n']) package))
+        | word `elem` ["safe", "qualified", "splice", "quote"] = importedModule rest
+        | otherwise = word
+      where
+        start = Text.stripStart text
+        (word, rest) = Text.span moduleNameCharacter start
+
+    withoutComments :: Text -> Text
+    withoutComments = Text.pack . code . Text.unpack
+      where
+        code, string :: String -> String
+        code ('{' : '-' : rest) = maybe ('{' : '-' : code rest) (' ' :) (block (1 :: Int) rest)
+        code ('-' : '-' : rest) = code (dropWhile (/= '\n') rest)
+        code ('"' : rest) = '"' : string rest
+        code (character : rest) = character : code rest
+        code [] = []
+        string ('\\' : character : rest) = '\\' : character : string rest
+        string (character : rest) = character : (if character `elem` ['"', '\n'] then code else string) rest
+        string [] = []
+        block :: Int -> String -> Maybe String
+        block 0 rest = Just (code rest)
+        block depth ('{' : '-' : rest) = block (depth + 1) rest
+        block depth ('-' : '}' : rest) = block (depth - 1) rest
+        block depth (character : rest) = ([character | character == '\n'] <>) <$> block depth rest
+        block _ [] = Nothing
+
+    moduleNameCharacter :: Char -> Bool
+    moduleNameCharacter character = isAlphaNum character || character `elem` ['.', '_', '\'']
+
+    projectModule :: Text -> [Text]
+    projectModule name = [name | name == "Infector" || "Infector." `Text.isPrefixOf` name]
 
 repairTests :: TestTree
 repairTests =

@@ -151,11 +151,33 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
                         , "  type: exitcode-stdio-1.0"
                         , "  main-is: Main.hs"
                         , "  default-language: Haskell2010"
-                        , "  build-depends: base, bytestring, containers, directory, filepath, infector ^>=" <> releaseVersion <> ", infector-plugin ^>=" <> releaseVersion <> ", text"
+                        , "  build-depends: base, containers, directory, filepath, infector ^>=" <> releaseVersion <> ", infector-plugin ^>=" <> releaseVersion <> ", text"
                         , "  build-tool-depends: infector:infector ^>=" <> releaseVersion
                         ]
                 copyFile (root </> "policy/fixtures/distribution/campaign-client/Main.hs") (consumer </> "Main.hs")
-                cabalAt consumer (["test", "infector-consumer:test:verdicts", "--enable-tests", "--test-show-details=failures"] <> map ("--test-option=" <>) [target, sources </> cliPackage, pluginPackage])
+                cabalAt consumer (["test", "infector-consumer:test:verdicts", "--enable-tests", "--test-show-details=failures"] <> map ("--test-option=" <>) [target, pluginPackage])
+            , testCase "a separate Cabal package can't import a campaign module outside the public library" $ do
+                let consumer = scratch </> "internals-consumer"
+                    moduleNotProvided = "[GHC-87110]"
+                createDirectory consumer
+                writeFile (consumer </> "cabal.project") (unlines ("packages: ." : ["  ../archives/" <> archive | archive <- tarballs]))
+                writeFile (consumer </> "internals-consumer.cabal") $
+                    unlines
+                        [ "cabal-version: 3.0"
+                        , "name: internals-consumer"
+                        , "version: 0"
+                        , "library"
+                        , "  exposed-modules: Internals"
+                        , "  default-language: Haskell2010"
+                        , "  build-depends: base, infector ^>=" <> releaseVersion
+                        ]
+                writeFile (consumer </> "Internals.hs") (unlines ["module Internals () where", "import Infector.Core.Report ()"])
+                shipped <- doesFileExist (sources </> cliPackage </> "src/Infector/Core/Report.hs")
+                assertBool "the source archive holds the module that the consumer imports" shipped
+                (status, output, errors) <- readCreateProcessWithExitCode (proc "cabal" ["build", "internals-consumer"]){cwd = Just consumer} ""
+                let transcript = output <> errors
+                assertEqual transcript (ExitFailure 1) status
+                assertBool transcript (moduleNotProvided `isInfixOf` transcript && "Infector.Core.Report" `isInfixOf` transcript)
             , testCase "the Hackage documentation archives link the public campaign and plugin types" $
                 checkHackageDocs sources scratch cliPackage pluginPackage
             , testCase "the checkout reports the native Haddock version for Hackage before Cabal can build the driver" $ do
@@ -200,6 +222,18 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
                     assertBool (unlines (take 8 broken)) (null broken)
                     undocumented <- undocumentedDeclarations Local (sources </> package </> name <> ".cabal") (output </> name)
                     assertEqual ("declarations without local documentation in " <> package) [] undocumented
+                forM_
+                    [ ("Infector-Core-BuildPlan.html", "cache/plan.json")
+                    , ("Infector-Protocol-Session.html", "session-0123456789abcdef.txt")
+                    , ("Infector-Protocol-Path.html", "../other/src/Foo.hs")
+                    , ("Infector-Core-MutableSources.html", "./src/A.hs")
+                    , ("Infector-Core-Workspace.html", "dist-infector/infector/sessions")
+                    , ("Infector-Core-Workspace.html", "dist-infector/infector/runs")
+                    ]
+                    $ \(page, path) -> do
+                        let file = output </> "infector" </> "internal" </> page
+                        contents <- Bytes.readFile file
+                        assertBool (file <> " is missing the path " <> path) (Char8.pack (">" <> path <> "</code>") `Bytes.isInfixOf` contents)
             , testCase "the local reference uses versioned Hackage links when only a compiler interface is installed" $ do
                 let directory = scratch </> "interface-only"
                     interface = directory </> "base.haddock"
@@ -236,27 +270,10 @@ checkHackageDocs sources scratch cliPackage pluginPackage = do
             shipped <- Bytes.readFile (sources </> package </> name)
             linked <- Bytes.readFile (scratch </> (package <> "-docs") </> name)
             assertEqual (package </> name) shipped linked
-    pageContains cliPackage "Infector-Core-BuildPlan.html" ">cache/plan.json</code>"
-    pageContains cliPackage "Infector-Protocol-Session.html" ">session-0123456789abcdef.txt</code>"
-    forM_
-        [ ("Infector-Protocol-Path.html", "../other/src/Foo.hs")
-        , ("Infector-Core-MutableSources.html", "./src/A.hs")
-        , ("Infector-Core-Workspace.html", "dist-infector/infector/sessions")
-        , ("Infector-Core-Workspace.html", "dist-infector/infector/runs")
-        ]
-        $ \(page, path) -> pageContains cliPackage page (">" <> path <> "</code>")
-    pageContains cliPackage "Infector-Core-CommandLine.html" "href=\"Infector-Protocol-MutantIdentity.html#t:MutantId\""
-    forM_
-        [ ("Digest", "t:DigestRejection")
-        , ("Json", "v:renderJson")
-        , ("Manifest", "t:Manifest")
-        , ("MutantIdentity", "t:MutantId")
-        , ("MutantIdentity", "v:parseMutantId")
-        , ("Path", "v:renderSourcePath")
-        , ("Session", "v:decodeSession")
-        , ("SourceText", "v:spanText")
-        ]
-        $ \(name, anchor) -> pageContains cliPackage ("Infector-Protocol-" <> name <> ".html") ("id=\"" <> anchor <> "\"")
+    forM_ ["t:RunOptions", "t:MutantId", "v:parseMutantId", "t:DigestRejection", "v:interpretProject", "v:runCampaignWithWrapper", "v:CampaignCompleted", "t:Summary"] $ \anchor ->
+        pageContains cliPackage "Infector.html" ("id=\"" <> anchor <> "\"")
+    pageContains cliPackage "Infector.html" "href=\"Infector.html#t:MutantId\""
+    pageContains cliPackage "Infector.html" "href=\"docs/source/Infector.Core.Result.hs\""
     forM_ ["pluginVersion", "pluginBuild", "renderDigest"] $ \accessor -> do
         pageContains pluginPackage "doc-index.html" ("href=\"Infector-Plugin.html#v:" <> accessor <> "\"")
         pageContains pluginPackage "Infector-Plugin.html" ("id=\"v:" <> accessor <> "\"")
@@ -264,8 +281,8 @@ checkHackageDocs sources scratch cliPackage pluginPackage = do
     pageContains pluginPackage "Infector-Plugin.html" "The 16 lowercase hexadecimal digits of a digest"
     pageContains pluginPackage "Infector-Plugin.html" "Data-Eq.html#v:-61--61-"
     pageContains pluginPackage "doc-index.json" "Infector-Plugin.html#v:pluginVersion"
-    pageContains cliPackage "doc-index.json" "Infector-Protocol-MutantIdentity.html#v:parseMutantId"
-    forM_ [(cliPackage, "src/Infector/Core/JsonMembers.hs", "Infector.Core.JsonMembers"), (pluginPackage, "protocol/Infector/Protocol/Digest.hs", "Infector.Protocol.Digest"), (pluginPackage, "protocol/Infector/Protocol/Manifest.hs", "Infector.Protocol.Manifest")] $ \(package, source, name) -> do
+    pageContains cliPackage "doc-index.json" "Infector.html#v:parseMutantId"
+    forM_ [(cliPackage, "src/Infector/Core/Result.hs", "Infector.Core.Result"), (cliPackage, "src/Infector/Core/JsonMembers.hs", "Infector.Core.JsonMembers"), (pluginPackage, "protocol/Infector/Protocol/Digest.hs", "Infector.Protocol.Digest"), (pluginPackage, "protocol/Infector/Protocol/Manifest.hs", "Infector.Protocol.Manifest")] $ \(package, source, name) -> do
         expected <- Bytes.readFile (sources </> package </> source)
         actual <- Bytes.readFile (scratch </> (package <> "-docs") </> "docs/source" </> name <> ".hs")
         assertEqual name expected actual

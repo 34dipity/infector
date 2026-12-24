@@ -85,6 +85,12 @@ common maintainer-tool
 
 library
   import: language
+  hs-source-dirs: public
+  exposed-modules: Infector
+  build-depends: infector:internal
+
+library internal
+  import: language
   hs-source-dirs:
     src
     plugin/protocol
@@ -170,7 +176,7 @@ executable infector
   build-depends:
     bytestring ^>=0.12.1,
     filepath ^>=1.5.2,
-    infector,
+    infector:internal,
 
 test-suite infector-test
   import: language
@@ -237,7 +243,7 @@ test-suite infector-test
     bytestring ^>=0.12.1,
     containers ^>=0.7 || ^>=0.8,
     hedgehog ^>=1.7,
-    infector,
+    infector:internal,
     tasty ^>=1.5.5,
     tasty-hedgehog ^>=1.4.0.2,
     tasty-hunit ^>=0.10.2,
@@ -270,7 +276,7 @@ test-suite infector-contract-test
     containers ^>=0.7 || ^>=0.8,
     directory ^>=1.3.8.3,
     filepath ^>=1.5.2,
-    infector,
+    infector:internal,
     process ^>=1.6.19,
     tasty ^>=1.5.5,
     tasty-hunit ^>=0.10.2,
@@ -328,7 +334,7 @@ executable compile-budget
     containers ^>=0.7 || ^>=0.8,
     directory ^>=1.3.8.3,
     filepath ^>=1.5.2,
-    infector,
+    infector:internal,
     process ^>=1.6.19,
     temporary ^>=1.3,
     text ^>=2.1,
@@ -351,7 +357,7 @@ executable upstream-acceptance
     containers ^>=0.7 || ^>=0.8,
     directory ^>=1.3.8.3,
     filepath ^>=1.5.2,
-    infector,
+    infector:internal,
     process ^>=1.6.19,
     temporary ^>=1.3,
     text ^>=2.1,
