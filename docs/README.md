@@ -258,6 +258,10 @@ Cabal provides the build tool when you run the consumer with `cabal test`.
 For an installed program, pass the installed CLI's path or add its directory to `PATH`.
 The wrapper captures the test suites, and the caller receives their mutation counts.
 
+`interpretProject` starts each command without a guard.
+If `SIGKILL` ends the calling program, an active build or suite keeps running while the project's lock is free.
+A caller that needs the cleanup runs `infector run` as a child process.
+
 ```haskell
 import Infector (RunOptions(..), RunOutcome(CampaignCompleted), interpretProject, runCampaignWithWrapper)
 import System.Directory (findExecutable)

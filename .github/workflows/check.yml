@@ -69,6 +69,11 @@ jobs:
             mise run --skip-tools check:packages
           fi
           mise run --skip-tools advisories
+      - name: Build what the suite of the gates depends on, which the daily run then saves in the cache
+        if: steps.packages.outputs.tools != ''
+        env:
+          CABAL_DIR: ${{ runner.temp }}/cabal
+        run: mise exec cabal -- cabal build --only-dependencies infector-policy:test:gates
       - name: Run the suite of the gates themselves
         if: steps.packages.outputs.tools != '' && env.ADVISORIES_ONLY != 'true'
         env:

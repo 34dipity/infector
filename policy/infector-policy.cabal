@@ -116,6 +116,7 @@ test-suite gates
     aeson ^>=2.3.3,
     bytestring ^>=0.12.2,
     hedgehog ^>=1.7,
+    process ^>=1.6.26,
     tasty-hedgehog ^>=1.4.0.2,
 
 test-suite gates-e2e
