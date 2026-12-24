@@ -69,10 +69,12 @@ booleanRegionTests harness =
             equation <- equations [Walking form forked | form <- [Guarded, Matched]]
             equation @?= ["function0 a b c | (a < b), (b /= c) = if (c >= 1) then (11 + 1) else (12 + 1) | otherwise = case compare a c of { LT -> (211 + 1); EQ -> (212 + 1); GT -> (213 + 1) }", "function1 a b c = case ((a < b) && (b /= c)) of { True -> case (c >= 1) of { False -> (12 + 1); True -> (11 + 1) }; False -> case compare a c of { LT -> (21 + 1); EQ -> (22 + 1); GT -> (23 + 1) } }"]
             map (take 1 . readings . (`Walking` forked)) [Guarded, Matched] @?= [["%?&<01/12?g2[1]uu?tCc02uuuPf"], ["%?&<01/12?g2[1]uuCc02uuu"]]
-        , testCase "writes a literal of Int or Word beyond the range of its machine type and reads the value that the type holds" $ do
+        , testCase "writes an even literal of Int or Word beyond the range of its machine type and an odd one within it, and reads the value that the type holds" $ do
             let functions = [Ranging domain Conditional (Branch (Relate Less (Slot 0) (Literal 2)) Kept Kept) | domain <- [minBound .. maxBound]]
             equation <- equations functions
             equation @?= ["function0 a b c = if (a < 18446744073709551618) then (1 + 1) else (2 + 1)", "function1 a b c = if (a < 18446744073709551618) then (1 + 1) else (2 + 1)", "function2 a b c = if (a < '\\2') then (1 + 1) else (2 + 1)"]
+            within <- equations [Ranging domain Conditional (Branch (Relate Less (Slot 0) (Literal 3)) Kept Kept) | domain <- [minBound .. maxBound]]
+            within @?= ["function0 a b c = if (a < 3) then (1 + 1) else (2 + 1)", "function1 a b c = if (a < 3) then (1 + 1) else (2 + 1)", "function2 a b c = if (a < '\\3') then (1 + 1) else (2 + 1)"]
             map (take 1 . readings) functions @?= replicate 3 ["%?<0[2]uu"]
             [[functionLines [function] !! index | function <- functions] | index <- [16, 64]] @?= [["2", "3", "2"], ["2", "2", "3"]]
         , testCase "writes the flag of a path as its third argument alone and reads it as an inequality with 0" $ do
@@ -204,15 +206,16 @@ genDecided = Gen.resize 6 $ do
 An order relates an argument to a literal, and its lower branch decides the inclusive form of that order.
 The three machine types take the literals 0, 2, and 3, and the arguments of the calls reach each branch of the order.
 Each other path of a program takes the literal 1 alone, so no other function has the notation of this path.
-The branch of equal operands relates the argument to an argument.
-The program writes a literal of @Int@ or @Word@ beyond the range of its type, and the plugin reads the value that the type wraps it to.
+The branch of equal operands relates the argument to an argument, and the upper branch relates it to the literal 1.
+The program writes an even literal of @Int@ or @Word@ beyond the range of its type and an odd literal within the range.
+The plugin reads the value that the type holds for both, so each program holds both spellings for both types.
 -}
 genRanged :: Domain -> Gen Function
 genRanged domain = do
     (slot, other) <- (,) <$> argument <*> argument
     relation <- Gen.enumBounded
     form <- Gen.enumBounded
-    pure (Ranging domain form (Ordered slot bound (Branch (Relate AtMost slot bound) Kept Kept) (Branch (Relate relation slot other) Kept Kept) Kept))
+    pure (Ranging domain form (Ordered slot bound (Branch (Relate AtMost slot bound) Kept Kept) (Branch (Relate relation slot other) Kept Kept) (Branch (Relate AtMost slot (Literal 1)) Kept Kept)))
   where
     bound :: Number
     bound = Literal ([0, 2, 3] !! fromEnum domain)
@@ -531,7 +534,7 @@ writtenFunctions workspace functions = do
         _ -> " = " <> walk spelled form [] path
     operand domain number = case (domain, number) of
         (Lettered, Literal value) -> "'\\" <> show value <> "'"
-        (_, Literal value) -> show (value + 2 ^ (64 :: Int))
+        (_, Literal value) | even value -> show (value + 2 ^ (64 :: Int))
         _ -> numeral number
     guards spelled taken path = case path of
         Branch test yes no -> " | " <> intercalate ", " (map (condition spelled) (conjuncts test)) <> " = " <> walk spelled Guarded (taken <> [0]) yes <> guards spelled (taken <> [1]) no
