@@ -24,7 +24,7 @@ import Distribution.Pretty (prettyShow)
 import Distribution.Utils.ShortText (fromShortText)
 import Distribution.Version (withinRange)
 import DocumentationLinks (Location (Hackage, Local), brokenLinks, undocumentedDeclarations)
-import Selection (runSelectedTests)
+import Selection (refusesOwnEmptySelection, runSelectedTests)
 import System.Directory (canonicalizePath, copyFile, createDirectory, doesDirectoryExist, doesFileExist, findExecutable, getCurrentDirectory, getPermissions, listDirectory, removeFile, setOwnerExecutable, setPermissions)
 import System.Environment (getEnv, getEnvironment)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
@@ -218,6 +218,7 @@ main = withSystemTempDirectory "infector-distribution" $ \temporary -> do
                 let options = ["--enable-tests", "--builddir=" <> (scratch </> "tests-build")]
                 cabalAt sources (["build", "all"] <> options)
                 cabalAt sources (["test", "all", "--test-show-details=failures"] <> options)
+            , refusesOwnEmptySelection
             ]
 
 checkHackageDocs :: FilePath -> FilePath -> String -> String -> IO ()
