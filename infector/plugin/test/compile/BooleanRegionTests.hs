@@ -55,7 +55,7 @@ booleanRegionTests harness =
         , testCase "prints what the reference evaluators give for a written program over the integers" $ do
             let order = Ordered (Slot 0) (Slot 1) (Branch (Relate Less (Slot 1) (Slot 2)) Kept Kept) Kept Kept
                 guarded = Branch (OneOf (Complement (Relate Equal (Slot 0) (Literal 1))) (Truth False)) (Tested (Both (Relate AtLeast (Slot 1) (Slot 2)) (Relate Unequal (Slot 2) (Slot 0)))) (Tested (Truth True))
-                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking Conditional order, Scaling negated] <> [Walking form path | form <- [minBound .. maxBound], path <- [guarded, forked]] <> [Ranging domain form path | domain <- [minBound .. maxBound], (form, path) <- [(Matched, guarded), (Guarded, forked)]]
+                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking Conditional order, Scaling negated] <> [Walking form path | form <- [minBound .. maxBound], path <- [guarded, forked]] <> [Ranging domain form path | domain <- [minBound .. maxBound], (form, path) <- [(Matched, guarded), (Guarded, forked)]] <> [Flagging form (flagged (Relate AtLeast (Slot 0) (Slot 1))) | form <- [minBound .. maxBound]]
             observed <- withWorkspace $ \workspace -> do
                 program <- writtenFunctions workspace functions
                 buildPlain harness workspace O1 program
@@ -75,6 +75,12 @@ booleanRegionTests harness =
             equation @?= ["function0 a b c = if (a < 18446744073709551618) then (1 + 1) else (2 + 1)", "function1 a b c = if (a < 18446744073709551618) then (1 + 1) else (2 + 1)", "function2 a b c = if (a < '\\2') then (1 + 1) else (2 + 1)"]
             map (take 1 . readings) functions @?= replicate 3 ["%?<0[2]uu"]
             [[functionLines [function] !! index | function <- functions] | index <- [16, 64]] @?= [["2", "3", "2"], ["2", "2", "3"]]
+        , testCase "writes the flag of a path as its third argument alone and reads it as an inequality with 0" $ do
+            let functions = [Flagging form (flagged (Relate Less (Slot 0) (Slot 1))) | form <- [Guarded, Matched]]
+            equation <- equations functions
+            equation @?= ["function0 a b c | c, (a < b) = (1 + 1) | not (c) = (21 + 1) | (a < b) = (221 + 1) | otherwise = (2221 + 1)", "function1 a b c = case (c && (a < b)) of { True -> (1 + 1); False -> case not (c) of { False -> case (a < b) of { True -> (221 + 1); False -> (222 + 1) }; True -> (21 + 1) } }"]
+            map (take 1 . readings) functions @?= [["%?&/2[0]<01u?!/2[0]u?<01u?tuPf"], ["%?&/2[0]<01u?!/2[0]u?<01uu"]]
+            map (functionLines (take 1 functions) !!) [40, 42, 48, 57] @?= ["22", "1", "2222", "2"]
         , testCase "reads a guard path in each notation that can hold one of its parts" $ do
             let (path, ends) = splitAt 9 (readings (Walking Conditional (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)))
             path @?= ["%?<2[12]uu", "?<2[12]uu", "%?<2[12]uu", "<2[12]", "#<x[12]", "~2", "#x", "~[12]", "#[12]"]
@@ -142,12 +148,12 @@ certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
 type Run :: Type
 type Run = (ExitCode, String, String)
 
-{- | The plugin's proof inputs for a generated program over the integers, whose last nine functions always have a certified mutant.
+{- | The plugin's proof inputs for a generated program over the integers, whose last ten functions always have a certified mutant.
 Four free functions come before them in every program: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 A program holds each of the four with probability 1, so no kind of free function depends on the draw of the eight programs.
-A free path takes one of the three forms, and the last nine functions hold each form.
-The last three functions take arguments of @Int@, of @Word@, and of @Char@.
-The manifest holds the notation of each of the last nine functions.
+A free path takes one of the three forms, and the last ten functions hold each form.
+Three of the last four functions take arguments of @Int@, of @Word@, and of @Char@, and the last function takes a truth value.
+The manifest holds the notation of each of the last ten functions.
 The replacement of one input in the guard path notation holds a changed end, since a mutant of the sum at an end that no argument reaches keeps every result.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
 The run with each certified mutant prints the lines that the reference evaluators give for the original functions.
@@ -156,7 +162,7 @@ The runs of both mutants of each pair proof print the same lines.
 numericProjection :: Harness -> Property
 numericProjection harness = withTests 8 . withShrinks 0 . property $ do
     free <- forAll genFree
-    decided <- forAll ((<>) <$> genDecided <*> traverse genRanged [minBound .. maxBound])
+    decided <- forAll (concat <$> sequence [genDecided, traverse genRanged [minBound .. maxBound], pure <$> genFlagged])
     optimisation <- forAll Gen.enumBounded
     let functions = free <> decided
     (manifest, runs, paired) <- evalIO (certifiedRuns harness optimisation (`writtenFunctions` functions))
@@ -212,6 +218,16 @@ genRanged domain = do
     bound = Literal ([0, 2, 3] !! fromEnum domain)
     argument :: Gen Number
     argument = Slot <$> Gen.int (Range.constant 0 2)
+
+-- | A path with a flag over a comparison of the first two arguments, in one form.
+genFlagged :: Gen Function
+genFlagged = Flagging <$> Gen.enumBounded <*> (flagged . (\relation -> Relate relation (Slot 0) (Slot 1)) <$> Gen.enumBounded)
+
+{- | A path with a flag and an end that no argument reaches, so the plugin certifies a mutant of that end under the whole function.
+The end lies where the conjunction of the flag and the condition fails while both of them hold.
+-}
+flagged :: Predicate -> Path
+flagged test = Branch (Both flag test) Kept (Branch (Complement flag) Kept (Branch test Kept Kept))
 
 -- | The kinds of the free functions of a program, which no draw changes.
 freeKindsTest :: TestTree
@@ -270,6 +286,7 @@ readings function = case function of
     Scaling number -> numberReadings number
     Walking form path -> concatMap pathReadings (paths (route form path)) <> concatMap numberReadings (ends [] (route form path))
     Ranging _ form path -> readings (Walking form path)
+    Flagging form path -> readings (Walking form path)
   where
     ends :: [Int] -> Path -> [Number]
     ends taken path = case path of
@@ -382,10 +399,17 @@ written workspace terms = do
 {- | A function of a program over the integers: a calculation over its first argument, a number, or a guard path in one form.
 Each function takes three integers, and a path ends either at sums of two literals alone or at conditions alone.
 A path over a machine type takes three arguments of that type, and its conditions relate an argument to an argument or a literal.
+A path with a flag takes two integers and a truth value, and it holds the third argument in the condition 'flag' alone.
 -}
 type Function :: Type
-data Function = Calculating Calculation | Scaling Number | Walking Form Path | Ranging Domain Form Path
+data Function = Calculating Calculation | Scaling Number | Walking Form Path | Ranging Domain Form Path | Flagging Form Path
     deriving stock (Show)
+
+{- | The condition that the third argument of a path with a flag holds.
+The program writes the condition as the argument alone, and the plugin reads a variable of the type @Bool@ as an inequality with 0.
+-}
+flag :: Predicate
+flag = Relate Unequal (Slot 2) (Literal 0)
 
 -- | The machine type of the arguments of a path: @Int@, @Word@, or @Char@.
 type Domain :: Type
@@ -434,6 +458,7 @@ functionLines functions = [line function (choice !!) | function <- functions, ch
         Scaling number -> either show show (quantity inputs number)
         Walking form path -> either show (\(taken, mark) -> if mark == "u" then either show show (quantity (const Nothing) (ending taken)) else mark) (destination (route form path) inputs)
         Ranging domain form path -> line (Walking form path) (fmap (placed domain) . inputs)
+        Flagging form path -> line (Walking form path) (\slot -> (if slot == 2 then toInteger . fromEnum . (> 0) else id) <$> inputs slot)
 
 {- | The sum at a closed end of a path, whose first literal encodes the branches that lead to the end.
 A sum holds an operator, so a mutant can change the end, and no such mutant keeps the value of the sum.
@@ -461,7 +486,7 @@ writtenFunctions :: Workspace -> [Function] -> IO Program
 writtenFunctions workspace functions = do
     writeFile (workspaceRoot workspace </> "Main.hs") . unlines $
         ["module Main (main) where", "import Control.Exception (ErrorCall (ErrorCall), evaluate, try)"]
-            <> concat [[name <> " :: " <> concat (replicate 3 (argument function <> " -> ")) <> result function, name <> " a b c" <> body function] | (name, function) <- zip names functions]
+            <> concat [[name <> " :: " <> concatMap (<> " -> ") (argumentTypes function) <> result function, name <> " a b c" <> body function] | (name, function) <- zip names functions]
             <> [ "main :: IO ()"
                , "main = mapM_ observe [shown (pick 0 x) (pick 1 y) (pick 2 z) | shown <- [" <> intercalate ", " ["\\a b c -> show (" <> name <> concatMap (passed function) ['a', 'b', 'c'] <> ")" | (name, function) <- zip names functions] <> "], (x, y, z) <- " <> show [(x, y, z) | [x, y, z] <- integerArguments] <> "]"
                , "  where"
@@ -477,17 +502,20 @@ writtenFunctions workspace functions = do
         Calculating Compare{} -> "Bool"
         Walking _ path | tested path -> "Bool"
         Ranging _ _ path | tested path -> "Bool"
+        Flagging _ path | tested path -> "Bool"
         _ -> "Integer"
     tested path = case path of
         Tested _ -> True
         Branch _ yes _ -> tested yes
         Ordered _ _ lower _ _ -> tested lower
         _ -> False
-    argument :: Function -> String
-    argument function = case function of
-        Ranging domain _ _ -> ["Int", "Word", "Char"] !! fromEnum domain
-        _ -> "Integer"
+    argumentTypes :: Function -> [String]
+    argumentTypes function = case function of
+        Ranging domain _ _ -> replicate 3 (["Int", "Word", "Char"] !! fromEnum domain)
+        Flagging{} -> ["Integer", "Integer", "Bool"]
+        _ -> replicate 3 "Integer"
     passed function variable = case function of
+        Flagging{} | variable == 'c' -> " (c > 0)"
         Ranging Lettered _ _ -> " (toEnum (fromInteger " <> [variable] <> " + 2))"
         Ranging{} -> " (fromInteger " <> [variable] <> ")"
         _ -> [' ', variable]
@@ -497,6 +525,7 @@ writtenFunctions workspace functions = do
         Scaling number -> " = " <> numeral number
         Walking form path -> shaped numeral form path
         Ranging domain form path -> shaped (operand domain) form path
+        Flagging form path -> Text.unpack (Text.replace "(c /= 0)" "c" (Text.pack (shaped numeral form path)))
     shaped spelled form path = case (form, path) of
         (Guarded, Branch{}) -> guards spelled [] path
         _ -> " = " <> walk spelled form [] path
