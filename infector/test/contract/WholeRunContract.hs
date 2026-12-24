@@ -146,6 +146,7 @@ wholeRunTests infector =
         , testCase "selects mutants by a diff with a byte beyond ASCII under LANG=C and completes the campaign" (nonAsciiDiff infector)
         , testCase "writes nothing of the standard error of cabal path, git, ghc --info, and ghc-pkg when each ends with 0, also beyond what a pipe holds" (quietHelpers infector)
         , testCase "writes the report to dist-infector/report.json in a project without a workspace" (reportInWorkspace infector)
+        , testCase "completes a campaign whose one report is a Stryker report in the dist-infector of a project without a workspace" (strykerReportInWorkspace infector)
         , testGroup
             "failures"
             [ testCase "ends a build that failed with the status 4" (cabalEnds infector "1" (ExitFailure 4) (BuildFailedWithStatus 1))
@@ -885,6 +886,18 @@ reportInWorkspace infector = withProject $ \project -> do
     run <- runScenario infector project{projectReport = "dist-infector" </> "report.json"} scenario
     endsWith (ExitFailure 1) run
     reportIs project{projectReport = projectDirectory project </> "dist-infector" </> "report.json"} ["layout-test"] statuses
+
+{- | The standard scenario with the Stryker destination @dist-infector/stryker.json@ alone, in a project that holds no workspace yet.
+The run makes the build directory for a Stryker destination as it does for a native one, so the campaign completes and the workspace holds the report.
+-}
+strykerReportInWorkspace :: FilePath -> Assertion
+strykerReportInWorkspace infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let arguments = take 5 (campaignArguments project) <> ["--report", "stryker=dist-infector/stryker.json"]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    written <- doesFileExist (projectDirectory project </> "dist-infector" </> "stryker.json")
+    (runExitCode run, runStandardOutput run, written) @?= (ExitFailure 1, "", True)
 
 {- | The standard scenario with a standard error that no line can reach, since it's a pipe without a reader.
 Every line of infector fails to arrive, and the campaign still ends with its report and its status.
