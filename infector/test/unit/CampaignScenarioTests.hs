@@ -251,6 +251,7 @@ campaignScenarioTests =
             , testCase "asks for a report destination before the salt's random bytes, and the world refuses one in a missing directory" missingReportDirectory
             , testCase "makes the build directory for a report destination directly in it, and writes the report there" reportIntoBuildDirectory
             , testCase "makes no build directory where both formats name one file outside it, beside a destination directly in it" conflictOutsideBuildDirectory
+            , testCase "ends with the usage error where a link directly in the build directory and a spelling through .. name one file" conflictAcrossBuildDirectory
             , testCase "ends a plan that doesn't decode, a session that the protocol refuses, and an environment without variables with the status 5" protocolFailures
             , testCase "refuses a root and a mutable file whose canonical paths aren't valid Unicode, naming each path" pathsNotUnicode
             , testCase "refuses a root and a mutable file whose canonical paths aren't absolute, naming each path" pathsNotAbsolute
@@ -1732,6 +1733,18 @@ conflictOutsideBuildDirectory = do
         reports = ["--report", "json=/work/out.json", "--report", "stryker=/work/out.json", "--report", "json=" <> build </> "x.json"]
     (outcome, world) <- campaign (layoutWorld values) (take 5 arguments <> reports)
     (outcome, Map.lookup build (worldEntries world)) @?= (UsageFailed (ConflictingReportDestination "/work/out.json"), Nothing)
+
+{- | A native destination directly in an existing build directory, which is a symbolic link to the file that a Stryker destination names through @..@.
+The spelling places the Stryker destination outside the build directory, so the program asks for the two in different steps.
+The usage error thus shows that the program asks for a destination directly in the build directory and compares the canonical paths of all of them.
+-}
+conflictAcrossBuildDirectory :: Assertion
+conflictAcrossBuildDirectory = do
+    values <- either assertFailure pure fixture
+    let build = root </> "dist-infector"
+        world = withEntry (build </> "a.json") (Just (SymbolicLink (build </> "b.json"))) (withEntry build (Just Directory) (layoutWorld values))
+    (outcome, _) <- campaign world (take 5 arguments <> ["--report", "json=dist-infector/a.json", "--report", "stryker=src/../dist-infector/b.json"])
+    outcome @?= UsageFailed (ConflictingReportDestination (build </> "b.json"))
 
 {- | A root whose package description is a symbolic link to a file elsewhere, beside a directory named like a package description.
 The request for the root's regular files follows the link, as cabal does, and never lists the directory.
