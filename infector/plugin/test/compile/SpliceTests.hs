@@ -7,6 +7,7 @@ module SpliceTests (spliceTests) where
 
 import Control.Monad (filterM)
 import Data.ByteString qualified as ByteString
+import Data.ByteString.Char8 qualified as Char8
 import Data.Foldable (for_)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text (Text)
@@ -34,6 +35,8 @@ spliceTests harness =
             run <- runProgram workspace []
             run @?= printing (programBaseline splices)
         , testCase "lists each splice as a skipped region and no candidate from its output" . withWorkspace $ \workspace -> do
+            source <- ByteString.readFile (programDirectory splices </> "Main.hs")
+            filter (ByteString.isPrefixOf "{-# ANN ") (Char8.lines source) @?= ["{-# ANN module \"an annotation beside the splices\" #-}"]
             session <- programSession workspace splices ["Main.hs"]
             result <- compileWithPackages ["template-haskell"] harness (instrumentedRequest WithPlugin workspace O0 splices session)
             assertCompiled result
@@ -74,7 +77,7 @@ annotations = Program "fixtures/switch/annotations" ["Main.hs"] ["annotated: 'a'
 annotatedCondition :: Site
 annotatedCondition = Site "annotated" (Swap "condition-negation" "" "p" "not (p)") (Occurrence "Main.hs" 7 18 19 "p") ("annotated" :| []) [(0, "annotated: 'b'")]
 
--- | A program whose module @Main@ holds written conditions beside splices and a quasi-quote, which generate conditions and plus signs.
+-- | A program whose module @Main@ holds written conditions beside splices and a quasi-quote, which generate conditions and plus signs, above an annotation of the module.
 splices :: Program
 splices =
     Program

@@ -37,3 +37,5 @@ main =
         , "typed condition: " <> show (typedCondition 7)
         , "written: " <> show (written (read "True"))
         ]
+
+{-# ANN module "an annotation beside the splices" #-}
