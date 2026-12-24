@@ -9,8 +9,8 @@ description:
   accepted expressions, and records the source edits that the CLI can activate.
 
 category: Testing
-homepage: https://github.com/P4suta/infector
-bug-reports: https://github.com/P4suta/infector/issues
+homepage: https://github.com/34dipity/infector
+bug-reports: https://github.com/34dipity/infector/issues
 author: Yasunobu
 maintainer: Yasunobu <hi@yasunobu.dev>
 copyright: Yasunobu
@@ -41,12 +41,12 @@ extra-source-files:
 
 source-repository head
   type: git
-  location: https://github.com/P4suta/infector.git
+  location: https://github.com/34dipity/infector.git
   subdir: infector/plugin
 
 source-repository this
   type: git
-  location: https://github.com/P4suta/infector.git
+  location: https://github.com/34dipity/infector.git
   -- x-release-please-start-version
   tag: v0.1.0
   -- x-release-please-end
