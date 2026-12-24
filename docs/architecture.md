@@ -1069,7 +1069,7 @@ The request for a canonical path fails for a path that names no entry.
 A `bin-file` or an executable that doesn't exist thus ends the run with that request's fixed line.
 
 The campaign program takes its steps in a fixed order.
-Help requests and usage errors finish before the first project request.
+Help requests and the usage errors of the command line finish before the first project request.
 It reads the root's regular files, its one package description, and its test suites.
 `packageShape` gives the test suites and the component sources from one parse of the description.
 The request for the root's regular files follows symbolic links, as cabal does when it reads a package description, and a directory never counts, not even one named `x.cabal`.
@@ -1885,14 +1885,15 @@ It resolves the destinations outside `dist-infector` first, so a run that such a
 It then makes `dist-infector` when a destination lies directly in that directory, and resolves those destinations.
 `--report json=dist-infector/report.json` thus works in a fresh checkout.
 The CLI tells the two kinds apart by the destination as spelled, and it resolves no `..` and no symbolic link for that.
-A destination that reaches `dist-infector` through `..`, a symbolic link, or another spelling of the working directory thus needs that directory to exist.
+A destination that reaches or crosses `dist-infector` through `..`, a symbolic link, or another spelling of the working directory thus needs that directory to exist.
 That holds also beside a destination directly in `dist-infector`, since the other spelling resolves before the make.
 On macOS, an absolute destination below `/tmp` is such a spelling for a project there, since the working directory resolves to `/private/tmp`.
 The check takes the directory's status alone and tests no permission of that directory.
 The later write of the report needs write and search permission for that directory, and no read permission.
 A destination in a missing directory ends the run with status 5 and the line `infector: can't resolve the report destination PATH`.
 The make puts nothing into `dist-infector`, so a run that ends after it and before cabal or the campaign puts anything there leaves that directory empty.
-The usage error of two formats at one path directly in `dist-infector` ends a run that way.
+The usage error of two formats at one path ends a run that way when one of the two destinations lies directly in `dist-infector`.
+Two destinations outside `dist-infector` decide that usage error before the make, so such a run makes nothing.
 
 `--mutate-package PACKAGE` limits mutable files to the chosen local Cabal package while running all local test suites.
 A second component compiling a selected file uses its canonical project-relative path and the same mutant ID.
@@ -2292,11 +2293,12 @@ It spells each suite's executable as the real cabal does, with `/./` after the p
 The suite stand-ins act by `INFECTOR_ACTIVE`, record each value that they get, and check the replayed environment.
 Each suite stand-in first checks that its own name is exactly cabal's spelling, and it fails with its own status otherwise.
 The runs pin the report of three statuses, two suites with a not-activated mutant, and no leak of a marker with a positive control.
-Others pin sixteen failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
-Nine of those failures pin the check of the report destinations and the relayed standard error of each failed helper.
+Others pin seventeen failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
+Ten of those failures pin the check of the report destinations and the relayed standard error of each failed helper.
 The project of the missing directory holds a `cabal.project`, so the run shows that the check comes before cabal's dry run.
 A Stryker destination in `dist-infector` beside a refused native one shows that such a run makes no directory.
 A destination spelled through `..` into `dist-infector` ends its run the same way beside one directly in that directory, also where both name one file.
+So does a destination that crosses `dist-infector` through `..` to a file outside that directory.
 Both formats at one file directly in `dist-infector` end with the usage error and leave that directory empty.
 The failed build of the plugin writes more standard error than a pipe holds, and so does a Git stand-in that ends with 0.
 Further runs pin the line of the bundled plugin's build before the build starts, a diff with bytes beyond ASCII under `LANG=C`, and the silence of helpers that end with 0.

@@ -196,11 +196,11 @@ Cleanup can't reach a process that left the group or a command whose guard also 
 Run `infector run --report json=native.json --report stryker=stryker.json` to capture both formats from one campaign.
 Create the directory of each report path before the campaign.
 `infector` makes only `dist-infector` itself, for a path such as `dist-infector/report.json`.
-It reads the path as spelled, so a path that reaches `dist-infector` through `..`, a symbolic link, or another spelling of the project directory gets no such help.
+It reads the path as spelled, so a path that reaches or crosses `dist-infector` through `..`, a symbolic link, or another spelling of the project directory gets no such help.
 Such a path needs an existing `dist-infector`, also beside another path directly in it.
 `infector` checks every destination before it builds anything, and the paths outside `dist-infector` first.
 A destination in a missing directory ends the run with status 5 and a line such as `infector: can't resolve the report destination /work/missing/report.json`.
-Such a run makes no file and no directory.
+A run that a path outside `dist-infector` ends that way makes no file and no directory.
 Each format includes the source used to check the manifest and the same mutant IDs.
 The native report records each suite's outcome under the mutant's `runs` field.
 Stryker reports use schema version `"2"` and display thresholds of 60 and 80.
