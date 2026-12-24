@@ -1881,14 +1881,18 @@ A sign, exponent, percent sign, or repeated option gives status 64 before a buil
 Both formats record the source used to validate the manifest and the same mutant IDs.
 When the two formats resolve to the same path, the CLI exits with status 64 before the build.
 The CLI resolves every report destination before the plugin's provision and before every cabal command, and the directory of each destination must exist.
-It makes `dist-infector` before that check when a destination lies directly in that directory, so `--report json=dist-infector/report.json` works in a fresh checkout.
-That step reads the destination as spelled, so one that reaches `dist-infector` through `..`, a symbolic link, or another spelling of the working directory gets no early make.
+It resolves the destinations outside `dist-infector` first, so a run that such a destination ends makes nothing.
+It then makes `dist-infector` when a destination lies directly in that directory, and resolves those destinations.
+`--report json=dist-infector/report.json` thus works in a fresh checkout.
+The CLI tells the two kinds apart by the destination as spelled, and it resolves no `..` and no symbolic link for that.
+A destination that reaches `dist-infector` through `..`, a symbolic link, or another spelling of the working directory thus needs that directory to exist.
+That holds also beside a destination directly in `dist-infector`, since the other spelling resolves before the make.
 On macOS, an absolute destination below `/tmp` is such a spelling for a project there, since the working directory resolves to `/private/tmp`.
 The check takes the directory's status alone and tests no permission of that directory.
 The later write of the report needs write and search permission for that directory, and no read permission.
 A destination in a missing directory ends the run with status 5 and the line `infector: can't resolve the report destination PATH`.
-The early step writes nothing into `dist-infector`, so every end of the run before cabal or the campaign writes there leaves that directory empty.
-A refused destination ends the run that way, and so does the usage error of two formats at one path.
+The make puts nothing into `dist-infector`, so a run that ends after it and before cabal or the campaign puts anything there leaves that directory empty.
+The usage error of two formats at one path directly in `dist-infector` ends a run that way.
 
 `--mutate-package PACKAGE` limits mutable files to the chosen local Cabal package while running all local test suites.
 A second component compiling a selected file uses its canonical project-relative path and the same mutant ID.
@@ -2288,13 +2292,15 @@ It spells each suite's executable as the real cabal does, with `/./` after the p
 The suite stand-ins act by `INFECTOR_ACTIVE`, record each value that they get, and check the replayed environment.
 Each suite stand-in first checks that its own name is exactly cabal's spelling, and it fails with its own status otherwise.
 The runs pin the report of three statuses, two suites with a not-activated mutant, and no leak of a marker with a positive control.
-Others pin thirteen failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
-Six of those failures pin a report destination in a missing directory and the relayed standard error of each failed helper.
+Others pin sixteen failures, a start through links with a repeated name, a second run with `--fresh`, and cabal's output on infector's standard error.
+Nine of those failures pin the check of the report destinations and the relayed standard error of each failed helper.
 The project of the missing directory holds a `cabal.project`, so the run shows that the check comes before cabal's dry run.
-A Stryker destination in `dist-infector` beside a refused native one shows that such a run leaves that directory empty.
+A Stryker destination in `dist-infector` beside a refused native one shows that such a run makes no directory.
+A destination spelled through `..` into `dist-infector` ends its run the same way beside one directly in that directory, also where both name one file.
+Both formats at one file directly in `dist-infector` end with the usage error and leave that directory empty.
 The failed build of the plugin writes more standard error than a pipe holds, and so does a Git stand-in that ends with 0.
 Further runs pin the line of the bundled plugin's build before the build starts, a diff with bytes beyond ASCII under `LANG=C`, and the silence of helpers that end with 0.
-One run writes its report to `dist-infector/report.json` in a project without a workspace.
+One run writes its report to `dist-infector/report.json` in a project without a workspace, and another completes with a Stryker report there as its one report.
 Tests send `SIGKILL` to infector alone during a Git query, a build, a baseline, and a mutant's run.
 A stand-in announces its start through a named pipe, so the test can send the signal without relying on a clock.
 The test waits for the stand-in's group to end before it releases the stand-in.
