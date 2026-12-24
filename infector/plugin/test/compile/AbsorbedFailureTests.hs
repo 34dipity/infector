@@ -6,6 +6,7 @@ In the third case, the test appends a comment that isn't UTF-8 before the sessio
 -}
 module AbsorbedFailureTests (absorbedFailureTests) where
 
+import Control.Monad (void)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
@@ -13,7 +14,10 @@ import Data.Foldable (for_)
 import Data.Kind (Type)
 import GHC.Builtin.Names (ioTyConName)
 import GHC.Builtin.Types (boolTy, stringTy)
-import GHC.Core.Type (mkTyConApp, mkVisFunTyMany)
+import GHC.Builtin.Types.Prim (alphaTy, alphaTyVar)
+import GHC.Core.TyCon (TyCon)
+import GHC.Core.Type (mkSpecForAllTys, mkTyConApp, mkVisFunTyMany)
+import GHC.Core.Type qualified as Core
 import GHC.Driver.Plugins (Plugin (typeCheckResultAction), defaultPlugin)
 import GHC.Iface.Env (lookupOrig)
 import GHC.Tc.Types (TcM)
@@ -60,17 +64,28 @@ absorbedFailureTests harness =
         , optimisation <- [minBound .. maxBound]
         ]
             <> [unrepresentableTest harness optimisation | optimisation <- [minBound .. maxBound]]
-            <> [ testCase "compiles the module unchanged and records internal-error when the Core of the probe is ill-typed" . withWorkspace $ \plainWorkspace -> withWorkspace $ \workspace -> do
-                    buildPlain harness plainWorkspace O0 absorbed
-                    source <- ByteString.readFile (programDirectory absorbed </> "Absorbed.hs")
-                    session <- programSession workspace absorbed ["Absorbed.hs"]
-                    result <- compile harness (instrumentedRequest (WithHelper retypedLookup) workspace O0 absorbed session)
-                    failures result @?= []
-                    written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Absorbed"
-                    expected <- manifestOf workspace session "Absorbed" source "Absorbed.hs" (InternalError "")
-                    assertInternalError expected written
-                    assertPlainBehaviour plainWorkspace workspace [siteOccurrence absorbedSite]
+            <> [ testCase "compiles the module unchanged and records internal-error when the Core of the probe is ill-typed" (void (absorbedProbe harness retypedLookup))
+               , testCase "compiles the module unchanged and records internal-error when the Core of the probe has another type than its binder" $ do
+                    written <- absorbedProbe harness retypedUnsafePerformIO
+                    ByteString.isInfixOf "has the type Addr# -> String, and the binder has the type Addr# -> Bool" written @?= True
                ]
+
+{- | The session compiles the absorbed fixture after a helper that changes the type of an entity that the probe uses, and the compilation succeeds.
+The manifest is to record @internal-error@, and the executable is to behave like the build without the plugin.
+The action gives the manifest that the plugin wrote.
+-}
+absorbedProbe :: Harness -> Plugin -> IO ByteString
+absorbedProbe harness helper = withWorkspace $ \plainWorkspace -> withWorkspace $ \workspace -> do
+    buildPlain harness plainWorkspace O0 absorbed
+    source <- ByteString.readFile (programDirectory absorbed </> "Absorbed.hs")
+    session <- programSession workspace absorbed ["Absorbed.hs"]
+    result <- compile harness (instrumentedRequest (WithHelper helper) workspace O0 absorbed session)
+    failures result @?= []
+    written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Absorbed"
+    expected <- manifestOf workspace session "Absorbed" source "Absorbed.hs" (InternalError "")
+    assertInternalError expected written
+    assertPlainBehaviour plainWorkspace workspace [siteOccurrence absorbedSite]
+    pure written
 
 -- | The first line of each message of a compilation that failed, and nothing for one that succeeded.
 failures :: CompileResult -> [String]
@@ -78,19 +93,30 @@ failures result = case resultOutcome result of
     Compiled _ -> []
     NotCompiled messages -> map (takeWhile (/= '\n') . diagnosticText) messages
 
-{- | A helper plugin that gives @lookupEnv@ the type @String -> IO Bool@ in the session's table of imported entities.
+{- | A helper plugin that gives @lookupEnv@ the type @String -> IO Bool@.
 The probe that the plugin under test builds then binds a @Bool@ where it expects what @lookupEnv@ gives, so its Core is ill-typed.
-The helper looks the entity up before it replaces the entry, so that no later load of the interface restores the entry.
 -}
 retypedLookup :: Plugin
-retypedLookup = defaultPlugin{typeCheckResultAction = \_ _ env -> env <$ retype}
+retypedLookup = retyped "GHC.Internal.System.Environment" "lookupEnv" (\io -> mkVisFunTyMany stringTy (mkTyConApp io [boolTy]))
+
+{- | A helper plugin that gives @unsafePerformIO@ the type @IO a -> String@.
+The probe then is consistent Core of the type @Addr# -> String@, which Core Lint accepts, under a binder of the type @Addr# -> Bool@.
+-}
+retypedUnsafePerformIO :: Plugin
+retypedUnsafePerformIO = retyped "GHC.Internal.IO.Unsafe" "unsafePerformIO" (\io -> mkSpecForAllTys [alphaTyVar] (mkVisFunTyMany (mkTyConApp io [alphaTy]) stringTy))
+
+{- | A helper plugin that gives an entity of @ghc-internal@ another type, built from the type constructor of @IO@, in the session's table of imported entities.
+The helper looks the entity up before it replaces the entry, so that no later load of the interface restores the entry.
+-}
+retyped :: String -> String -> (TyCon -> Core.Type) -> Plugin
+retyped home entity typed = defaultPlugin{typeCheckResultAction = \_ _ env -> env <$ retype}
   where
     retype :: TcM ()
     retype = do
-        name <- lookupOrig (mkModule ghcInternalUnit (mkModuleName "GHC.Internal.System.Environment")) (mkVarOcc "lookupEnv")
+        name <- lookupOrig (mkModule ghcInternalUnit (mkModuleName home)) (mkVarOcc entity)
         io <- tcLookupTyCon ioTyConName
         _ <- tcLookupId name
-        updateEps_ (\eps -> eps{eps_PTE = extendTypeEnv (eps_PTE eps) (AnId (mkVanillaGlobal name (mkVisFunTyMany stringTy (mkTyConApp io [boolTy]))))})
+        updateEps_ (\eps -> eps{eps_PTE = extendTypeEnv (eps_PTE eps) (AnId (mkVanillaGlobal name (typed io)))})
 
 -- | How a test breaks the source file of its copy of the fixture.
 type Breakage :: Type

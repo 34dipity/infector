@@ -12,6 +12,7 @@ module Infector.Ghc.Switch (
 ) where
 
 import Control.Exception (evaluate, throwIO)
+import Control.Monad (unless)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (for_)
 import Data.Kind qualified as Kind
@@ -26,6 +27,7 @@ import GHC.Core.FVs (exprFreeVarsList)
 import GHC.Core.Lint (lintExpr)
 import GHC.Core.Make (mkCharExpr, mkConsExpr, mkCoreApps, mkCoreLams, mkCoreLet, mkIfThenElse, mkJustExpr, mkNilExpr, mkNothingExpr, mkStringExpr, mkWildCase)
 import GHC.Core.Seq (seqExpr)
+import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.TyCon (TyCon)
 import GHC.Core.Type (Type, funArgTy, mkTyConApp, mkVisFunTyMany, unrestricted)
 import GHC.Core.Utils (exprType)
@@ -49,9 +51,9 @@ import GHC.Types.Name.Occurrence (mkDataOcc, mkVarOcc)
 import GHC.Types.SrcLoc (GenLocated (L), SrcSpan (UnhelpfulSpan), UnhelpfulSpanReason (UnhelpfulOther), generatedSrcSpan, getLoc, mkGeneralSrcSpan, unLoc)
 import GHC.Types.Var (Id)
 import GHC.Unit.Types (Module, ghcInternalUnit, mkModule)
-import GHC.Utils.Outputable (defaultSDocContext, renderWithContext, vcat)
+import GHC.Utils.Outputable (SDoc, defaultSDocContext, ppr, renderWithContext, vcat)
 import Infector.Ghc.Ast (Occurrence (occurrenceNode, occurrenceWrapper))
-import Infector.Ghc.ModuleAction (InspectionFailure (IllTypedBinding))
+import Infector.Ghc.ModuleAction (InspectionFailure (IllTypedBinding, MistypedBinding))
 import Infector.Ghc.Syntax (wrapExpression)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
 import Language.Haskell.Syntax.Extension (noExtField)
@@ -251,17 +253,23 @@ maybeString = mkTyConApp maybeTyCon [stringTy]
 {- | A top-level binding of the binder to the Core expression, embedded in the typechecked syntax tree as the right-hand side of an evidence binding.
 It evaluates the expression and runs Core Lint on it once before it returns the binding.
 The expression is Core that the plugin built by hand, which no type checker has seen, so a Lint error raises 'IllTypedBinding'.
+Lint accepts consistent Core of any type, so an expression whose type differs from the binder's type raises 'MistypedBinding'.
 -}
 embedded :: Id -> CoreExpr -> TcM (LHsBind GhcTc)
 embedded binder core = do
     liftIO (evaluate (seqExpr core))
     flags <- getDynFlags
     for_ (lintExpr (initLintConfig flags (exprFreeVarsList core)) core) $ \errors ->
-        liftIO (throwIO (IllTypedBinding (getOccString binder) (renderWithContext defaultSDocContext (vcat (bagToList errors)))))
+        liftIO (throwIO (IllTypedBinding (getOccString binder) (rendered (vcat (bagToList errors)))))
+    unless (exprType core `eqType` idType binder) $
+        liftIO (throwIO (MistypedBinding (getOccString binder) (rendered (ppr (exprType core))) (rendered (ppr (idType binder)))))
     evidence <- newSysLocalId (fsLit "infector_rhs") manyDataConTy (idType binder)
     let body :: HsExpr GhcTc
         body = wrapExpression (WpLet (EvBinds (unitBag (mkGivenEvBind evidence (EvExpr core))))) (HsVar noExtField (generated evidence))
     pure $! generated (VarBind noExtField binder (generated body))
+  where
+    rendered :: SDoc -> String
+    rendered = renderWithContext defaultSDocContext
 
 -- | The entity with this name in this module of @ghc-internal@.
 internal :: String -> String -> TcM Id
