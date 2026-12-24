@@ -3,7 +3,7 @@
 {- | A model of the terms of the proof notations: their generators and their reference evaluators.
 No evaluator shares code with the extracted kernel or with the modules that map GHC syntax to terms.
 -}
-module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, quantity, agreeOn, genNumberPair, literalBound, Relation (..), Calculation (..), integerNotation, calculated, genCalculationPair, Predicate (..), Path (..), pathNotation, destination, genPathPair) where
+module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, literalsOf, quantity, agreeOn, genNumberPair, literalBound, Relation (..), Calculation (..), integerNotation, calculated, genCalculationPair, Predicate (..), Path (..), pathNotation, destination, genPathPair) where
 
 import Control.Monad (join)
 import Data.Bifunctor (first)
@@ -118,6 +118,12 @@ tokens = count . drop 1
         '[' : rest -> 1 + count (drop 1 (dropWhile (/= ']') rest))
         _ : rest -> 1 + count rest
 
+-- | The literals of a notation in the order of their tokens.
+literalsOf :: String -> [Integer]
+literalsOf text = case dropWhile (/= '[') text of
+    [] -> []
+    _ : rest -> read (takeWhile (/= ']') rest) : literalsOf (dropWhile (/= ']') rest)
+
 -- | The value of the number, or the slot of the input whose failure a reading from the left meets first.
 quantity :: (Int -> Maybe Integer) -> Number -> Either Int Integer
 quantity inputs number = case number of
@@ -144,7 +150,7 @@ genNumber :: Int -> Gen Number
 genNumber slots =
     Gen.recursive
         Gen.choice
-        [Slot <$> Gen.int (Range.constant 0 (slots - 1)), Literal <$> Gen.integral (Range.linearFrom 0 (negate literalBound) literalBound)]
+        [Slot <$> Gen.int (Range.constant 0 (slots - 1)), Literal <$> Gen.integral (Range.constantFrom 0 (negate literalBound) literalBound)]
         [Gen.subterm2 number number Plus, Gen.subterm2 number number Minus]
   where
     number = genNumber slots

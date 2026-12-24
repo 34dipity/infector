@@ -2,7 +2,7 @@
 
 module BooleanProofTests (booleanProofTests) where
 
-import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, notation, pathNotation, quantity, scalarNotation, tokens)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, literalsOf, notation, pathNotation, quantity, scalarNotation, tokens)
 import Control.Monad (forM, when)
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
@@ -77,6 +77,7 @@ pathDecision = withTests 400 . property $ do
         certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
     cover 10 "paths that the checker certifies" certified
     cover 5 "paths over one pair of slots that the evaluator separates" (single && not equated)
+    cover 20 "paths with a negative literal" (any (any (< 0) . literalsOf) terms)
     when (certified || single) (certified === equated)
 
 -- | A change of a boundary below the branch of an order that decides it, and the same change at the root.
@@ -94,11 +95,12 @@ pathReferenceTest = testCase "equates a boundary of a guard path under the order
 integerReferenceTest :: TestTree
 integerReferenceTest = testCase "equates a strict integer comparison with its inclusive form unless both sides can be equal" $ do
     let twice = Plus (Slot 0) (Slot 0)
-        pairs = [(Compare Less operand (Literal 1), Compare AtMost operand (Literal 1)) | operand <- [twice, Slot 0]]
+        bounds = [(twice, Literal 1), (Slot 0, Literal 1), (Plus twice (Slot 0), Plus (Literal 2) (Literal (-5)))]
+        pairs = [(Compare Less operand bound, Compare AtMost operand bound) | (operand, bound) <- bounds]
         notations = [(integerNotation before, integerNotation after) | (before, after) <- pairs]
-    notations @?= [("#<+xx[1]", "#l+xx[1]"), ("#<x[1]", "#lx[1]")]
-    [agreeOn [-2 .. 2] [0] (calculated before) (calculated after) | (before, after) <- pairs] @?= [True, False]
-    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False]
+    notations @?= [("#<+xx[1]", "#l+xx[1]"), ("#<x[1]", "#lx[1]"), ("#<++xxx+[2][-5]", "#l++xxx+[2][-5]")]
+    [agreeOn [-2 .. 2] [0] (calculated before) (calculated after) | (before, after) <- pairs] @?= [True, False, False]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False, False]
 
 {- | The checker on the integer notation and the reference evaluator.
 The evaluator gives the argument a failure and every integer up to the sum of the literals, beyond which no comparison of two linear terms changes.
@@ -117,6 +119,7 @@ integerDecision = withTests 400 . property $ do
         certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
     cover 10 "calculations that the checker certifies" certified
     cover 5 "comparisons of the same operands that the evaluator separates" (decided && not equated && left /= right)
+    cover 40 "calculations with a negative literal" (any (any (< 0) . literalsOf) terms)
     when (certified || decided) (certified === equated)
 
 -- | The evaluator of numbers on two pairs: a law that keeps the form and the order of the demands, and a swap of operands that changes which failure comes first.
