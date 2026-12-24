@@ -164,7 +164,7 @@ import Infector.Protocol.SourceText (sourceText)
 
 {- | The campaign of these arguments, given the platform's search-path separator.
 
-Help and usage errors finish before any project request.
+Help and the usage errors of the command line finish before any project request.
 @outcomeExit@ translates the outcome into output lines and an exit status.
 The session covers mutable sources in local Cabal components built for the tests.
 A project with multiple packages uses Cabal's dry run to resolve the local dependency graph.
@@ -199,9 +199,10 @@ It asks first for each destination that 'inBuildDirectory' places outside the bu
 It then makes the build directory when a destination lies directly in it, and asks for those destinations.
 That choice goes by the spelling of a destination, and it resolves no @..@ and no symbolic link.
 A destination that reaches the build directory by another spelling thus needs that directory to exist.
-A run that ends after that step and before the campaign writes the ignore file leaves the build directory empty.
+A run that ends after that step and before Cabal or the campaign puts anything into the build directory leaves it empty.
 When both formats resolve to the same output file, it reports a usage error before running Cabal.
-That usage error leaves the build directory empty as well when the file lies directly in it.
+Two destinations outside the build directory decide that usage error before the program makes the directory.
+The usage error leaves the build directory empty when one of the two destinations lies directly in it.
 A campaign failure at any step ends the program with that failure.
 The program writes to every target, also after a write that failed, so each target that can take the report gets it.
 A target that the interpreter couldn't write then ends a completed campaign with the failure of an unwritable file.
@@ -236,8 +237,12 @@ runWithOptions settings wrapper separator options = do
         destinations = fmap Set.fromList . traverse (\path -> request (ResolveReportDestination path id))
         ofBothFormats kept = (,) <$> destinations (filter kept native) <*> destinations (filter kept stryker)
     elsewhere <- ofBothFormats (not . inBuildDirectory root)
-    when (any (inBuildDirectory root) (native <> stryker)) (request (MakeDirectories [buildDirectory root] ()))
-    inBuild <- ofBothFormats (inBuildDirectory root)
+    inBuild <-
+        if Set.null (uncurry Set.intersection elsewhere)
+            then do
+                when (any (inBuildDirectory root) (native <> stryker)) (request (MakeDirectories [buildDirectory root] ()))
+                ofBothFormats (inBuildDirectory root)
+            else pure mempty
     case Set.lookupMin (uncurry Set.intersection (elsewhere <> inBuild)) of
         Just path -> pure (UsageFailed (ConflictingReportDestination path), Map.empty)
         Nothing -> do
