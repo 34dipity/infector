@@ -146,7 +146,8 @@ publicModuleTests =
             concat named @?= []
         , testCase "the package descriptions list the hidden modules and neither public module" $ do
             hidden <- packagedModules
-            filter (`elem` hidden) ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector", "Infector.Plugin"] @?= ["Infector.Core.Report", "Infector.Ghc.Plugin"]
+            filter (`elem` hidden) ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Policy.Gates", "Infector", "Infector.Plugin"]
+                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Policy.Gates"]
         , testCase "an import of a hidden module counts in every form of the import declaration" $
             hiddenModules
                 ( Text.unlines
@@ -219,7 +220,8 @@ publicModuleTests =
         modules <$> Text.readFile (repositoryRoot environment </> file)
 
     packagedModules :: IO [Text]
-    packagedModules = concat <$> traverse (shipped listedModules) ["infector" </> "infector.cabal", "infector" </> "plugin" </> "infector-plugin.cabal"]
+    packagedModules =
+        concat <$> traverse (shipped listedModules) ["infector" </> "infector.cabal", "infector" </> "plugin" </> "infector-plugin.cabal", "policy" </> "infector-policy.cabal"]
 
     listedModules :: Text -> [Text]
     listedModules description = [name | word <- nameWords description, name <- projectModule word, name `notElem` ["Infector", "Infector.Plugin"]]
