@@ -55,12 +55,16 @@ booleanRegionTests harness =
         , testCase "prints what the reference evaluators give for a written program over the integers" $ do
             let order = Ordered (Slot 0) (Slot 1) (Branch (Relate Less (Slot 1) (Slot 2)) Kept Kept) Kept Kept
                 guarded = Branch (OneOf (Complement (Relate Equal (Slot 0) (Literal 1))) (Truth False)) (Tested (Both (Relate AtLeast (Slot 1) (Slot 2)) (Relate Unequal (Slot 2) (Slot 0)))) (Tested (Truth True))
-                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking order, Walking guarded]
+                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking order, Walking guarded, Scaling negated]
             observed <- withWorkspace $ \workspace -> do
                 program <- writtenFunctions workspace functions
                 buildPlain harness workspace O1 program
                 runProgram workspace []
             observed @?= printing (functionLines functions)
+        , testCase "writes the difference of 0 and a number as a negation and reads it as that difference" $ do
+            equation <- equations [Scaling negated]
+            equation @?= ["function0 a b c = (-(b + (-2)))"]
+            take 1 (readings (Scaling negated)) @?= ["~-[0]+1-[0][2]"]
         , testCase "reads a guard path in each notation that can hold one of its parts" $ do
             let (path, ends) = splitAt 9 (readings (Walking (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)))
             path @?= ["%?<2[12]uu", "?<2[12]uu", "%?<2[12]uu", "<2[12]", "#<x[12]", "~2", "#x", "~[12]", "#[12]"]
@@ -74,6 +78,7 @@ booleanRegionTests harness =
             map snd (proofMembers "peer-replacement" manifest) @?= ["%?g01uu"]
             map (uncurry (==)) paired @?= [True]
             map ((== printing (functionLines functions)) . fst) paired @?= [False]
+        , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
 
@@ -128,7 +133,8 @@ type Run :: Type
 type Run = (ExitCode, String, String)
 
 {- | The plugin's proof inputs for a generated program over the integers, whose last four functions always have a certified mutant.
-Up to two functions before them come from the generator of free functions, at every size of the property.
+Four free functions come before them in every program: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
+A program holds each of the four with probability 1, so no kind of free function depends on the draw of the eight programs.
 The manifest holds the notation of each of those four functions.
 The replacement of one input in the guard path notation holds a changed end, since a mutant of the sum at an end that no argument reaches keeps every result.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
@@ -137,7 +143,7 @@ The runs of both mutants of each pair proof print the same lines.
 -}
 numericProjection :: Harness -> Property
 numericProjection harness = withTests 8 . withShrinks 0 . property $ do
-    free <- forAll (Gen.list (Range.constant 0 2) genFunction)
+    free <- forAll genFree
     decided <- forAll genDecided
     optimisation <- forAll Gen.enumBounded
     let functions = free <> decided
@@ -148,10 +154,6 @@ numericProjection harness = withTests 8 . withShrinks 0 . property $ do
     cover 75 "programs with a pair proof" (not (null paired))
     for_ paired (uncurry (===))
     assert (or [Text.any (== 'v') replacement | (_, replacement) <- proofMembers "replacement" manifest, "%" `Text.isPrefixOf` replacement])
-    cover 50 "programs with a free function" (not (null free))
-    cover 25 "programs with a free comparison" (or [True | Calculating Compare{} <- free])
-    cover 25 "programs with a free number" (or [True | Calculating Quantity{} <- free] || or [True | Scaling _ <- free])
-    cover 25 "programs with a free path that ends at a condition" (or [True | Walking path <- free, 'P' `elem` pathNotation path])
     for_ (concatMap (take 1 . readings) decided) $ \whole -> assert (canonical whole `elem` originals)
     for_ originals $ \original -> assert (original `elem` map canonical (concatMap readings functions))
     runs === map (const (printing (functionLines functions))) runs
@@ -159,7 +161,8 @@ numericProjection harness = withTests 8 . withShrinks 0 . property $ do
 {- | Four functions with a mutant that the plugin certifies under the whole function.
 The integer and the scalar notation have one function each, and the guard path notation has a path that ends at sums and a path that ends at conditions.
 No integer makes twice a number equal to 1, so the inclusive comparison of both is the strict one.
-A sum with 0 is the difference with 0, and the lower branch of an order decides the inclusive form of that order.
+A sum with 0 is the difference with 0, and the scalar function holds that sum over the negation of its first argument.
+The lower branch of an order decides the inclusive form of that order.
 The sizes keep each whole function within the 64 tokens of a notation.
 -}
 genDecided :: Gen [Function]
@@ -170,21 +173,35 @@ genDecided = Gen.resize 6 $ do
     rest <- Gen.resize 4 (genEnded (pure Kept))
     pure
         [ Calculating (Compare AtMost (Plus single single) (Literal 1))
-        , Scaling (Plus (Plus (Plus (Slot 0) (Slot 1)) several) (Literal 0))
+        , Scaling (Plus (Plus (Plus (Minus (Literal 0) (Slot 0)) (Slot 1)) several) (Literal 0))
         , Walking (Ordered left right (Branch (Relate AtMost left right) Kept Kept) rest Kept)
         , Walking (Ordered left right (Tested (Relate AtMost left right)) (Tested (Truth False)) (Tested (Truth True)))
         ]
 
--- | A function with literals up to 3, whose conditions relate few operands so that one condition often decides another.
-genFunction :: Gen Function
-genFunction = Gen.resize 6 (Gen.choice [Calculating <$> calculation, Scaling <$> genNatural 3, Walking <$> (Gen.element [pure Kept, Tested <$> genCondition] >>= genEnded)])
+-- | The kinds of the free functions of a program, which no draw changes.
+freeKindsTest :: TestTree
+freeKindsTest = testProperty "draws four free functions of fixed kinds for each program" . property $ do
+    free <- forAll genFree
+    map kind free === ["comparison", "number", "conditions", "sums"]
   where
-    calculation :: Gen Calculation
-    calculation = Gen.choice [Quantity <$> genNatural 1, Compare <$> Gen.element [Less, AtMost, Greater, AtLeast] <*> genNatural 1 <*> genNatural 1]
+    kind :: Function -> String
+    kind function = case function of
+        Calculating Compare{} -> "comparison"
+        Walking path -> if 'P' `elem` pathNotation path then "conditions" else "sums"
+        _ -> "number"
 
--- | A number over the first slots, whose literals a program writes without a sign.
+{- | Four free functions with literals up to 3: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
+The conditions of a path relate few operands so that one condition often decides another.
+-}
+genFree :: Gen [Function]
+genFree = Gen.resize 6 (sequence [Calculating <$> comparison, Gen.choice [Calculating . Quantity <$> genNatural 1, Scaling <$> genNatural 3], Walking <$> genEnded (Tested <$> genCondition), Walking <$> genEnded (pure Kept)])
+  where
+    comparison :: Gen Calculation
+    comparison = Compare <$> Gen.element [Less, AtMost, Greater, AtLeast] <*> genNatural 1 <*> genNatural 1
+
+-- | A number over the first slots, whose literals a program writes without a sign, and whose differences of 0 and a number it writes as negations.
 genNatural :: Int -> Gen Number
-genNatural slots = Gen.recursive Gen.choice [Slot <$> Gen.int (Range.constant 0 (slots - 1)), Literal <$> Gen.integral (Range.constant 0 3)] [Gen.subterm2 number number Plus, Gen.subterm2 number number Minus]
+genNatural slots = Gen.recursive Gen.choice [Slot <$> Gen.int (Range.constant 0 (slots - 1)), Literal <$> Gen.integral (Range.constant 0 3)] [Gen.subterm2 number number Plus, Gen.subterm2 number number Minus, Gen.subterm number (Minus (Literal 0))]
   where
     number = genNatural slots
 
@@ -353,6 +370,17 @@ A sum holds an operator, so a mutant can change the end, and no such mutant keep
 ending :: [Int] -> Number
 ending taken = Plus (Literal (foldl (\code index -> 10 * code + toInteger index + 1) 0 taken)) (Literal 1)
 
+-- | A number with two negations.
+negated :: Number
+negated = Minus (Literal 0) (Plus (Slot 1) (Minus (Literal 0) (Literal 2)))
+
+-- | The line that a written program holds for the equation of each of these functions.
+equations :: [Function] -> IO [Text]
+equations functions = withWorkspace $ \workspace -> do
+    _ <- writtenFunctions workspace functions
+    source <- ByteString.readFile (workspaceRoot workspace </> "Main.hs")
+    pure [line | line <- Text.lines (decodeUtf8Lenient source), "function" `Text.isPrefixOf` line, " a b c" `Text.isInfixOf` line]
+
 -- | Writes the program of these functions into the workspace and gives it with its one module.
 writtenFunctions :: Workspace -> [Function] -> IO Program
 writtenFunctions workspace functions = do
@@ -388,6 +416,7 @@ writtenFunctions workspace functions = do
         Slot index -> [toEnum (fromEnum 'a' + index)]
         Literal value -> show value
         Plus left right -> "(" <> numeral left <> " + " <> numeral right <> ")"
+        Minus (Literal 0) inner -> "(-" <> numeral inner <> ")"
         Minus left right -> "(" <> numeral left <> " - " <> numeral right <> ")"
     condition predicate = case predicate of
         Truth value -> show value
