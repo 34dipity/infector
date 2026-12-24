@@ -45,7 +45,11 @@ booleanRegionTests harness =
                 runProgram workspace []
             observed @?= printing (expectedLines terms)
         , testCase "reads the proof inputs of a manifest and names slots in the order of their first occurrence" $ do
-            proofInputs "\"original\": \"+\"\n\"proofs\": [\n \"id\": \"0a\",\n  \"original\": \"&21\",\n  \"original\": \"@?0uv\"\n" @?= [("0a", "&21"), ("0a", "@?0uv")]
+            let manifest :: ByteString
+                manifest = "\"original\": \"+\"\n\"proofs\": [\n \"id\": \"0a\",\n  \"original\": \"&21\",\n  \"replacement\": \"&12\",\n  \"original\": \"@?0uv\"\n \"id\": \"0b\",\n  \"peer\": \"0c\",\n  \"replacement\": \"%?l01uu\"\n"
+            proofMembers "original" manifest @?= [("0a", "&21"), ("0a", "@?0uv")]
+            proofMembers "replacement" manifest @?= [("0a", "&12"), ("0b", "%?l01uu")]
+            proofMembers "peer" manifest @?= [("0b", "0c")]
             renamed "&21|12" @?= "&01|10"
         , testProperty "gives each certified mutant a term of its function and the lines of the original" (projection harness)
         , testCase "prints what the reference evaluators give for a written program over the integers" $ do
@@ -58,7 +62,9 @@ booleanRegionTests harness =
                 runProgram workspace []
             observed @?= printing (functionLines functions)
         , testCase "reads a guard path in each notation that can hold one of its parts" $ do
-            readings (Walking (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)) @?= ["%?<2[12]uu", "?<2[12]uu", "%?<2[12]uu", "<2[12]", "#<x[12]", "~2", "#x", "~[12]", "#[12]"]
+            let (path, ends) = splitAt 9 (readings (Walking (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)))
+            path @?= ["%?<2[12]uu", "?<2[12]uu", "%?<2[12]uu", "<2[12]", "#<x[12]", "~2", "#x", "~[12]", "#[12]"]
+            ends @?= ["~+[1][1]", "#+[1][1]", "~[1]", "#[1]", "~[1]", "#[1]", "~+[2][1]", "#+[2][1]", "~[2]", "#[2]", "~[1]", "#[1]"]
             map canonical ["%?<2[12]uu", "~+2-1[12]"] @?= ["%?<0[BC]uu", "~+0-1[BC]"]
         , testCase "gives the notation of a whole function as its first reading" $
             concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking (Tested (Truth True)), Calculating (Compare Greater (Slot 0) (Literal 2)), Walking (Branch (Truth False) (Tested (Relate AtLeast (Slot 1) (Slot 2))) (Tested (Relate Less (Slot 0) (Slot 1))))] @?= ["#x", "~+1[0]", "%Pt", "#>x[2]", "%?fPg12P<01"]
@@ -77,7 +83,8 @@ projection harness = withTests 8 . withShrinks 0 . property $ do
     generated <- forAll (Gen.list (Range.linear 1 3) (Gen.choice [repeating, Gen.resize 24 (snd <$> genPair 3)]))
     optimisation <- forAll Gen.enumBounded
     let terms = generated <> [And (Input 0) (Input 0)]
-    (inputs, runs) <- evalIO (certifiedRuns harness optimisation (`written` terms))
+    (manifest, runs) <- evalIO (certifiedRuns harness optimisation (`written` terms))
+    let inputs = proofMembers "original" manifest
     annotateShow inputs
     cover 50 "more certified mutants than the one of the last function" (length (nub (map fst inputs)) > 1)
     assert (not (null inputs))
@@ -94,18 +101,19 @@ projection harness = withTests 8 . withShrinks 0 . property $ do
             If test yes no -> concatMap subterms [test, yes, no]
             _ -> []
 
--- | Builds the program that the action writes with the plugin, and gives the manifest's proof inputs with the run of each mutant that has one.
-certifiedRuns :: Harness -> Optimisation -> (Workspace -> IO Program) -> IO ([(Text, Text)], [(ExitCode, String, String)])
+-- | Builds the program that the action writes with the plugin, and gives the manifest with the run of each mutant that has a proof input with an original term.
+certifiedRuns :: Harness -> Optimisation -> (Workspace -> IO Program) -> IO (ByteString, [(ExitCode, String, String)])
 certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
     program <- write workspace
     (result, _) <- buildInstrumented harness workspace optimisation program ["Main.hs"]
-    inputs <- proofInputs <$> (ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main")
-    runs <- traverse (runProgram workspace . activeEnvironment . Text.unpack) (nub (map fst inputs))
-    pure (inputs, runs)
+    manifest <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main"
+    runs <- traverse (runProgram workspace . activeEnvironment . Text.unpack) (nub (map fst (proofMembers "original" manifest)))
+    pure (manifest, runs)
 
 {- | The plugin's proof inputs for a generated program over the integers, whose last three functions always have a certified mutant.
 Up to two functions before them come from the generator of free functions, at every size of the property.
 The manifest holds the notation of each of those three functions.
+The replacement of one input in the guard path notation holds a changed end, since a mutant of the sum at an end that no argument reaches keeps every result.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
 The run with each certified mutant prints the lines that the reference evaluators give for the original functions.
 -}
@@ -115,9 +123,11 @@ numericProjection harness = withTests 8 . withShrinks 0 . property $ do
     decided <- forAll genDecided
     optimisation <- forAll Gen.enumBounded
     let functions = free <> decided
-    (inputs, runs) <- evalIO (certifiedRuns harness optimisation (`writtenFunctions` functions))
+    (manifest, runs) <- evalIO (certifiedRuns harness optimisation (`writtenFunctions` functions))
+    let inputs = proofMembers "original" manifest
+        originals = map (canonical . Text.unpack . snd) inputs
     annotateShow inputs
-    let originals = map (canonical . Text.unpack . snd) inputs
+    assert (or [Text.any (== 'v') replacement | (_, replacement) <- proofMembers "replacement" manifest, "%" `Text.isPrefixOf` replacement])
     cover 50 "programs with a free function" (not (null free))
     cover 25 "programs with a free comparison" (or [True | Calculating Compare{} <- free])
     cover 25 "programs with a free number" (or [True | Calculating Quantity{} <- free] || or [True | Scaling _ <- free])
@@ -184,8 +194,14 @@ readings function = case function of
     Calculating calculation@(Quantity number) -> integerNotation calculation : numberReadings number
     Calculating calculation@(Compare _ left right) -> integerNotation calculation : concatMap numberReadings [left, right]
     Scaling number -> numberReadings number
-    Walking path -> concatMap pathReadings (paths path)
+    Walking path -> concatMap pathReadings (paths path) <> concatMap numberReadings (ends [] path)
   where
+    ends :: [Int] -> Path -> [Number]
+    ends taken path = case path of
+        Kept -> [ending taken]
+        Branch _ yes no -> ends (taken <> [0]) yes <> ends (taken <> [1]) no
+        Ordered _ _ lower equal upper -> concat (zipWith (\index -> ends (taken <> [index])) [0 ..] [lower, equal, upper])
+        _ -> []
     numberReadings number = concat [[scalarNotation part, integerNotation (Quantity part)] | part <- numbers number]
     numbers number =
         number : case number of
@@ -231,15 +247,15 @@ repeating = do
     test <- Gen.resize 8 (genTerm 3)
     Gen.element [And inner inner, Or inner inner, If test inner inner, Not (Or inner inner), And test (Or inner inner)]
 
--- | The id of the mutant and the original term of each proof input that the manifest lists.
-proofInputs :: ByteString -> [(Text, Text)]
-proofInputs manifest = pairs "" (drop 1 (dropWhile (not . Text.isInfixOf "\"proofs\"") (Text.lines (decodeUtf8Lenient manifest))))
+-- | The id of the mutant and the value of the named member, for each proof input that the manifest lists with that member.
+proofMembers :: Text -> ByteString -> [(Text, Text)]
+proofMembers wanted manifest = pairs "" (drop 1 (dropWhile (not . Text.isInfixOf "\"proofs\"") (Text.lines (decodeUtf8Lenient manifest))))
   where
     pairs :: Text -> [Text] -> [(Text, Text)]
     pairs _ [] = []
     pairs mutant (line : rest)
         | Just value <- member "id" line = pairs value rest
-        | Just value <- member "original" line = (mutant, value) : pairs mutant rest
+        | Just value <- member wanted line = (mutant, value) : pairs mutant rest
         | otherwise = pairs mutant rest
     member :: Text -> Text -> Maybe Text
     member name line = Text.takeWhile (/= '"') <$> Text.stripPrefix ("\"" <> name <> "\": \"") (Text.stripStart line)
@@ -289,7 +305,7 @@ written workspace terms = do
         If test yes no -> "(if " <> expression test <> " then " <> expression yes <> " else " <> expression no <> ")"
 
 {- | A function of a program over the integers: a calculation over its first argument, a number, or a guard path.
-Each function takes three integers, and a path ends either at literals alone or at conditions alone.
+Each function takes three integers, and a path ends either at sums of two literals alone or at conditions alone.
 -}
 type Function :: Type
 data Function = Calculating Calculation | Scaling Number | Walking Path
@@ -307,11 +323,13 @@ functionLines functions = [line function (choice !!) | function <- functions, ch
     line function inputs = case function of
         Calculating calculation -> either show (either show show) (calculated calculation inputs)
         Scaling number -> either show show (quantity inputs number)
-        Walking path -> either show (\(taken, mark) -> if mark == "u" then show (ending taken) else mark) (destination path inputs)
+        Walking path -> either show (\(taken, mark) -> if mark == "u" then either show show (quantity (const Nothing) (ending taken)) else mark) (destination path inputs)
 
--- | The literal at a closed end of a path, which encodes the branches that lead to the end.
-ending :: [Int] -> Integer
-ending = foldl (\code index -> 10 * code + toInteger index + 1) 0
+{- | The sum at a closed end of a path, whose first literal encodes the branches that lead to the end.
+A sum holds an operator, so a mutant can change the end, and no such mutant keeps the value of the sum.
+-}
+ending :: [Int] -> Number
+ending taken = Plus (Literal (foldl (\code index -> 10 * code + toInteger index + 1) 0 taken)) (Literal 1)
 
 -- | Writes the program of these functions into the workspace and gives it with its one module.
 writtenFunctions :: Workspace -> [Function] -> IO Program
@@ -359,4 +377,4 @@ writtenFunctions workspace functions = do
         Tested predicate -> condition predicate
         Branch test yes no -> "if " <> condition test <> " then " <> walk (taken <> [0]) yes <> " else " <> walk (taken <> [1]) no
         Ordered left right lower equal upper -> "case compare " <> numeral left <> " " <> numeral right <> " of { LT -> " <> walk (taken <> [0]) lower <> "; EQ -> " <> walk (taken <> [1]) equal <> "; GT -> " <> walk (taken <> [2]) upper <> " }"
-        _ -> show (ending taken)
+        _ -> numeral (ending taken)
