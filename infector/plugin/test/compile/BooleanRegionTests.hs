@@ -1,15 +1,18 @@
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-{- | The projection of typed Boolean expressions onto proof terms, on programs that a generator writes.
-Each program holds one function of three Boolean arguments for each term, and it prints each function's result for a fixed list of arguments.
-An argument is true, is false, or fails with its slot, and at most one argument of a call fails, so that GHC's order of evaluation can't change which failure a call shows.
+{- | The projection of typed expressions onto proof terms, on programs that a generator writes.
+Each program holds one function of three arguments for each term, and it prints each function's result for a fixed list of arguments.
+An argument holds a value or fails with its slot, and at most one argument of a call fails, so that GHC's order of evaluation can't change which failure a call shows.
+The arguments are Boolean for the Boolean notation and integers for the numeric notations.
 -}
 module BooleanRegionTests (booleanRegionTests) where
 
-import BooleanTermModel (Outcome (Failed, Value), Term (And, Constant, If, Input, Not, Or), genPair, genTerm, notation, outcome)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Outcome (Failed, Value), Path (Branch, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate, Truth), Relation (AtLeast, AtMost, Equal, Less, Unequal), Term (And, Constant, If, Input, Not, Or), calculated, destination, genPair, genTerm, notation, outcome, quantity)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (for_)
+import Data.Kind (Type)
 import Data.List (intercalate, nub)
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
@@ -43,6 +46,15 @@ booleanRegionTests harness =
             proofInputs "\"original\": \"+\"\n\"proofs\": [\n \"id\": \"0a\",\n  \"original\": \"&21\",\n  \"original\": \"@?0uv\"\n" @?= [("0a", "&21"), ("0a", "@?0uv")]
             renamed "&21|12" @?= "&01|10"
         , testProperty "gives each certified mutant a term of its function and the lines of the original" (projection harness)
+        , testCase "prints what the reference evaluators give for a written program over the integers" $ do
+            let order = Ordered (Slot 0) (Slot 1) (Branch (Relate Less (Slot 1) (Slot 2)) Kept Kept) Kept Kept
+                guarded = Branch (OneOf (Complement (Relate Equal (Slot 0) (Literal 1))) (Truth False)) (Tested (Both (Relate AtLeast (Slot 1) (Slot 2)) (Relate Unequal (Slot 2) (Slot 0)))) (Tested (Truth True))
+                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking order, Walking guarded]
+            observed <- withWorkspace $ \workspace -> do
+                program <- writtenFunctions workspace functions
+                buildPlain harness workspace O1 program
+                runProgram workspace []
+            observed @?= printing (functionLines functions)
         ]
 
 {- | The plugin's proof inputs for a generated program, whose last function always has a certified mutant.
@@ -142,3 +154,76 @@ written workspace terms = do
         And left right -> "(" <> expression left <> " && " <> expression right <> ")"
         Or left right -> "(" <> expression left <> " || " <> expression right <> ")"
         If test yes no -> "(if " <> expression test <> " then " <> expression yes <> " else " <> expression no <> ")"
+
+{- | A function of a program over the integers: a calculation over its first argument, a number, or a guard path.
+Each function takes three integers, and a path ends either at literals alone or at conditions alone.
+-}
+type Function :: Type
+data Function = Calculating Calculation | Scaling Number | Walking Path
+    deriving stock (Show)
+
+-- | The arguments of each call of a function over the integers: four values or a failure for each slot, with at most one failure.
+integerArguments :: [[Maybe Integer]]
+integerArguments = [choice | choice <- traverse (const (Nothing : map Just [-1 .. 2])) [0 :: Int .. 2], length (filter isNothing choice) <= 1]
+
+-- | The lines that the program of these functions prints: the result of each function for each choice of arguments.
+functionLines :: [Function] -> [String]
+functionLines functions = [line function (choice !!) | function <- functions, choice <- integerArguments]
+  where
+    line :: Function -> (Int -> Maybe Integer) -> String
+    line function inputs = case function of
+        Calculating calculation -> either show (either show show) (calculated calculation inputs)
+        Scaling number -> either show show (quantity inputs number)
+        Walking path -> either show (\(taken, mark) -> if mark == "u" then show (ending taken) else mark) (destination path inputs)
+
+-- | The literal at a closed end of a path, which encodes the branches that lead to the end.
+ending :: [Int] -> Integer
+ending = foldl (\code index -> 10 * code + toInteger index + 1) 0
+
+-- | Writes the program of these functions into the workspace and gives it with its one module.
+writtenFunctions :: Workspace -> [Function] -> IO Program
+writtenFunctions workspace functions = do
+    writeFile (workspaceRoot workspace </> "Main.hs") . unlines $
+        ["module Main (main) where", "import Control.Exception (ErrorCall (ErrorCall), evaluate, try)"]
+            <> concat [[name <> " :: Integer -> Integer -> Integer -> " <> result function, name <> " a b c = " <> body function] | (name, function) <- zip names functions]
+            <> [ "main :: IO ()"
+               , "main = mapM_ observe [shown (pick 0 x) (pick 1 y) (pick 2 z) | shown <- [" <> intercalate ", " ["\\a b c -> show (" <> name <> " a b c)" | name <- take (length functions) names] <> "], (x, y, z) <- " <> show [(x, y, z) | [x, y, z] <- integerArguments] <> "]"
+               , "  where"
+               , "    observe line = try (evaluate line) >>= putStrLn . either (\\(ErrorCall slot) -> slot) id"
+               , "    pick :: Int -> Maybe Integer -> Integer"
+               , "    pick slot = maybe (error (show slot)) id"
+               ]
+    pure (Program (workspaceRoot workspace) ["Main.hs"] (functionLines functions))
+  where
+    names = ["function" <> show index | index <- [0 :: Int ..]]
+    result :: Function -> String
+    result function = case function of
+        Calculating Compare{} -> "Bool"
+        Walking path | tested path -> "Bool"
+        _ -> "Integer"
+    tested path = case path of
+        Tested _ -> True
+        Branch _ yes _ -> tested yes
+        Ordered _ _ lower _ _ -> tested lower
+        _ -> False
+    body function = case function of
+        Calculating (Quantity number) -> numeral number
+        Calculating (Compare relation left right) -> condition (Relate relation left right)
+        Scaling number -> numeral number
+        Walking path -> walk [] path
+    numeral number = case number of
+        Slot index -> [toEnum (fromEnum 'a' + index)]
+        Literal value -> show value
+        Plus left right -> "(" <> numeral left <> " + " <> numeral right <> ")"
+        Minus left right -> "(" <> numeral left <> " - " <> numeral right <> ")"
+    condition predicate = case predicate of
+        Truth value -> show value
+        Relate relation left right -> "(" <> numeral left <> " " <> (["<", "<=", ">", ">=", "==", "/="] !! fromEnum relation) <> " " <> numeral right <> ")"
+        Complement inner -> "not (" <> condition inner <> ")"
+        Both left right -> "(" <> condition left <> " && " <> condition right <> ")"
+        OneOf left right -> "(" <> condition left <> " || " <> condition right <> ")"
+    walk taken path = case path of
+        Tested predicate -> condition predicate
+        Branch test yes no -> "if " <> condition test <> " then " <> walk (taken <> [0]) yes <> " else " <> walk (taken <> [1]) no
+        Ordered left right lower equal upper -> "case compare " <> numeral left <> " " <> numeral right <> " of { LT -> " <> walk (taken <> [0]) lower <> "; EQ -> " <> walk (taken <> [1]) equal <> "; GT -> " <> walk (taken <> [2]) upper <> " }"
+        _ -> show (ending taken)
