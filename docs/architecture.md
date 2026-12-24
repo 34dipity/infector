@@ -718,8 +718,9 @@ They expect the evaluator's answer for two numbers, for two comparisons of the s
 Both properties require pairs with a negative literal and pairs that differ in the boundary of one relation alone.
 The guard path property also requires pairs that the evaluator separates by the place of an end alone, where both paths reach ends of the same mark.
 A further property writes programs of integer calculations, scalar numbers, and guard paths from generated terms and compiles them with the plugin.
-Four functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
-Up to two more functions come from the generators without such a promise.
+Ten functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
+Those ten hold a negation, guards that end at `otherwise`, a match on the truth values, and arguments of `Int`, `Word`, `Char`, and `Bool`.
+Four more functions come from the generators without such a promise: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 The property expects each projected term to be a reading of a part of one function, and each certified mutant to print the lines of the evaluators.
 It also runs both mutants of each pair proof and expects the same lines from both.
 A copy of the sources whose checker read the strict relation of a guard path as the inclusive one failed the guard path property.
@@ -2604,6 +2605,7 @@ Unary negation, a module's own operator named `+`, and a module outside the muta
 The fixture's written `Show` method prints `42` in the original build and `40` when its addition changes to subtraction.
 The pattern synonym builder has no entry in the manifest.
 The passed-over program holds a plus sign in an unboxed sum, one in an implicit parameter binding, and two in an `mdo` block.
+It also holds one in the record of a field selection and one in the expression of a view pattern.
 None of them has an entry in the manifest.
 Its two plus signs in a `rec` statement of a `do` block are mutants, and each changes its line.
 The constructor and tuple bindings have entries for the operators in their guards, results, and local functions.
