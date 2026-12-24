@@ -49,7 +49,30 @@ spliceTests harness =
                 mutant <- siteId site
                 run <- runProgram workspace (activeEnvironment mutant)
                 run @?= printing (activeLines splices site)
+        , testCase "lists no skipped region for an annotation pragma beside a written condition" . withWorkspace $ \workspace -> do
+            present <- filterM (doesFileExist . (programDirectory annotations </>)) (programModules annotations)
+            present @?= programModules annotations
+            session <- programSession workspace annotations ["Main.hs"]
+            result <- compileWithPackages [] harness (instrumentedRequest WithPlugin workspace O0 annotations session)
+            assertCompiled result
+            mutants <- traverse mutantRecord [annotatedCondition]
+            expected <- moduleManifestSkipping workspace session annotations "Main" "Main.hs" mutants [] []
+            written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main"
+            written @?= expected
+            plain <- runProgram workspace []
+            plain @?= printing (programBaseline annotations)
+            mutant <- siteId annotatedCondition
+            active <- runProgram workspace (activeEnvironment mutant)
+            active @?= printing (activeLines annotations annotatedCondition)
         ]
+
+-- | A program whose module @Main@ holds an annotation of the module and an annotation of a binding, and no splice.
+annotations :: Program
+annotations = Program "fixtures/switch/annotations" ["Main.hs"] ["annotated: 'a'"]
+
+-- | The condition of the annotated binding, whose negation is the only mutant of the module.
+annotatedCondition :: Site
+annotatedCondition = Site "annotated" (Swap "condition-negation" "" "p" "not (p)") (Occurrence "Main.hs" 7 18 19 "p") ("annotated" :| []) [(0, "annotated: 'b'")]
 
 -- | A program whose module @Main@ holds written conditions beside splices and a quasi-quote, which generate conditions and plus signs.
 splices :: Program

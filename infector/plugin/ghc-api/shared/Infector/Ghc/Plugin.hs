@@ -30,7 +30,7 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient)
 import Data.Typeable (Proxy (Proxy), typeRep)
 
-import GHC.Builtin.Names (gHC_CLASSES, gHC_INTERNAL_BASE)
+import GHC.Builtin.Names (gHC_CLASSES, gHC_INTERNAL_BASE, toAnnotationWrapperName)
 import GHC.Core (CoreExpr)
 import GHC.Core.DataCon (dataConWorkId)
 import GHC.Core.FVs (exprFreeVarsList)
@@ -48,7 +48,7 @@ import GHC.Driver.DynFlags (DynFlags (pluginModNameOpts), getDynFlags, initSDocC
 import GHC.Driver.Env (HscEnv (hsc_dflags, hsc_plugins))
 import GHC.Driver.Plugins (CommandLineOption, ExternalPlugin (epModule, epPlugin), Plugin (driverPlugin, installCoreToDos, pluginRecompile, renamedResultAction, spliceRunAction, typeCheckResultAction), PluginRecompile (MaybeRecompile), PluginWithArgs (paArguments, paPlugin), Plugins (externalPlugins), defaultPlugin, keepRenamedSource, purePlugin)
 import GHC.Driver.Session (GeneralFlag (Opt_Pp), gopt, xopt)
-import GHC.Hs (GhcRn, GhcTc, HsGroup, LHsBind, LHsExpr, LMatch)
+import GHC.Hs (GhcRn, GhcTc, HsExpr, HsGroup, LHsBind, LHsExpr, LMatch)
 import GHC.Hs.Utils (CollectFlag (CollNoDictBinders), collectPatsBinders)
 import GHC.HsToCore.Expr (dsLExpr)
 import GHC.HsToCore.Monad (initDsTc)
@@ -106,6 +106,7 @@ import Infector.Ghc.CandidateDecision (
     rejectedSwitch,
  )
 import Infector.Ghc.Catalog (Catalog (catalogOperator, catalogVariants), CatalogName (catalogModule, catalogOccurrence), CatalogVariant (variantId, variantOriginal, variantReplacement))
+import Infector.Ghc.ExpressionForm (TypedForm (Application, Variable, Wrapped))
 import Infector.Ghc.IgnoreDirectives (ignoreDirectives)
 import Infector.Ghc.MethodDeclarations (methodDeclarations)
 import Infector.Ghc.ModuleAction (
@@ -127,7 +128,7 @@ import Infector.Ghc.ModuleAction (
 import Infector.Ghc.MutationOffsets (installMutationOffsets)
 import Infector.Ghc.Preprocessed (SourceBuffer, confirmsReplacement, positionFailure, sourceBuffer, sourceFileAt)
 import Infector.Ghc.Switch (guardBindings, negateCondition, newGuard, replacementUse, switchCondition, switchOccurrence)
-import Infector.Ghc.Syntax (equationPatterns, moduleBindings)
+import Infector.Ghc.Syntax (equationPatterns, moduleBindings, typedForm)
 import Infector.Ghc.WrittenName (opensLayout)
 import Infector.Protocol.BooleanProof (ProofInput (PeerProof), certifiesPair, certifiesPositions, encodeRuleScope, provesRegion)
 import Infector.Protocol.Digest (fingerprintDigest)
@@ -165,10 +166,9 @@ When both desugarings succeed, it runs Core Lint with the fragment's free variab
 Lint checks the original first and the replacement only when the original passes.
 It desugars the replacement also when the original fails, so each candidate costs two desugarings and up to two Lint passes.
 The first step that fails, in the order of desugaring, Lint, and comparison, gives the reason.
-A desugaring that fails or throws gives @desugar-diagnostic@, and a Lint that fails or throws gives @core-lint@.
-Two Core types that differ give @type-mismatch@, and so does a comparison that throws.
-The plugin catches the synchronous exceptions of each step, and no test reaches a step that throws.
+A desugaring that fails gives @desugar-diagnostic@, a Lint that fails gives @core-lint@, and two Core types that differ give @type-mismatch@.
 Each such entry holds the operator as its original text and the replacement's text, with an empty detail, so no name that the compiler generated reaches the manifest.
+A step that throws a synchronous exception gives @validation-exception@, whose detail names the step and holds the exception's text.
 A rejected candidate never fails the user's build, and its id activates nothing.
 A named plugin takes the session file path as its only option.
 The external loader also passes @--require-module-option@ and honors the module's session option.
@@ -201,13 +201,25 @@ mkModulePlugin catalog identity =
 type SpliceRuns :: Type
 newtype SpliceRuns = SpliceRuns [RealSrcSpan]
 
--- | Keeps the span of the expression that a splice runs, which GHC gives to every node of the splice's output, in the module's Template Haskell state.
+{- | Keeps the span of the expression that a splice runs, which GHC gives to every node of the splice's output, in the module's Template Haskell state.
+GHC also runs the expression of an @ANN@ pragma through this action, as an application of @toAnnotationWrapper@ below the wrapper of its dictionaries.
+Such a run generates no code, so the action keeps no span for it.
+-}
 recordSpliceRun :: LHsExpr GhcTc -> TcM (LHsExpr GhcTc)
-recordSpliceRun expression = do
-    env <- getGblEnv
-    known <- spliceRuns env
-    updTcRef (tcg_th_state env) (Map.insert (typeRep (Proxy @SpliceRuns)) (toDyn (SpliceRuns ([site | RealSrcSpan site _ <- [getLocA expression]] <> known))))
-    pure expression
+recordSpliceRun expression@(L _ run)
+    | annotates run = pure expression
+    | otherwise = do
+        env <- getGblEnv
+        known <- spliceRuns env
+        updTcRef (tcg_th_state env) (Map.insert (typeRep (Proxy @SpliceRuns)) (toDyn (SpliceRuns ([site | RealSrcSpan site _ <- [getLocA expression]] <> known))))
+        pure expression
+  where
+    annotates :: HsExpr GhcTc -> Bool
+    annotates node = case typedForm node of
+        Wrapped _ inner -> annotates inner
+        Application _ (L _ applied) _ -> annotates applied
+        Variable identifier -> varName identifier == toAnnotationWrapperName
+        _ -> False
 
 spliceRuns :: TcGblEnv -> TcM [RealSrcSpan]
 spliceRuns env = do
