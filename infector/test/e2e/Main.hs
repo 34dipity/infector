@@ -63,7 +63,7 @@ import System.Directory (
     pathIsSymbolicLink,
     removeDirectoryRecursive,
  )
-import System.Environment (getEnvironment)
+import System.Environment (getEnvironment, getExecutablePath)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (equalFilePath, getSearchPath, searchPathSeparator, (</>))
 import System.IO (hPutStrLn, stderr)
@@ -79,7 +79,7 @@ import Test.Tasty.Runners (TestPattern (TestPattern), parseTestPattern, testsNam
 main :: IO ()
 main = do
     isolateFixtureRepositories
-    defaultMainWithIngredients (refuseEmptySelection : defaultIngredients) (testGroup "infector end to end" [selectionTest, campaignTests])
+    defaultMainWithIngredients (refuseEmptySelection : defaultIngredients) (testGroup "infector end to end" [selectionTest, ownSelectionTest, campaignTests])
 
 {- | The entry point's own refusal, which runs without a campaign.
 The test leaves the refusal unrun, so its line on standard error stays out of the report of a passing run.
@@ -91,6 +91,17 @@ selectionTest =
   where
     selection :: OptionSet
     selection = maybe mempty singleOption (parseTestPattern "/carried/ || /a name that no test carries/")
+
+{- | The refusal through the entry point itself: this executable, started with a pattern of which one alternative matches no test, ends with status 1 and names that alternative.
+The other alternative selects the test above, so an entry point that passes the run to tasty's own reporter runs that test alone and ends with status 0.
+-}
+ownSelectionTest :: TestTree
+ownSelectionTest =
+    testCase "ends its own run with status 1 and names the alternative that matches no test" $ do
+        executable <- getExecutablePath
+        directory <- getCurrentDirectory
+        run <- runCaptured directory executable ["--pattern", "/takes a run in which one alternative/ || /a name that no test carries/"] =<< getEnvironment
+        (runExitCode run, Text.lines (runStandardError run)) @?= (ExitFailure 1, ["The pattern /a name that no test carries/ matches no test."])
 
 -- | The campaigns, which share one run of infector on a copy of the plain fixture.
 campaignTests :: TestTree
