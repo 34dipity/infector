@@ -67,7 +67,7 @@ booleanRegionTests harness =
             ends @?= ["~+[1][1]", "#+[1][1]", "~[1]", "#[1]", "~[1]", "#[1]", "~+[2][1]", "#+[2][1]", "~[2]", "#[2]", "~[1]", "#[1]"]
             map canonical ["%?<2[12]uu", "~+2-1[12]"] @?= ["%?<0[BC]uu", "~+0-1[BC]"]
         , testCase "gives the notation of a whole function as its first reading" $
-            concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking (Tested (Truth True)), Calculating (Compare Greater (Slot 0) (Literal 2)), Walking (Branch (Truth False) (Tested (Relate AtLeast (Slot 1) (Slot 2))) (Tested (Relate Less (Slot 0) (Slot 1))))] @?= ["#x", "~+1[0]", "%Pt", "#>x[2]", "%?fPg12P<01"]
+            concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking (Tested (Truth True)), Calculating (Compare Greater (Slot 0) (Literal 2)), Walking (Branch (Truth False) (Tested (Relate AtLeast (Slot 1) (Slot 2))) (Tested (Relate Less (Slot 0) (Slot 1)))), Walking (Ordered (Slot 0) (Slot 1) (Tested (Relate AtMost (Slot 0) (Slot 1))) (Tested (Truth False)) (Tested (Truth True)))] @?= ["#x", "~+1[0]", "%Pt", "#>x[2]", "%?fPg12P<01", "%Cc01Pl01PfPt"]
         , testCase "runs both mutants of a pair proof to the same lines, which the original doesn't print" $ do
             let functions = [Walking (Branch (Relate Less (Slot 0) (Slot 1)) Kept Kept)]
             (manifest, _, paired) <- certifiedRuns harness O1 (`writtenFunctions` functions)
@@ -127,9 +127,9 @@ certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
 type Run :: Type
 type Run = (ExitCode, String, String)
 
-{- | The plugin's proof inputs for a generated program over the integers, whose last three functions always have a certified mutant.
+{- | The plugin's proof inputs for a generated program over the integers, whose last four functions always have a certified mutant.
 Up to two functions before them come from the generator of free functions, at every size of the property.
-The manifest holds the notation of each of those three functions.
+The manifest holds the notation of each of those four functions.
 The replacement of one input in the guard path notation holds a changed end, since a mutant of the sum at an end that no argument reaches keeps every result.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
 The run with each certified mutant prints the lines that the reference evaluators give for the original functions.
@@ -156,7 +156,8 @@ numericProjection harness = withTests 8 . withShrinks 0 . property $ do
     for_ originals $ \original -> assert (original `elem` map canonical (concatMap readings functions))
     runs === map (const (printing (functionLines functions))) runs
 
-{- | Three functions with a mutant that the plugin certifies under the whole function, one function for each numeric notation.
+{- | Four functions with a mutant that the plugin certifies under the whole function.
+The integer and the scalar notation have one function each, and the guard path notation has a path that ends at sums and a path that ends at conditions.
 No integer makes twice a number equal to 1, so the inclusive comparison of both is the strict one.
 A sum with 0 is the difference with 0, and the lower branch of an order decides the inclusive form of that order.
 The sizes keep each whole function within the 64 tokens of a notation.
@@ -171,6 +172,7 @@ genDecided = Gen.resize 6 $ do
         [ Calculating (Compare AtMost (Plus single single) (Literal 1))
         , Scaling (Plus (Plus (Plus (Slot 0) (Slot 1)) several) (Literal 0))
         , Walking (Ordered left right (Branch (Relate AtMost left right) Kept Kept) rest Kept)
+        , Walking (Ordered left right (Tested (Relate AtMost left right)) (Tested (Truth False)) (Tested (Truth True)))
         ]
 
 -- | A function with literals up to 3, whose conditions relate few operands so that one condition often decides another.
