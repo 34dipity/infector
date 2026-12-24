@@ -419,23 +419,31 @@ A thread keeps the end of what the command writes there, so a command that write
 The thread masks each read with its bookkeeping, so the bytes of a read that its end interrupts still count.
 When the command ends with a status other than 0, the supervisor adds what the pipe still holds and writes that end to infector's standard error, cut as @relayedError@ says.
 It never waits for a process that still holds the pipe, and it drops the text when standard error can't take it.
+Those last reads end at the first one that gives nothing, and a second on the supervisor's clock after their start while a process keeps the pipe filled.
 A command that ends with 0 adds nothing.
 -}
 diagnosedText :: Supervisor -> Ending -> CreateProcess -> IO (ExitCode, String)
 diagnosedText supervisor ending command =
     bracket createPipe (\(readEnd, writeEnd) -> hClose writeEnd >> hClose readEnd) $ \(readEnd, writeEnd) -> do
         kept <- newIORef ByteString.empty
-        let keepFrom :: IO ByteString -> IO ()
-            keepFrom next = do
+        let keepFrom :: IO Bool -> IO ByteString -> IO ()
+            keepFrom goesOn next = do
                 ended <- mask_ (next >>= \chunk -> ByteString.null chunk <$ modifyIORef' kept (ByteString.takeEnd (relayedErrorLimit + 1) . (<> chunk)))
-                unless ended (keepFrom next)
-        reader <- forkIO (void (try @IOException (keepFrom (ByteString.hGetSome readEnd 32768))))
+                unless ended (goesOn >>= (`when` keepFrom goesOn next))
+        reader <- forkIO (void (try @IOException (keepFrom (pure True) (ByteString.hGetSome readEnd 32768))))
         result@(code, _) <- capturedBeside (Just writeEnd) supervisor ending command `finally` killThread reader
         when (code /= ExitSuccess) $ do
-            void (try @IOException (keepFrom (ByteString.hGetNonBlocking readEnd 32768)))
+            MonotonicTime start <- supervisorClock supervisor
+            let withinWindow :: IO Bool
+                withinWindow = (\(MonotonicTime now) -> now < start + lastReadsWindow) <$> supervisorClock supervisor
+            void (try @IOException (keepFrom withinWindow (ByteString.hGetNonBlocking readEnd 32768)))
             end <- relayedError <$> readIORef kept
             void (try @IOException (ByteString.hPut stderr end >> hFlush stderr))
         pure result
+
+-- | The nanoseconds that the reads of a failed command's standard error get after the command's end.
+lastReadsWindow :: Word64
+lastReadsWindow = 1000000000
 
 -- | Runs the command as 'capturedText' says, with this handle as its standard error instead when there is one.
 capturedBeside :: Maybe Handle -> Supervisor -> Ending -> CreateProcess -> IO (ExitCode, String)
