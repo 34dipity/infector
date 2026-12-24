@@ -55,7 +55,7 @@ booleanRegionTests harness =
         , testCase "prints what the reference evaluators give for a written program over the integers" $ do
             let order = Ordered (Slot 0) (Slot 1) (Branch (Relate Less (Slot 1) (Slot 2)) Kept Kept) Kept Kept
                 guarded = Branch (OneOf (Complement (Relate Equal (Slot 0) (Literal 1))) (Truth False)) (Tested (Both (Relate AtLeast (Slot 1) (Slot 2)) (Relate Unequal (Slot 2) (Slot 0)))) (Tested (Truth True))
-                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking order, Walking guarded, Scaling negated]
+                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking Conditional order, Scaling negated] <> [Walking form path | form <- [minBound .. maxBound], path <- [guarded, forked]]
             observed <- withWorkspace $ \workspace -> do
                 program <- writtenFunctions workspace functions
                 buildPlain harness workspace O1 program
@@ -65,15 +65,19 @@ booleanRegionTests harness =
             equation <- equations [Scaling negated]
             equation @?= ["function0 a b c = (-(b + (-2)))"]
             take 1 (readings (Scaling negated)) @?= ["~-[0]+1-[0][2]"]
+        , testCase "writes the branches of a path as guards and as matches, and reads the guards down to the failure of the last one" $ do
+            equation <- equations [Walking form forked | form <- [Guarded, Matched]]
+            equation @?= ["function0 a b c | (a < b), (b /= c) = if (c >= 1) then (11 + 1) else (12 + 1) | otherwise = case compare a c of { LT -> (211 + 1); EQ -> (212 + 1); GT -> (213 + 1) }", "function1 a b c = case ((a < b) && (b /= c)) of { True -> case (c >= 1) of { False -> (12 + 1); True -> (11 + 1) }; False -> case compare a c of { LT -> (21 + 1); EQ -> (22 + 1); GT -> (23 + 1) } }"]
+            map (take 1 . readings . (`Walking` forked)) [Guarded, Matched] @?= [["%?&<01/12?g2[1]uu?tCc02uuuPf"], ["%?&<01/12?g2[1]uuCc02uuu"]]
         , testCase "reads a guard path in each notation that can hold one of its parts" $ do
-            let (path, ends) = splitAt 9 (readings (Walking (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)))
+            let (path, ends) = splitAt 9 (readings (Walking Conditional (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)))
             path @?= ["%?<2[12]uu", "?<2[12]uu", "%?<2[12]uu", "<2[12]", "#<x[12]", "~2", "#x", "~[12]", "#[12]"]
             ends @?= ["~+[1][1]", "#+[1][1]", "~[1]", "#[1]", "~[1]", "#[1]", "~+[2][1]", "#+[2][1]", "~[2]", "#[2]", "~[1]", "#[1]"]
             map canonical ["%?<2[12]uu", "~+2-1[12]"] @?= ["%?<0[BC]uu", "~+0-1[BC]"]
         , testCase "gives the notation of a whole function as its first reading" $
-            concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking (Tested (Truth True)), Calculating (Compare Greater (Slot 0) (Literal 2)), Walking (Branch (Truth False) (Tested (Relate AtLeast (Slot 1) (Slot 2))) (Tested (Relate Less (Slot 0) (Slot 1)))), Walking (Ordered (Slot 0) (Slot 1) (Tested (Relate AtMost (Slot 0) (Slot 1))) (Tested (Truth False)) (Tested (Truth True)))] @?= ["#x", "~+1[0]", "%Pt", "#>x[2]", "%?fPg12P<01", "%Cc01Pl01PfPt"]
+            concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking Guarded (Tested (Truth True)), Calculating (Compare Greater (Slot 0) (Literal 2)), Walking Matched (Branch (Truth False) (Tested (Relate AtLeast (Slot 1) (Slot 2))) (Tested (Relate Less (Slot 0) (Slot 1)))), Walking Conditional (Ordered (Slot 0) (Slot 1) (Tested (Relate AtMost (Slot 0) (Slot 1))) (Tested (Truth False)) (Tested (Truth True)))] @?= ["#x", "~+1[0]", "%Pt", "#>x[2]", "%?fPg12P<01", "%Cc01Pl01PfPt"]
         , testCase "runs both mutants of a pair proof to the same lines, which the original doesn't print" $ do
-            let functions = [Walking (Branch (Relate Less (Slot 0) (Slot 1)) Kept Kept)]
+            let functions = [Walking Conditional (Branch (Relate Less (Slot 0) (Slot 1)) Kept Kept)]
             (manifest, _, paired) <- certifiedRuns harness O1 (`writtenFunctions` functions)
             map snd (proofMembers "peer-replacement" manifest) @?= ["%?g01uu"]
             map (uncurry (==)) paired @?= [True]
@@ -132,10 +136,11 @@ certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
 type Run :: Type
 type Run = (ExitCode, String, String)
 
-{- | The plugin's proof inputs for a generated program over the integers, whose last four functions always have a certified mutant.
+{- | The plugin's proof inputs for a generated program over the integers, whose last six functions always have a certified mutant.
 Four free functions come before them in every program: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 A program holds each of the four with probability 1, so no kind of free function depends on the draw of the eight programs.
-The manifest holds the notation of each of those four functions.
+A free path takes one of the three forms, and the last six functions hold each form.
+The manifest holds the notation of each of the last six functions.
 The replacement of one input in the guard path notation holds a changed end, since a mutant of the sum at an end that no argument reaches keeps every result.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
 The run with each certified mutant prints the lines that the reference evaluators give for the original functions.
@@ -158,11 +163,13 @@ numericProjection harness = withTests 8 . withShrinks 0 . property $ do
     for_ originals $ \original -> assert (original `elem` map canonical (concatMap readings functions))
     runs === map (const (printing (functionLines functions))) runs
 
-{- | Four functions with a mutant that the plugin certifies under the whole function.
+{- | Six functions with a mutant that the plugin certifies under the whole function.
 The integer and the scalar notation have one function each, and the guard path notation has a path that ends at sums and a path that ends at conditions.
 No integer makes twice a number equal to 1, so the inclusive comparison of both is the strict one.
 A sum with 0 is the difference with 0, and the scalar function holds that sum over the negation of its first argument.
 The lower branch of an order decides the inclusive form of that order.
+The last two functions hold guards and matches on the truth values, in which an equation or its failure decides a comparison below it.
+The second guard is a conjunction, and the guards end at @otherwise@.
 The sizes keep each whole function within the 64 tokens of a notation.
 -}
 genDecided :: Gen [Function]
@@ -174,8 +181,10 @@ genDecided = Gen.resize 6 $ do
     pure
         [ Calculating (Compare AtMost (Plus single single) (Literal 1))
         , Scaling (Plus (Plus (Plus (Minus (Literal 0) (Slot 0)) (Slot 1)) several) (Literal 0))
-        , Walking (Ordered left right (Branch (Relate AtMost left right) Kept Kept) rest Kept)
-        , Walking (Ordered left right (Tested (Relate AtMost left right)) (Tested (Truth False)) (Tested (Truth True)))
+        , Walking Conditional (Ordered left right (Branch (Relate AtMost left right) Kept Kept) rest Kept)
+        , Walking Conditional (Ordered left right (Tested (Relate AtMost left right)) (Tested (Truth False)) (Tested (Truth True)))
+        , Walking Guarded (Branch (Relate Equal left right) Kept (Branch (Both (Relate Unequal left right) (Relate AtMost left right)) Kept rest))
+        , Walking Matched (Branch (Relate Equal left right) (Branch (Relate AtMost left right) Kept Kept) (Branch (Relate Unequal left right) Kept Kept))
         ]
 
 -- | The kinds of the free functions of a program, which no draw changes.
@@ -187,14 +196,14 @@ freeKindsTest = testProperty "draws four free functions of fixed kinds for each 
     kind :: Function -> String
     kind function = case function of
         Calculating Compare{} -> "comparison"
-        Walking path -> if 'P' `elem` pathNotation path then "conditions" else "sums"
+        Walking _ path -> if 'P' `elem` pathNotation path then "conditions" else "sums"
         _ -> "number"
 
 {- | Four free functions with literals up to 3: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 The conditions of a path relate few operands so that one condition often decides another.
 -}
 genFree :: Gen [Function]
-genFree = Gen.resize 6 (sequence [Calculating <$> comparison, Gen.choice [Calculating . Quantity <$> genNatural 1, Scaling <$> genNatural 3], Walking <$> genEnded (Tested <$> genCondition), Walking <$> genEnded (pure Kept)])
+genFree = Gen.resize 6 (sequence [Calculating <$> comparison, Gen.choice [Calculating . Quantity <$> genNatural 1, Scaling <$> genNatural 3], Walking <$> Gen.enumBounded <*> genEnded (Tested <$> genCondition), Walking <$> Gen.enumBounded <*> genEnded (pure Kept)])
   where
     comparison :: Gen Calculation
     comparison = Compare <$> Gen.element [Less, AtMost, Greater, AtLeast] <*> genNatural 1 <*> genNatural 1
@@ -233,7 +242,7 @@ readings function = case function of
     Calculating calculation@(Quantity number) -> integerNotation calculation : numberReadings number
     Calculating calculation@(Compare _ left right) -> integerNotation calculation : concatMap numberReadings [left, right]
     Scaling number -> numberReadings number
-    Walking path -> concatMap pathReadings (paths path) <> concatMap numberReadings (ends [] path)
+    Walking form path -> concatMap pathReadings (paths (route form path)) <> concatMap numberReadings (ends [] (route form path))
   where
     ends :: [Int] -> Path -> [Number]
     ends taken path = case path of
@@ -343,12 +352,31 @@ written workspace terms = do
         Or left right -> "(" <> expression left <> " || " <> expression right <> ")"
         If test yes no -> "(if " <> expression test <> " then " <> expression yes <> " else " <> expression no <> ")"
 
-{- | A function of a program over the integers: a calculation over its first argument, a number, or a guard path.
+{- | A function of a program over the integers: a calculation over its first argument, a number, or a guard path in one form.
 Each function takes three integers, and a path ends either at sums of two literals alone or at conditions alone.
 -}
 type Function :: Type
-data Function = Calculating Calculation | Scaling Number | Walking Path
+data Function = Calculating Calculation | Scaling Number | Walking Form Path
     deriving stock (Show)
+
+-- | How a program writes the branches of a path: as conditionals, as matches on the two truth values, or as the guards of the function.
+type Form :: Type
+data Form = Conditional | Matched | Guarded
+    deriving stock (Bounded, Enum, Show)
+
+{- | The path that the plugin reads from a function in this form.
+The guards of a function end at the failure of the last guard, which the plugin reads as a false condition below the guard @otherwise@.
+A path without a branch at its root has no guard, so its function holds an expression alone.
+-}
+route :: Form -> Path -> Path
+route form path = case (form, path) of
+    (Guarded, Branch test yes no) -> Branch test yes (rest no)
+    _ -> path
+  where
+    rest :: Path -> Path
+    rest no = case no of
+        Branch test yes further -> Branch test yes (rest further)
+        _ -> Branch (Truth True) no (Tested (Truth False))
 
 -- | The arguments of each call of a function over the integers: four values or a failure for each slot, with at most one failure.
 integerArguments :: [[Maybe Integer]]
@@ -362,7 +390,7 @@ functionLines functions = [line function (choice !!) | function <- functions, ch
     line function inputs = case function of
         Calculating calculation -> either show (either show show) (calculated calculation inputs)
         Scaling number -> either show show (quantity inputs number)
-        Walking path -> either show (\(taken, mark) -> if mark == "u" then either show show (quantity (const Nothing) (ending taken)) else mark) (destination path inputs)
+        Walking form path -> either show (\(taken, mark) -> if mark == "u" then either show show (quantity (const Nothing) (ending taken)) else mark) (destination (route form path) inputs)
 
 {- | The sum at a closed end of a path, whose first literal encodes the branches that lead to the end.
 A sum holds an operator, so a mutant can change the end, and no such mutant keeps the value of the sum.
@@ -373,6 +401,10 @@ ending taken = Plus (Literal (foldl (\code index -> 10 * code + toInteger index 
 -- | A number with two negations.
 negated :: Number
 negated = Minus (Literal 0) (Plus (Slot 1) (Minus (Literal 0) (Literal 2)))
+
+-- | A path whose first condition is a conjunction, with a second condition below it and an order beside it.
+forked :: Path
+forked = Branch (Both (Relate Less (Slot 0) (Slot 1)) (Relate Unequal (Slot 1) (Slot 2))) (Branch (Relate AtLeast (Slot 2) (Literal 1)) Kept Kept) (Ordered (Slot 0) (Slot 2) Kept Kept Kept)
 
 -- | The line that a written program holds for the equation of each of these functions.
 equations :: [Function] -> IO [Text]
@@ -386,7 +418,7 @@ writtenFunctions :: Workspace -> [Function] -> IO Program
 writtenFunctions workspace functions = do
     writeFile (workspaceRoot workspace </> "Main.hs") . unlines $
         ["module Main (main) where", "import Control.Exception (ErrorCall (ErrorCall), evaluate, try)"]
-            <> concat [[name <> " :: Integer -> Integer -> Integer -> " <> result function, name <> " a b c = " <> body function] | (name, function) <- zip names functions]
+            <> concat [[name <> " :: Integer -> Integer -> Integer -> " <> result function, name <> " a b c" <> body function] | (name, function) <- zip names functions]
             <> [ "main :: IO ()"
                , "main = mapM_ observe [shown (pick 0 x) (pick 1 y) (pick 2 z) | shown <- [" <> intercalate ", " ["\\a b c -> show (" <> name <> " a b c)" | name <- take (length functions) names] <> "], (x, y, z) <- " <> show [(x, y, z) | [x, y, z] <- integerArguments] <> "]"
                , "  where"
@@ -400,7 +432,7 @@ writtenFunctions workspace functions = do
     result :: Function -> String
     result function = case function of
         Calculating Compare{} -> "Bool"
-        Walking path | tested path -> "Bool"
+        Walking _ path | tested path -> "Bool"
         _ -> "Integer"
     tested path = case path of
         Tested _ -> True
@@ -408,10 +440,17 @@ writtenFunctions workspace functions = do
         Ordered _ _ lower _ _ -> tested lower
         _ -> False
     body function = case function of
-        Calculating (Quantity number) -> numeral number
-        Calculating (Compare relation left right) -> condition (Relate relation left right)
-        Scaling number -> numeral number
-        Walking path -> walk [] path
+        Calculating (Quantity number) -> " = " <> numeral number
+        Calculating (Compare relation left right) -> " = " <> condition (Relate relation left right)
+        Scaling number -> " = " <> numeral number
+        Walking Guarded path@Branch{} -> guards [] path
+        Walking form path -> " = " <> walk form [] path
+    guards taken path = case path of
+        Branch test yes no -> " | " <> intercalate ", " (map condition (conjuncts test)) <> " = " <> walk Guarded (taken <> [0]) yes <> guards (taken <> [1]) no
+        _ -> " | otherwise = " <> walk Guarded (taken <> [0]) path
+    conjuncts predicate = case predicate of
+        Both left right -> conjuncts left <> [right]
+        _ -> [predicate]
     numeral number = case number of
         Slot index -> [toEnum (fromEnum 'a' + index)]
         Literal value -> show value
@@ -424,8 +463,12 @@ writtenFunctions workspace functions = do
         Complement inner -> "not (" <> condition inner <> ")"
         Both left right -> "(" <> condition left <> " && " <> condition right <> ")"
         OneOf left right -> "(" <> condition left <> " || " <> condition right <> ")"
-    walk taken path = case path of
+    walk form taken path = case path of
         Tested predicate -> condition predicate
-        Branch test yes no -> "if " <> condition test <> " then " <> walk (taken <> [0]) yes <> " else " <> walk (taken <> [1]) no
-        Ordered left right lower equal upper -> "case compare " <> numeral left <> " " <> numeral right <> " of { LT -> " <> walk (taken <> [0]) lower <> "; EQ -> " <> walk (taken <> [1]) equal <> "; GT -> " <> walk (taken <> [2]) upper <> " }"
+        Branch test yes no
+            | Matched <- form -> "case " <> condition test <> " of { " <> intercalate "; " ((if even (length taken) then id else reverse) ["True -> " <> below 0 yes, "False -> " <> below 1 no]) <> " }"
+            | otherwise -> "if " <> condition test <> " then " <> below 0 yes <> " else " <> below 1 no
+        Ordered left right lower equal upper -> "case compare " <> numeral left <> " " <> numeral right <> " of { LT -> " <> below 0 lower <> "; EQ -> " <> below 1 equal <> "; GT -> " <> below 2 upper <> " }"
         _ -> numeral (ending taken)
+      where
+        below index = walk form (taken <> [index])
