@@ -427,10 +427,14 @@ Inside an ordinary `do` block, the plugin follows statement expansions and switc
 The same check selects written elements from GHC's expansion of an [overloaded list](https://downloads.haskell.org/ghc/9.14.1/docs/users_guide/exts/overloaded_lists.html).
 A `rec` statement of an ordinary `do` block reaches the traversal through that expansion, so an operator inside the statement is a candidate.
 The traversal enters no expansion of an `mdo` block, so it skips the whole block.
+The traversal enters GHC's expansion of an expression only when the written form is an ordinary `do` block, a list, a record update, an infix use, or a section.
+It skips every other expansion, such as the expansion of a field selection under [`OverloadedRecordDot`](https://downloads.haskell.org/ghc/9.14.1/docs/users_guide/exts/overloaded_record_dot.html).
+The traversal keeps the patterns of a match as GHC gives them, so it skips the expression of a [view pattern](https://downloads.haskell.org/ghc/9.14.1/docs/users_guide/exts/view_patterns.html).
 The traversal also skips a function binding whose name GHC derived, such as the builder of a pattern synonym, whose `where` clause the user wrote.
 An occurrence in a skipped form is neither a mutant nor a rejected candidate.
 The manifest lists a skipped form as a skipped region when the form is a splice, a quote, a static form, arrow notation, or an unexpanded `do` block.
-The other skipped forms appear nowhere in the manifest: an unboxed sum, an implicit parameter binding, an `mdo` block, and a binding whose name GHC derived.
+The other skipped forms appear nowhere in the manifest.
+Among them are an unboxed sum, an implicit parameter binding, an `mdo` block, a binding whose name GHC derived, a field selection, and the expression of a view pattern.
 
 The plugin reads the module's source file again as the section on source positions describes.
 A file that it can't read again, whose digest differs from the source hash, or that isn't UTF-8 is an absorbed failure.
