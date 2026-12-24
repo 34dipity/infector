@@ -152,10 +152,12 @@ publicModuleTests =
                     , "import {-# SOURCE #-} Infector.Core.Interruption"
                     , "import Infector.Plugin(identity)"
                     , "import Infector (RunOptions(..))"
+                    , "import splice qualified Infector.Adapter.GitDiff as GitDiff"
+                    , "import quote Infector.Core.Workspace"
                     , "-- import Infector.Core.Pipeline"
                     ]
                 )
-                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Protocol.Digest", "Infector.Core.Interruption"]
+                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Protocol.Digest", "Infector.Core.Interruption", "Infector.Adapter.GitDiff", "Infector.Core.Workspace"]
         , testCase "an import declaration that continues on the next line counts" $
             hiddenModules (Text.unlines ["import", "    Infector.Core.Report ()", "import qualified", "", "    Infector.Core.Result as Result"])
                 @?= ["Infector.Core.Report", "Infector.Core.Result"]
@@ -166,26 +168,33 @@ publicModuleTests =
             hiddenModules
                 ( Text.unlines
                     [ "import {- explanation -} Infector.Core.Report ()"
-                    , "import -- a note"
+                    , "import -- a note about {-"
                     , "    Infector.Core.Result"
                     , "import qualified {- one {- nested -} -} Infector.Adapter.Supervisor as Supervisor"
                     , "import{-# SOURCE #-}Infector.Core.Interruption"
+                    , "import {- not -- a line comment -} Infector.Protocol.Digest"
                     ]
                 )
-                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Core.Interruption"]
+                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Core.Interruption", "Infector.Protocol.Digest"]
         , testCase "a comment that holds an import line names no module, and an import after a comment's end counts" $
             hiddenModules
                 ( Text.unlines
                     [ "{-"
                     , "import Infector.Core.Report"
                     , "-}"
-                    , "{- one"
+                    , "module Main where {- one"
                     , "two -} import Infector.Core.Result"
                     , "opening = \"{-\""
                     , "import Infector.Core.Pipeline"
+                    , "escaped = \"\\\" {-\""
+                    , "import Infector.Core.Interruption"
+                    , "closing = \"-}\""
                     ]
                 )
-                @?= ["Infector.Core.Result", "Infector.Core.Pipeline"]
+                @?= ["Infector.Core.Result", "Infector.Core.Pipeline", "Infector.Core.Interruption"]
+        , testCase "a comment that never ends hides no import" $
+            hiddenModules (Text.unlines ["{- never closed", "import Infector.Core.Report"])
+                @?= ["Infector.Core.Report"]
         , testCase "a module of the project counts wherever the instructions name it, and a name inside the two public libraries doesn't" $
             namedModules
                 ( Text.unlines
@@ -225,7 +234,7 @@ publicModuleTests =
     importedModule :: Text -> Text
     importedModule text
         | Just package <- Text.stripPrefix "\"" start = importedModule (Text.drop 1 (Text.dropWhile (`notElem` ['"', '\n']) package))
-        | word `elem` ["safe", "qualified"] = importedModule rest
+        | word `elem` ["safe", "qualified", "splice", "quote"] = importedModule rest
         | otherwise = word
       where
         start = Text.stripStart text
@@ -235,7 +244,7 @@ publicModuleTests =
     withoutComments = Text.pack . code . Text.unpack
       where
         code, string :: String -> String
-        code ('{' : '-' : rest) = ' ' : block (1 :: Int) rest
+        code ('{' : '-' : rest) = maybe ('{' : '-' : code rest) (' ' :) (block (1 :: Int) rest)
         code ('-' : '-' : rest) = code (dropWhile (/= '\n') rest)
         code ('"' : rest) = '"' : string rest
         code (character : rest) = character : code rest
@@ -243,12 +252,12 @@ publicModuleTests =
         string ('\\' : character : rest) = '\\' : character : string rest
         string (character : rest) = character : (if character `elem` ['"', '\n'] then code else string) rest
         string [] = []
-        block :: Int -> String -> String
-        block 0 rest = code rest
+        block :: Int -> String -> Maybe String
+        block 0 rest = Just (code rest)
         block depth ('{' : '-' : rest) = block (depth + 1) rest
         block depth ('-' : '}' : rest) = block (depth - 1) rest
-        block depth (character : rest) = [character | character == '\n'] <> block depth rest
-        block _ [] = []
+        block depth (character : rest) = ([character | character == '\n'] <>) <$> block depth rest
+        block _ [] = Nothing
 
     moduleNameCharacter :: Char -> Bool
     moduleNameCharacter character = isAlphaNum character || character `elem` ['.', '_', '\'']
