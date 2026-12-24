@@ -61,7 +61,7 @@ booleanRegionTests harness =
             readings (Walking (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)) @?= ["%?<2[12]uu", "?<2[12]uu", "%?<2[12]uu", "<2[12]", "#<x[12]", "~2", "#x", "~[12]", "#[12]"]
             map canonical ["%?<2[12]uu", "~+2-1[12]"] @?= ["%?<0[BC]uu", "~+0-1[BC]"]
         , testCase "gives the notation of a whole function as its first reading" $
-            concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking (Tested (Truth True))] @?= ["#x", "~+1[0]", "%Pt"]
+            concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking (Tested (Truth True)), Calculating (Compare Greater (Slot 0) (Literal 2)), Walking (Branch (Truth False) (Tested (Relate AtLeast (Slot 1) (Slot 2))) (Tested (Relate Less (Slot 0) (Slot 1))))] @?= ["#x", "~+1[0]", "%Pt", "#>x[2]", "%?fPg12P<01"]
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
 
@@ -104,19 +104,24 @@ certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
     pure (inputs, runs)
 
 {- | The plugin's proof inputs for a generated program over the integers, whose last three functions always have a certified mutant.
+Up to two functions before them come from the generator of free functions, at every size of the property.
 The manifest holds the notation of each of those three functions.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
 The run with each certified mutant prints the lines that the reference evaluators give for the original functions.
 -}
 numericProjection :: Harness -> Property
 numericProjection harness = withTests 8 . withShrinks 0 . property $ do
-    free <- forAll (Gen.list (Range.linear 0 2) genFunction)
+    free <- forAll (Gen.list (Range.constant 0 2) genFunction)
     decided <- forAll genDecided
     optimisation <- forAll Gen.enumBounded
     let functions = free <> decided
     (inputs, runs) <- evalIO (certifiedRuns harness optimisation (`writtenFunctions` functions))
     annotateShow inputs
     let originals = map (canonical . Text.unpack . snd) inputs
+    cover 50 "programs with a free function" (not (null free))
+    cover 25 "programs with a free comparison" (or [True | Calculating Compare{} <- free])
+    cover 25 "programs with a free number" (or [True | Calculating Quantity{} <- free] || or [True | Scaling _ <- free])
+    cover 25 "programs with a free path that ends at a condition" (or [True | Walking path <- free, 'P' `elem` pathNotation path])
     for_ (concatMap (take 1 . readings) decided) $ \whole -> assert (canonical whole `elem` originals)
     for_ originals $ \original -> assert (original `elem` map canonical (concatMap readings functions))
     runs === map (const (printing (functionLines functions))) runs
