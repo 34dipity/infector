@@ -8,9 +8,10 @@ The arguments are Boolean for the Boolean notation and integers for the numeric 
 -}
 module BooleanRegionTests (booleanRegionTests) where
 
-import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Outcome (Failed, Value), Path (Branch, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate, Truth), Relation (AtLeast, AtMost, Equal, Less, Unequal), Term (And, Constant, If, Input, Not, Or), calculated, destination, genPair, genTerm, notation, outcome, quantity)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Outcome (Failed, Value), Path (Branch, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate, Truth), Relation (AtLeast, AtMost, Equal, Less, Unequal), Term (And, Constant, If, Input, Not, Or), calculated, destination, genPair, genTerm, integerNotation, notation, outcome, pathNotation, quantity, scalarNotation)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.Char (isDigit)
 import Data.Foldable (for_)
 import Data.Kind (Type)
 import Data.List (intercalate, nub)
@@ -26,6 +27,7 @@ import Hedgehog.Range qualified as Range
 import PluginSessions (interfaceOf, manifestSuffix)
 import SwitchBuilds (activeEnvironment, buildInstrumented, buildPlain, printing, runProgram)
 import SwitchPrograms (Program (Program))
+import System.Exit (ExitCode)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
@@ -55,6 +57,9 @@ booleanRegionTests harness =
                 buildPlain harness workspace O1 program
                 runProgram workspace []
             observed @?= printing (functionLines functions)
+        , testCase "reads a guard path in each notation that can hold one of its parts" $ do
+            readings (Walking (Branch (Relate Less (Slot 2) (Literal 12)) Kept Kept)) @?= ["%?<2[12]uu", "?<2[12]uu", "%?<2[12]uu", "<2[12]", "#<x[12]", "~2", "#x", "~[12]", "#[12]"]
+            map canonical ["%?<2[12]uu", "~+2-1[12]"] @?= ["%?<0[BC]uu", "~+0-1[BC]"]
         ]
 
 {- | The plugin's proof inputs for a generated program, whose last function always has a certified mutant.
@@ -69,12 +74,7 @@ projection harness = withTests 8 . withShrinks 0 . property $ do
     generated <- forAll (Gen.list (Range.linear 1 3) (Gen.choice [repeating, Gen.resize 24 (snd <$> genPair 3)]))
     optimisation <- forAll Gen.enumBounded
     let terms = generated <> [And (Input 0) (Input 0)]
-    (inputs, runs) <- evalIO . withWorkspace $ \workspace -> do
-        program <- written workspace terms
-        (result, _) <- buildInstrumented harness workspace optimisation program ["Main.hs"]
-        inputs <- proofInputs <$> (ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main")
-        runs <- traverse (runProgram workspace . activeEnvironment . Text.unpack) (nub (map fst inputs))
-        pure (inputs, runs)
+    (inputs, runs) <- evalIO (certifiedRuns harness optimisation (`written` terms))
     annotateShow inputs
     cover 50 "more certified mutants than the one of the last function" (length (nub (map fst inputs)) > 1)
     assert (not (null inputs))
@@ -90,6 +90,63 @@ projection harness = withTests 8 . withShrinks 0 . property $ do
             Or left right -> concatMap subterms [left, right]
             If test yes no -> concatMap subterms [test, yes, no]
             _ -> []
+
+-- | Builds the program that the action writes with the plugin, and gives the manifest's proof inputs with the run of each mutant that has one.
+certifiedRuns :: Harness -> Optimisation -> (Workspace -> IO Program) -> IO ([(Text, Text)], [(ExitCode, String, String)])
+certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
+    program <- write workspace
+    (result, _) <- buildInstrumented harness workspace optimisation program ["Main.hs"]
+    inputs <- proofInputs <$> (ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main")
+    runs <- traverse (runProgram workspace . activeEnvironment . Text.unpack) (nub (map fst inputs))
+    pure (inputs, runs)
+
+{- | Every notation that can hold a part of the function.
+A part has one reading for each such notation, so the list also holds readings that the plugin never writes.
+-}
+readings :: Function -> [String]
+readings function = case function of
+    Calculating calculation@(Quantity number) -> integerNotation calculation : numberReadings number
+    Calculating calculation@(Compare _ left right) -> integerNotation calculation : concatMap numberReadings [left, right]
+    Scaling number -> numberReadings number
+    Walking path -> concatMap pathReadings (paths path)
+  where
+    numberReadings number = concat [[scalarNotation part, integerNotation (Quantity part)] | part <- numbers number]
+    numbers number =
+        number : case number of
+            Plus left right -> concatMap numbers [left, right]
+            Minus left right -> concatMap numbers [left, right]
+            _ -> []
+    paths path = case path of
+        Branch _ yes no -> path : concatMap paths [yes, no]
+        Ordered _ _ lower equal upper -> path : concatMap paths [lower, equal, upper]
+        Tested _ -> [path]
+        _ -> []
+    pathReadings path =
+        pathNotation path : filter (/= 'P') (drop 1 (pathNotation path)) : case path of
+            Tested predicate -> concatMap predicateReadings (predicates predicate)
+            Branch test _ _ -> concatMap predicateReadings (predicates test)
+            _ -> []
+    predicates predicate =
+        predicate : case predicate of
+            Complement inner -> predicates inner
+            Both left right -> concatMap predicates [left, right]
+            OneOf left right -> concatMap predicates [left, right]
+            _ -> []
+    predicateReadings predicate =
+        pathNotation (Branch predicate Kept Kept) : drop 2 (pathNotation (Tested predicate)) : case predicate of
+            Relate relation left right -> integerNotation (Compare relation left right) : concatMap numberReadings [left, right]
+            _ -> []
+
+-- | A notation with its slots named in the order of their first occurrence, and with the digits of its literals as letters that the naming leaves alone.
+canonical :: String -> String
+canonical = renamed . shielded
+  where
+    shielded :: String -> String
+    shielded text = case break (== '[') text of
+        (before, []) -> before
+        (before, literal) -> before <> map lettered (takeWhile (/= ']') literal) <> shielded (dropWhile (/= ']') literal)
+    lettered :: Char -> Char
+    lettered character = if isDigit character then toEnum (fromEnum character + 17) else character
 
 -- | A term that repeats a subterm so that a swap of its connective or a negation of its condition keeps its outcomes.
 repeating :: Gen Term
