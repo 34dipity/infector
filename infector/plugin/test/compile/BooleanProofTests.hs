@@ -153,7 +153,9 @@ integerDecision = withTests 400 . property $ do
     cover 40 "calculations with a negative literal" (any (any (< 0) . literalsOf) terms)
     when (certified || numbers || compared) (certified === equated)
 
--- | The evaluator of numbers on two pairs: a law that keeps the form and the order of the demands, and a swap of operands that changes which failure comes first.
+{- | The evaluator of numbers on two pairs: a law that keeps the form and the order of the demands, and a swap of operands that changes which failure comes first.
+The swap separates the sum of every two of the eight slots, which the generated terms of the properties don't reach.
+-}
 scalarReferenceTest :: TestTree
 scalarReferenceTest = testCase "equates a scalar sum with a form that cancels and separates it from its swapped form" $ do
     let total = Plus (Slot 0) (Slot 1)
@@ -161,6 +163,9 @@ scalarReferenceTest = testCase "equates a scalar sum with a form that cancels an
     map (agreeOn [0, 1] [0, 1] (`quantity` total) . flip quantity) others @?= [True, False]
     map scalarNotation (total : others) @?= ["~+01", "~-++01+01+01", "~+10"]
     map (\after -> certifies 1 [LocatedProof [1] "~+01" (Text.pack (scalarNotation after))]) others @?= [True, False]
+    let swaps = [(Plus (Slot one) (Slot other), Plus (Slot other) (Slot one), [one, other]) | one <- [0 .. 7], other <- [0 .. 7], one /= other]
+        proves before after = certifies 1 [LocatedProof [1] (Text.pack (scalarNotation before)) (Text.pack (scalarNotation after))]
+    [(agreeOn [0, 1] slots (`quantity` before) (`quantity` after), proves before after, proves before before) | (before, after, slots) <- swaps] @?= replicate 56 (False, False, True)
 
 -- | The repository's proof sources, which stand beside the packages.
 proofSources :: FilePath
