@@ -72,7 +72,7 @@ import GHC.IO.Exception (IOException (ioe_errno))
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed, PluginProvisionFailed))
 import Infector.Core.CampaignProgram (GitCommit (GitCommit), Step (MakeDirectories, ReadChangedLines, ReadProjectCompiler, ResolveReportDestination), abortLine)
-import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (NoCommand, UnknownCommand), replayCommand)
+import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (ConflictingReportDestination, NoCommand, UnknownCommand), replayCommand)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (ComposedOf, Removed, SetTo), composition)
 import Infector.Core.ExitStatus (ExitStatus)
 import Infector.Core.InertText (steersTerminal)
@@ -157,6 +157,7 @@ wholeRunTests infector =
             , testCase "makes no dist-infector where a Stryker destination lies in it and the directory of a native one is missing" (nothingMadeAfterRefusal ["stryker=dist-infector/report.json", "json=missing/report.json"] "missing/report.json" infector)
             , testCase "ends a destination spelled through .. into dist-infector with the status 5 beside one directly in it, and makes nothing" (nothingMadeAfterRefusal ["json=dist-infector/a.json", "stryker=src/../dist-infector/b.json"] "src/../dist-infector/b.json" infector)
             , testCase "ends two spellings of one file in dist-infector with the status 5 of the spelling through .., in place of the usage error" (nothingMadeAfterRefusal ["json=dist-infector/b.json", "stryker=src/../dist-infector/b.json"] "src/../dist-infector/b.json" infector)
+            , testCase "leaves an empty dist-infector where both formats name one file directly in it, and ends with the usage error" (emptyWorkspaceAfterConflict infector)
             , testCase "relays the end of a failed plugin build's standard error, which is more than a pipe holds, before the provision's line" (failedPluginBuild infector)
             , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
             , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
@@ -876,6 +877,21 @@ nothingMadeAfterRefusal reports refused infector = withProject $ \project -> do
     run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
     workspace <- doesPathExist (projectDirectory project </> "dist-infector")
     (runExitCode run, runStandardError run, runStandardOutput run, workspace) @?= (ExitFailure 5, standardErrorBytes [line], "", False)
+
+{- | The standard scenario with both formats at @dist-infector/report.json@, in a project that holds no workspace yet.
+The run makes the build directory for those destinations and then ends with the usage error, before the campaign writes the ignore file.
+The build directory thus stays empty, and git lists no empty directory.
+A run that made no build directory gives no listing, which the comparison shows beside the run's status and standard error.
+-}
+emptyWorkspaceAfterConflict :: FilePath -> Assertion
+emptyWorkspaceAfterConflict infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let arguments = take 5 (campaignArguments project) <> ["--report", "json=dist-infector/report.json", "--report", "stryker=dist-infector/report.json"]
+        usage = fst (outcomeExit (UsageFailed (ConflictingReportDestination (projectDirectory project </> "dist-infector" </> "report.json"))))
+    run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    left <- either (\(_ :: IOException) -> Nothing) Just <$> try (listDirectory (projectDirectory project </> "dist-infector"))
+    (runExitCode run, runStandardError run, runStandardOutput run, left) @?= (ExitFailure 64, standardErrorBytes usage, "", Just [])
 
 {- | The standard scenario with the relative report destination @dist-infector/report.json@ in a project that holds no workspace yet.
 The run makes the build directory before it checks the destination, so the campaign completes and the workspace holds the report.
