@@ -62,7 +62,8 @@ main =
     runSelectedTests $
         testGroup
             "gates-e2e"
-            [ testGroup
+            [ refusesOwnEmptySelection
+            , testGroup
                 "warnings"
                 [ rejects "missing-signature" "Greeting.hs"
                 , rejects "type-error" "Count.hs"
@@ -365,7 +366,6 @@ main =
                 , rejectsWith corePurity "suppressed-function-restriction" ["Greeting.hs", "putStrLn"]
                 , rejectsWith corePurity "parse-error" ["Total.hs", "Parse error"]
                 ]
-            , refusesOwnEmptySelection
             ]
 
 {- | A case in which the closed form of @guarded-ignores@ accepts a configuration that HLint can't read.

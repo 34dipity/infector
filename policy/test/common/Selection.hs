@@ -7,7 +7,7 @@ import System.Exit (ExitCode (ExitFailure))
 import System.IO (hPutStrLn, stderr)
 import System.Process (readProcessWithExitCode)
 import Test.Tasty (TestTree, defaultIngredients, defaultMainWithIngredients)
-import Test.Tasty.HUnit (assertBool, testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
 import Test.Tasty.Ingredients (Ingredient (TestManager))
 import Test.Tasty.Options (lookupOption, setOption)
 import Test.Tasty.Patterns.Printer (printAwkExpr)
@@ -49,7 +49,7 @@ refusesOwnEmptySelection =
     testCase "ends its own run with status 1 when the pattern selects no test" $ do
         executable <- getExecutablePath
         (status, _, errors) <- readProcessWithExitCode executable ["--pattern", unmatched] ""
-        status @?= ExitFailure 1
+        assertEqual ("the status of a run with this standard error:\n" <> errors) (ExitFailure 1) status
         assertBool ("standard error names no unmatched pattern:\n" <> errors) (("The pattern " <> unmatched <> " matches no test.") `elem` lines errors)
   where
     unmatched :: String
