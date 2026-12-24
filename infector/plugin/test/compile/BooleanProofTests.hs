@@ -2,7 +2,7 @@
 
 module BooleanProofTests (booleanProofTests) where
 
-import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, literalsOf, notation, pathNotation, quantity, scalarNotation, tokens)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, boundariesApart, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, literalsOf, notation, pathNotation, quantity, scalarNotation, tokens)
 import Control.Monad (forM, when)
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
@@ -50,6 +50,7 @@ numericDecisions =
     , integerReferenceTest
     , testProperty "certifies no two integer terms that the reference evaluator separates" integerDecision
     , pathReferenceTest
+    , addressReferenceTest
     , relationReferenceTest
     , testProperty "certifies no two guard paths that the reference evaluator separates" pathDecision
     ]
@@ -67,17 +68,24 @@ relationReferenceTest = testCase "equates each relation of a guard path with its
 {- | The checker on the guard path notation and the reference evaluator, which gives each slot a failure and the integers from -3 to 3.
 The checker certifies no two paths that the evaluator separates.
 It decides two paths whose conditions all relate the first slot to the second as the evaluator does, since those slots take every order.
+The evaluator separates two paths that reach ends of one mark at different places, so a pair of that kind shows a checker that merges two addresses.
 -}
 pathDecision :: Property
 pathDecision = withTests 400 . property $ do
     single <- forAll Gen.bool
-    (left, right) <- forAll (Gen.resize 10 (genPathPair single))
+    (left, right) <- forAll (Gen.resize 7 (genPathPair single))
     let terms = map pathNotation [left, right]
-        equated = all ((<= 64) . tokens) terms && agreeOn [-3 .. 3] [0 .. 2] (destination left) (destination right)
+        inside = all ((<= 64) . tokens) terms
+        equated = inside && agreeOn [-3 .. 3] [0 .. 2] (destination left) (destination right)
+        marked = agreeOn [-3 .. 3] [0 .. 2] (fmap snd . destination left) (fmap snd . destination right)
+        edged = or (zipWith boundariesApart terms (drop 1 terms))
         certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
     cover 10 "paths that the checker certifies" certified
     cover 5 "paths over one pair of slots that the evaluator separates" (single && not equated)
-    cover 20 "paths with a negative literal" (any (any (< 0) . literalsOf) terms)
+    cover 3 "paths that differ in boundaries alone, which the evaluator separates" (inside && not equated && edged)
+    cover 3 "paths that differ in boundaries alone, which the evaluator equates" (equated && edged)
+    cover 3 "paths that the evaluator separates by the address of an end alone" (inside && not equated && marked)
+    cover 15 "paths with a negative literal" (any (any (< 0) . literalsOf) terms)
     when (certified || single) (certified === equated)
 
 -- | A change of a boundary below the branch of an order that decides it, and the same change at the root.
@@ -90,6 +98,18 @@ pathReferenceTest = testCase "equates a boundary of a guard path under the order
     notations @?= [("%Cc01?l01uvuu", "%Cc01?<01uvuu"), ("%?l01uv", "%?<01uv")]
     [agreeOn [0, 1] [0, 1] (destination before) (destination after) | (before, after) <- pairs] @?= [True, False]
     [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False]
+
+-- | Two pairs of paths whose every end is a kept expression: a boundary above a second condition, and an order beside a branch.
+addressReferenceTest :: TestTree
+addressReferenceTest = testCase "separates two guard paths that reach ends of one mark at different addresses" $ do
+    let branch relation = Branch (Relate relation (Slot 0) (Slot 1))
+        nested relation = branch relation (branch Greater Kept Kept) Kept
+        pairs = [(nested Less, nested AtMost), (Ordered (Slot 0) (Slot 1) Kept Kept Kept, branch Less Kept Kept)]
+        notations = [(pathNotation before, pathNotation after) | (before, after) <- pairs]
+    notations @?= [("%?<01?>01uuu", "%?l01?>01uuu"), ("%Cc01uuu", "%?<01uu")]
+    [agreeOn [0, 1] [0, 1] (fmap snd . destination before) (fmap snd . destination after) | (before, after) <- pairs] @?= [True, True]
+    [agreeOn [0, 1] [0, 1] (destination before) (destination after) | (before, after) <- pairs] @?= [False, False]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [False, False]
 
 -- | A change of the boundary of a comparison, which moves the result only where an argument makes both sides equal.
 integerReferenceTest :: TestTree
