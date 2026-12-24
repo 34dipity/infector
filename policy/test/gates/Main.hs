@@ -146,8 +146,8 @@ publicModuleTests =
             concat named @?= []
         , testCase "the package descriptions list the hidden modules and neither public module" $ do
             hidden <- packagedModules
-            filter (`elem` hidden) ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Policy.Gates", "Infector", "Infector.Plugin"]
-                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Policy.Gates"]
+            filter (`elem` hidden) ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Plugin.BuildFingerprint", "Infector.Policy.Gates", "Infector", "Infector.Plugin"]
+                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Plugin.BuildFingerprint", "Infector.Policy.Gates"]
         , testCase "an import of a hidden module counts in every form of the import declaration" $
             hiddenModules
                 ( Text.unlines
@@ -157,13 +157,22 @@ publicModuleTests =
                     , "import Infector.Protocol.Digest(Digest)"
                     , "import {-# SOURCE #-} Infector.Core.Interruption"
                     , "import Infector.Plugin(identity)"
+                    , "import Infector.Plugin.BuildFingerprint (buildFingerprint)"
                     , "import Infector (RunOptions(..))"
                     , "import splice qualified Infector.Adapter.GitDiff as GitDiff"
                     , "import quote Infector.Core.Workspace"
                     , "-- import Infector.Core.Pipeline"
                     ]
                 )
-                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Protocol.Digest", "Infector.Core.Interruption", "Infector.Adapter.GitDiff", "Infector.Core.Workspace"]
+                @?= [ "Infector.Core.Report"
+                    , "Infector.Core.Result"
+                    , "Infector.Adapter.Supervisor"
+                    , "Infector.Protocol.Digest"
+                    , "Infector.Core.Interruption"
+                    , "Infector.Plugin.BuildFingerprint"
+                    , "Infector.Adapter.GitDiff"
+                    , "Infector.Core.Workspace"
+                    ]
         , testCase "an import declaration that continues on the next line counts" $
             hiddenModules (Text.unlines ["import", "    Infector.Core.Report ()", "import qualified", "", "    Infector.Core.Result as Result"])
                 @?= ["Infector.Core.Report", "Infector.Core.Result"]
@@ -203,15 +212,19 @@ publicModuleTests =
                 @?= ["Infector.Core.Report"]
         , testCase "a module of the project counts wherever the instructions name it, and a name inside the two public libraries doesn't" $
             namedModules
-                ["Infector.Core.Report", "Infector.Ghc.Plugin"]
+                ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Plugin.BuildFingerprint"]
                 ( Text.unlines
                     [ "Import `Infector.Core.Report`, not `Infector.Plugin`."
                     , "ghc -e 'import Infector.Ghc.Plugin'"
                     , "It ships with Infector. See docs/Infector.html and call Infector.Plugin.identity."
                     , "A campaign takes Infector.RunOptions and writes Infector.Core.Report.Report."
+                    , "The splice is Infector.Plugin.BuildFingerprint.buildFingerprint."
                     ]
                 )
-                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Core.Report"]
+                @?= ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector.Core.Report", "Infector.Plugin.BuildFingerprint"]
+        , testCase "a name counts as the longest hidden module that its whole parts spell" $ do
+            namedModules ["Infector.Core", "Infector.Core.Report"] "Import Infector.Core.Report." @?= ["Infector.Core.Report"]
+            namedModules ["Infector.Core.Report"] "Infector.Core.Reporter" @?= []
         ]
   where
     shipped :: (Text -> [Text]) -> FilePath -> IO [Text]
