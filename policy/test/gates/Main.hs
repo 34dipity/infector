@@ -45,7 +45,7 @@ import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, ghc
 import Infector.Policy.Run (runGate)
 import ReleaseAssetsTests (releaseAssetsTests)
 import ReportTests (reportTests)
-import Selection (runSelectedTests)
+import Selection (refusesOwnEmptySelection, runSelectedTests)
 import SelectionTests (selectionTests)
 import StagedPlanTests (stagedPlanTests)
 import SuiteListTests (suiteListTests)
@@ -86,6 +86,7 @@ main =
             , stagedPlanTests
             , reportTests
             , selectionTests
+            , refusesOwnEmptySelection
             , repairTests
             , restrictionRunTests
             ]
