@@ -9,6 +9,7 @@ import CompilerDiagnosticsTests (compilerDiagnosticsTests)
 import Data.Char (isAlphaNum)
 import Data.Foldable (for_)
 import Data.Kind (Type)
+import Data.List (tails)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Maybe (isJust)
@@ -138,9 +139,9 @@ publicModuleTests =
     testGroup
         "public modules"
         [ testCase "the packaged campaign client imports no module of the project outside the two public libraries" $
-            hiddenImports ("policy" </> "fixtures" </> "distribution" </> "campaign-client" </> "Main.hs") >>= (@?= [])
+            hiddenImports pure ("policy" </> "fixtures" </> "distribution" </> "campaign-client" </> "Main.hs") >>= (@?= [])
         , testCase "the instructions that the package ships import no module of the project outside the two public libraries" $
-            hiddenImports ("infector" </> "docs" </> "README.md") >>= (@?= [])
+            hiddenImports markdownSources ("infector" </> "docs" </> "README.md") >>= (@?= [])
         , testCase "an import of a hidden module counts in every form of the import declaration" $
             hiddenModules
                 ( Text.unlines
@@ -161,27 +162,100 @@ publicModuleTests =
         , testCase "a comment after an import declaration names no imported module" $
             hiddenModules (Text.unlines ["import Infector -- replaces Infector.Core.Report", "import Infector.Core.Result -- not Infector.Core.Pipeline"])
                 @?= ["Infector.Core.Result"]
+        , testCase "a comment between the words of an import declaration hides no module" $
+            hiddenModules
+                ( Text.unlines
+                    [ "import {- explanation -} Infector.Core.Report ()"
+                    , "import -- a note"
+                    , "    Infector.Core.Result"
+                    , "import qualified {- one {- nested -} -} Infector.Adapter.Supervisor as Supervisor"
+                    , "import{-# SOURCE #-}Infector.Core.Interruption"
+                    ]
+                )
+                @?= ["Infector.Core.Report", "Infector.Core.Result", "Infector.Adapter.Supervisor", "Infector.Core.Interruption"]
+        , testCase "a comment that holds an import line names no module, and an import after a comment's end counts" $
+            hiddenModules
+                ( Text.unlines
+                    [ "{-"
+                    , "import Infector.Core.Report"
+                    , "-}"
+                    , "{- one"
+                    , "two -} import Infector.Core.Result"
+                    , "opening = \"{-\""
+                    , "import Infector.Core.Pipeline"
+                    ]
+                )
+                @?= ["Infector.Core.Result", "Infector.Core.Pipeline"]
+        , testCase "a comment that the prose of the instructions opens ends with its line, and each fenced block is one source" $
+            concatMap
+                hiddenModules
+                ( markdownSources
+                    ( Text.unlines
+                        [ "A block comment opens with `{-`."
+                        , "```haskell"
+                        , "import Infector.Core.Report"
+                        , "```"
+                        , "```haskell"
+                        , "{-"
+                        , "import Infector.Core.Result"
+                        , "-}"
+                        , "import Infector.Core.Pipeline"
+                        , "```"
+                        ]
+                    )
+                )
+                @?= ["Infector.Core.Report", "Infector.Core.Pipeline"]
         ]
   where
-    hiddenImports :: FilePath -> IO [Text]
-    hiddenImports file = do
+    hiddenImports :: (Text -> [Text]) -> FilePath -> IO [Text]
+    hiddenImports sources file = do
         environment <- locateEnvironment
-        hiddenModules <$> Text.readFile (repositoryRoot environment </> file)
+        concatMap hiddenModules . sources <$> Text.readFile (repositoryRoot environment </> file)
+
+    markdownSources :: Text -> [Text]
+    markdownSources document = case break fence (Text.lines document) of
+        (prose, _ : fenced) | (block, rest) <- break fence fenced -> prose <> (Text.unlines block : markdownSources (Text.unlines (drop 1 rest)))
+        (prose, _) -> prose
+      where
+        fence = Text.isPrefixOf "```" . Text.stripStart
 
     hiddenModules :: Text -> [Text]
-    hiddenModules source = [name | name <- projectImports (Text.words <$> Text.lines source), name `notElem` ["Infector", "Infector.Plugin"]]
+    hiddenModules source =
+        [ name
+        | declaration : following <- tails (Text.lines (withoutComments source))
+        , Just afterKeyword <- [Text.stripPrefix "import" (Text.stripStart declaration)]
+        , not (any (moduleNameCharacter . fst) (Text.uncons afterKeyword))
+        , name <- projectModule (importedModule (Text.unlines (afterKeyword : following)))
+        , name `notElem` ["Infector", "Infector.Plugin"]
+        ]
 
-    projectImports :: [[Text]] -> [Text]
-    projectImports (("import" : declaration) : following) = firstWordAfterModifiers declaration following
-    projectImports (_ : following) = projectImports following
-    projectImports [] = []
+    importedModule :: Text -> Text
+    importedModule text
+        | Just package <- Text.stripPrefix "\"" start = importedModule (Text.drop 1 (Text.dropWhile (`notElem` ['"', '\n']) package))
+        | word `elem` ["safe", "qualified"] = importedModule rest
+        | otherwise = word
+      where
+        start = Text.stripStart text
+        (word, rest) = Text.span moduleNameCharacter start
 
-    firstWordAfterModifiers :: [Text] -> [[Text]] -> [Text]
-    firstWordAfterModifiers (word : declaration) following
-        | word `elem` ["safe", "qualified", "{-#", "SOURCE", "#-}"] || "\"" `Text.isPrefixOf` word = firstWordAfterModifiers declaration following
-        | otherwise = projectModule (Text.takeWhile moduleNameCharacter word) <> projectImports following
-    firstWordAfterModifiers [] (continuation : following) = firstWordAfterModifiers continuation following
-    firstWordAfterModifiers [] [] = []
+    withoutComments :: Text -> Text
+    withoutComments = Text.pack . code . Text.unpack
+      where
+        code, string :: String -> String
+        code ('{' : '-' : rest) = ' ' : block (1 :: Int) rest
+        code ('-' : '-' : rest) = code (dropWhile (/= '\n') rest)
+        code ('"' : rest) = '"' : string rest
+        code (character : rest) = character : code rest
+        code [] = []
+        string ('\\' : character : rest) = '\\' : character : string rest
+        string (character : rest) = character : (if character `elem` ['"', '\n'] then code else string) rest
+        string [] = []
+        block :: Int -> String -> String
+        block 0 rest = code rest
+        block depth ('{' : '-' : rest) = block (depth + 1) rest
+        block depth ('-' : '}' : rest) = block (depth - 1) rest
+        block depth (character : rest) = [character | character == '\n'] <> block depth rest
+        block _ [] = []
 
     moduleNameCharacter :: Char -> Bool
     moduleNameCharacter character = isAlphaNum character || character `elem` ['.', '_', '\'']
