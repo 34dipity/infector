@@ -225,11 +225,11 @@ calculated calculation inputs = case calculation of
     Quantity number -> Right <$> quantity inputs number
     Compare relation left right -> fmap Left (holds relation <$> quantity inputs left <*> quantity inputs right)
 
--- | A calculation with itself, with a change of its relation or of one number, or with another calculation.
+-- | A calculation with itself, with a change of its relation, of its boundary, or of one number, or with another calculation.
 genCalculationPair :: Gen (Calculation, Calculation)
 genCalculationPair = do
     left <- calculation
-    right <- Gen.choice [pure left, changed left, calculation]
+    right <- Gen.frequency [(1, pure left), (2, changed left), (1, calculation)]
     pure (left, right)
   where
     orders :: Gen Relation
@@ -238,7 +238,7 @@ genCalculationPair = do
     calculation = Gen.choice [Quantity <$> genNumber 1, Compare <$> orders <*> genNumber 1 <*> genNumber 1]
     changed term = case term of
         Quantity number -> Quantity <$> rewrittenNumber number
-        Compare relation left right -> Gen.choice [(\other -> Compare other left right) <$> orders, Compare relation left <$> rewrittenNumber right]
+        Compare relation left right -> Gen.choice [(\other -> Compare other left right) <$> orders, pure (Compare (fromMaybe relation (otherBoundary relation)) left right), Compare relation left <$> rewrittenNumber right]
 
 -- | A condition of the guard path notation over the numbers of the scalar notation.
 type Predicate :: Type

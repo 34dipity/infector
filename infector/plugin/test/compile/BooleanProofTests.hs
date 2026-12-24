@@ -53,7 +53,15 @@ numericDecisions =
     , addressReferenceTest
     , relationReferenceTest
     , testProperty "certifies no two guard paths that the reference evaluator separates" pathDecision
+    , classifierReferenceTest
     ]
+
+-- | The classifiers of the properties on notations whose class a reader sees.
+classifierReferenceTest :: TestTree
+classifierReferenceTest = testCase "classes two notations by their boundaries and a notation by its literals" $ do
+    [boundariesApart "#<x[1]" after | after <- ["#lx[1]", "#<x[1]", "#>x[1]", "#lx[2]"]] @?= [True, False, False, False]
+    [boundariesApart "%?g01?<01uuu" after | after <- ["%?>01?l01uuu", "%?g01?=01uuu"]] @?= [True, False]
+    map literalsOf ["#<+x[-2][10]", "%Cc01uuu"] @?= [[-2, 10], []]
 
 -- | Each relation of a guard path beside the condition that defines it through other relations.
 relationReferenceTest :: TestTree
@@ -80,7 +88,7 @@ pathDecision = withTests 400 . property $ do
         marked = agreeOn [-3 .. 3] [0 .. 2] (fmap snd . destination left) (fmap snd . destination right)
         edged = or (zipWith boundariesApart terms (drop 1 terms))
         certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
-    cover 10 "paths that the checker certifies" certified
+    cover 10 "different paths that the checker certifies" (certified && left /= right)
     cover 5 "paths over one pair of slots that the evaluator separates" (single && not equated)
     cover 3 "paths that differ in boundaries alone, which the evaluator separates" (inside && not equated && edged)
     cover 3 "paths that differ in boundaries alone, which the evaluator equates" (equated && edged)
@@ -132,15 +140,18 @@ integerDecision = withTests 400 . property $ do
     let terms = map integerNotation [left, right]
         reach = literalBound * toInteger (sum (map tokens terms))
         equated = all ((<= 64) . tokens) terms && agreeOn [negate reach .. reach] [0] (calculated left) (calculated right)
-        decided = case (left, right) of
+        numbers = case (left, right) of
             (Quantity _, Quantity _) -> True
+            _ -> False
+        compared = case (left, right) of
             (Compare _ a b, Compare _ c d) -> (a, b) == (c, d)
             _ -> False
         certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
-    cover 10 "calculations that the checker certifies" certified
-    cover 5 "comparisons of the same operands that the evaluator separates" (decided && not equated && left /= right)
+    cover 10 "different calculations that the checker certifies" (certified && left /= right)
+    cover 5 "comparisons of the same operands that the evaluator separates" (compared && not equated)
+    cover 2 "comparisons that differ in the boundary alone, which the evaluator equates" (equated && or (zipWith boundariesApart terms (drop 1 terms)))
     cover 40 "calculations with a negative literal" (any (any (< 0) . literalsOf) terms)
-    when (certified || decided) (certified === equated)
+    when (certified || numbers || compared) (certified === equated)
 
 -- | The evaluator of numbers on two pairs: a law that keeps the form and the order of the demands, and a swap of operands that changes which failure comes first.
 scalarReferenceTest :: TestTree
