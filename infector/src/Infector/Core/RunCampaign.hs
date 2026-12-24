@@ -195,9 +195,13 @@ It ends with the signal, the counts of the statuses, and the number of mutants t
 The program resolves relative report paths from the project root.
 It asks for the canonical path of each report destination before any other step of the campaign.
 A destination whose directory doesn't exist thus ends the run before the workspace, the plugin, and Cabal.
-It first makes the build directory when a destination lies directly in it, so the campaign's own directory never counts as missing.
-A run that another destination then ends leaves that directory empty.
+It asks first for each destination that 'inBuildDirectory' places outside the build directory, so a run that such a destination ends makes nothing.
+It then makes the build directory when a destination lies directly in it, and asks for those destinations.
+That choice goes by the spelling of a destination, and it resolves no @..@ and no symbolic link.
+A destination that reaches the build directory by another spelling thus needs that directory to exist.
+A run that ends after that step and before the campaign writes the ignore file leaves the build directory empty.
 When both formats resolve to the same output file, it reports a usage error before running Cabal.
+That usage error leaves the build directory empty as well when the file lies directly in it.
 A campaign failure at any step ends the program with that failure.
 The program writes to every target, also after a write that failed, so each target that can take the report gets it.
 A target that the interpreter couldn't write then ends a completed campaign with the failure of an unwritable file.
@@ -230,9 +234,11 @@ runWithOptions settings wrapper separator options = do
         native = [path | JsonReport path <- outputs]
         stryker = [path | StrykerReport path <- outputs]
         destinations = fmap Set.fromList . traverse (\path -> request (ResolveReportDestination path id))
+        ofBothFormats kept = (,) <$> destinations (filter kept native) <*> destinations (filter kept stryker)
+    elsewhere <- ofBothFormats (not . inBuildDirectory root)
     when (any (inBuildDirectory root) (native <> stryker)) (request (MakeDirectories [buildDirectory root] ()))
-    conflict <- Set.lookupMin <$> (Set.intersection <$> destinations native <*> destinations stryker)
-    case conflict of
+    inBuild <- ofBothFormats (inBuildDirectory root)
+    case Set.lookupMin (uncurry Set.intersection (elsewhere <> inBuild)) of
         Just path -> pure (UsageFailed (ConflictingReportDestination path), Map.empty)
         Nothing -> do
             result <- campaignProgram (campaign settings root outputs wrapper separator options)
