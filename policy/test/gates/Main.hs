@@ -142,7 +142,8 @@ publicModuleTests =
             shipped hiddenModules ("policy" </> "fixtures" </> "distribution" </> "campaign-client" </> "Main.hs") >>= (@?= [])
         , testCase "the instructions that the package ships name no module of the project outside the two public libraries" $ do
             hidden <- packagedModules
-            shipped (namedModules hidden) ("infector" </> "docs" </> "README.md") >>= (@?= [])
+            named <- traverse (shipped (namedModules hidden)) ["infector" </> "README.md", "infector" </> "docs" </> "README.md"]
+            concat named @?= []
         , testCase "the package descriptions list the hidden modules and neither public module" $ do
             hidden <- packagedModules
             filter (`elem` hidden) ["Infector.Core.Report", "Infector.Ghc.Plugin", "Infector", "Infector.Plugin"] @?= ["Infector.Core.Report", "Infector.Ghc.Plugin"]
