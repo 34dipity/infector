@@ -122,6 +122,8 @@ Every child leads a process group of its own, and cabal a session of its own, as
 Five helper commands answer other requests: `cabal path`, each `git` command, the build of the bundled plugin, `ghc --info`, and `ghc-pkg describe`.
 The interpreter reads a helper's standard output through a pipe and decodes it as UTF-8 under any locale, where a byte that isn't UTF-8 becomes a lone surrogate.
 A second pipe takes the helper's standard error, and the interpreter keeps the last bytes of it.
+After a failed helper's end, the interpreter reads what that pipe still holds until a read gives nothing.
+A process outside the helper's group can keep the pipe filled, so those reads also stop a second on the supervisor's clock after their start.
 When a helper ends with a status other than 0, `relayedError` cuts those bytes to the last 4096.
 That end starts where a line starts, since the cut drops the rest of a line that it falls in.
 Where the last line alone is longer than 4096 bytes, the end starts inside that line, at a character of UTF-8.
