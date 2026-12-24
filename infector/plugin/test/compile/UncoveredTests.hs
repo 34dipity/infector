@@ -5,31 +5,80 @@ A plus sign in such a form appears nowhere in the manifest, neither as a mutant 
 -}
 module UncoveredTests (uncoveredTests) where
 
+import Control.Monad (filterM)
 import Data.Foldable (for_)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Harness.Session (Harness, Optimisation (O0))
 import Harness.Workspace (withWorkspace)
 import PluginSessions (assertOnlyManifests)
-import SwitchBuilds (activeEnvironment, buildInstrumented, moduleManifest, printing, runProgram)
+import SwitchBuilds (activeEnvironment, buildInstrumented, moduleManifest, printing, runProgram, siteId)
 import SwitchPrograms (
-    Program (programBaseline),
-    Site (siteOccurrence, siteVariant),
+    Occurrence,
+    Program (Program, programBaseline, programDirectory, programModules),
+    Site (Site, siteOccurrence, siteVariant),
     Variant (PlusToMinus),
     activeLines,
     methodGuardRefusal,
     methodSites,
     mutantIdFor,
     mutantRecord,
+    operatorAt,
     uncovered,
     uncoveredGuardRefusals,
     uncoveredModuleSites,
     uncoveredPluses,
     uncoveredSite,
  )
+import System.Directory (doesFileExist)
+import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
 
 uncoveredTests :: Harness -> TestTree
-uncoveredTests harness = testGroup "uncovered forms" (manifestTest harness : [behaviourTest harness optimisation | optimisation <- [minBound .. maxBound]])
+uncoveredTests harness = testGroup "uncovered forms" (manifestTest harness : passedOverTest harness : [behaviourTest harness optimisation | optimisation <- [minBound .. maxBound]])
+
+{- | The manifest lists the two plus signs of the @rec@ statement as mutants, and it lists nothing for an unboxed sum, an implicit parameter binding, or an @mdo@ block.
+A run with the id that a plus sign in one of those three forms would have as a mutant prints the baseline, and each mutant of the @rec@ statement changes its line.
+-}
+passedOverTest :: Harness -> TestTree
+passedOverTest harness =
+    testCase "lists the plus signs of a rec statement and nothing for an unboxed sum, an implicit parameter binding, or an mdo block" . withWorkspace $ \workspace -> do
+        present <- filterM (doesFileExist . (programDirectory passedOver </>)) (programModules passedOver)
+        present @?= programModules passedOver
+        (result, session) <- buildInstrumented harness workspace O0 passedOver ["Main.hs"]
+        mutants <- traverse mutantRecord recursiveSites
+        expected <- moduleManifest workspace session passedOver "Main" "Main.hs" mutants []
+        assertOnlyManifests workspace result [("Main", expected)]
+        plain <- runProgram workspace []
+        plain @?= printing (programBaseline passedOver)
+        for_ passedOverPluses $ \(form, occurrence) -> do
+            mutant <- mutantIdFor PlusToMinus occurrence
+            run <- runProgram workspace (activeEnvironment mutant)
+            assertEqual ("the run with the id of the plus sign in " <> form) (printing (programBaseline passedOver)) run
+        for_ recursiveSites $ \site -> do
+            mutant <- siteId site
+            run <- runProgram workspace (activeEnvironment mutant)
+            run @?= printing (activeLines passedOver site)
+
+-- | A program with a plus sign in an unboxed sum, in an implicit parameter binding, and in an @mdo@ block, and with two in a @rec@ statement of a @do@ block.
+passedOver :: Program
+passedOver = Program "fixtures/switch/passed-over" ["Main.hs"] ["unboxed sum: 2", "implicit parameter: 2", "rec statement: Just 4", "mdo block: Just 4"]
+
+-- | The plus signs of the @rec@ statement, which the traversal reaches through GHC's expansion of the @do@ block.
+recursiveSites :: [Site]
+recursiveSites =
+    [ Site "the local binding of the rec statement" PlusToMinus (operatorAt "Main.hs" PlusToMinus 17 19) ("recursive" :| ["b"]) [(2, "rec statement: Just 0")]
+    , Site "the bound expression of the rec statement" PlusToMinus (operatorAt "Main.hs" PlusToMinus 18 22) ("recursive" :| []) [(2, "rec statement: Just 2")]
+    ]
+
+-- | The plus signs of 'passedOver' in forms that the traversal passes over, each with the name of its form.
+passedOverPluses :: [(String, Occurrence)]
+passedOverPluses =
+    [ ("an unboxed sum", operatorAt "Main.hs" PlusToMinus 8 22)
+    , ("an implicit parameter binding", operatorAt "Main.hs" PlusToMinus 13 28)
+    , ("the bound expression of an mdo block", operatorAt "Main.hs" PlusToMinus 23 18)
+    , ("the local binding of an mdo block", operatorAt "Main.hs" PlusToMinus 24 15)
+    ]
 
 -- | The files of the program that every session of these tests makes mutable.
 mutableFiles :: [FilePath]
