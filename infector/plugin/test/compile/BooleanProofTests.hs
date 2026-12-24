@@ -2,7 +2,7 @@
 
 module BooleanProofTests (booleanProofTests) where
 
-import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered), Predicate (Relate), Relation (AtMost, Less), Term (And, Input, Not, Or), agree, agreeOn, calculated, destination, genCalculationPair, genNumberPair, genPair, integerNotation, literalBound, notation, pathNotation, quantity, scalarNotation, tokens)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, notation, pathNotation, quantity, scalarNotation, tokens)
 import Control.Monad (forM, when)
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
@@ -50,7 +50,34 @@ numericDecisions =
     , integerReferenceTest
     , testProperty "certifies no two integer terms that the reference evaluator separates" integerDecision
     , pathReferenceTest
+    , relationReferenceTest
+    , testProperty "certifies no two guard paths that the reference evaluator separates" pathDecision
     ]
+
+-- | Each relation of a guard path beside the condition that defines it through other relations.
+relationReferenceTest :: TestTree
+relationReferenceTest = testCase "equates each relation of a guard path with its definition through the others" $ do
+    let relate relation = Relate relation (Slot 0) (Slot 1)
+        definitions = [Complement (relate AtLeast), OneOf (relate Less) (relate Equal), Complement (relate AtMost), OneOf (relate Greater) (relate Equal), Both (relate AtMost) (relate AtLeast), OneOf (relate Less) (relate Greater)]
+        relations = map (pathNotation . Tested . relate) [minBound .. maxBound]
+        defined = map (pathNotation . Tested) definitions
+    relations @?= ["%P<01", "%Pl01", "%P>01", "%Pg01", "%P=01", "%P/01"]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | before <- relations, after <- defined] @?= [row == column | row <- [0 :: Int .. 5], column <- [0 .. 5]]
+
+{- | The checker on the guard path notation and the reference evaluator, which gives each slot a failure and the integers from -3 to 3.
+The checker certifies no two paths that the evaluator separates.
+It decides two paths whose conditions all relate the first slot to the second as the evaluator does, since those slots take every order.
+-}
+pathDecision :: Property
+pathDecision = withTests 400 . property $ do
+    single <- forAll Gen.bool
+    (left, right) <- forAll (Gen.resize 10 (genPathPair single))
+    let terms = map pathNotation [left, right]
+        equated = all ((<= 64) . tokens) terms && agreeOn [-3 .. 3] [0 .. 2] (destination left) (destination right)
+        certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
+    cover 10 "paths that the checker certifies" certified
+    cover 5 "paths over one pair of slots that the evaluator separates" (single && not equated)
+    when (certified || single) (certified === equated)
 
 -- | A change of a boundary below the branch of an order that decides it, and the same change at the root.
 pathReferenceTest :: TestTree

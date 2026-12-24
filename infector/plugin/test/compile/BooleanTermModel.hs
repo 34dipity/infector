@@ -3,7 +3,7 @@
 {- | A model of the terms of the proof notations: their generators and their reference evaluators.
 No evaluator shares code with the extracted kernel or with the modules that map GHC syntax to terms.
 -}
-module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, quantity, agreeOn, genNumberPair, literalBound, Relation (..), Calculation (..), integerNotation, calculated, genCalculationPair, Predicate (..), Path (..), pathNotation, destination) where
+module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, quantity, agreeOn, genNumberPair, literalBound, Relation (..), Calculation (..), integerNotation, calculated, genCalculationPair, Predicate (..), Path (..), pathNotation, destination, genPathPair) where
 
 import Control.Monad (join)
 import Data.Bifunctor (first)
@@ -280,3 +280,46 @@ destination path inputs = case path of
   where
     below :: Int -> Path -> Either Int ([Int], String)
     below index inner = first (index :) <$> destination inner inputs
+
+{- | A path with itself, with a change of one condition, or with another path.
+Every condition relates the first slot to the second when the flag holds, and two small numbers over three slots otherwise.
+-}
+genPathPair :: Bool -> Gen (Path, Path)
+genPathPair single = do
+    left <- path
+    right <- Gen.choice [pure left, changedPath left, path]
+    pure (left, right)
+  where
+    operands :: Gen (Number, Number)
+    operands = if single then pure (Slot 0, Slot 1) else (,) <$> Gen.resize 3 (genNumber 3) <*> Gen.resize 3 (genNumber 3)
+    relation, predicate :: Gen Predicate
+    relation = (\kind (left, right) -> Relate kind left right) <$> Gen.enumBounded <*> operands
+    predicate = Gen.recursive Gen.choice [Truth <$> Gen.bool, relation, relation] [Gen.subterm predicate Complement, Gen.subterm2 predicate predicate Both, Gen.subterm2 predicate predicate OneOf]
+    path :: Gen Path
+    path =
+        Gen.recursive
+            Gen.choice
+            [pure Kept, pure Changed, Tested <$> predicate]
+            [ Gen.subtermM2 path path (\yes no -> (\test -> Branch test yes no) <$> predicate)
+            , Gen.subtermM3 path path path (\lower equal upper -> (\(left, right) -> Ordered left right lower equal upper) <$> operands)
+            ]
+
+-- | The path with one of its conditions changed, or with its end changed when it holds no condition.
+changedPath :: Path -> Gen Path
+changedPath path = case path of
+    Kept -> pure Changed
+    Changed -> pure Kept
+    Tested predicate -> Tested <$> changedPredicate predicate
+    Branch test yes no -> Gen.choice [(\other -> Branch other yes no) <$> changedPredicate test, (\other -> Branch test other no) <$> changedPath yes, Branch test yes <$> changedPath no]
+    Ordered left right lower equal upper -> Gen.choice [(\other -> Ordered left right other equal upper) <$> changedPath lower, Ordered left right lower equal <$> changedPath upper]
+
+-- | The condition with one law or one change applied at its root or below it.
+changedPredicate :: Predicate -> Gen Predicate
+changedPredicate predicate = Gen.choice (below <> [pure (Complement (Complement predicate)), pure (Both predicate predicate)])
+  where
+    below = case predicate of
+        Truth value -> [pure (Truth (not value))]
+        Relate _ left right -> [(\other -> Relate other left right) <$> Gen.enumBounded, Truth <$> Gen.bool]
+        Complement inner -> [Complement <$> changedPredicate inner]
+        Both left right -> [pure (OneOf left right), Both left <$> changedPredicate right]
+        OneOf left right -> [pure (Both left right), (`OneOf` right) <$> changedPredicate left]
