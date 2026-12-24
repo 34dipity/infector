@@ -3,7 +3,7 @@
 {- | A model of the terms of the proof notations: their generators and their reference evaluators.
 No evaluator shares code with the extracted kernel or with the modules that map GHC syntax to terms.
 -}
-module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, literalsOf, quantity, agreeOn, genNumberPair, literalBound, Relation (..), boundariesApart, Calculation (..), integerNotation, calculated, genCalculationPair, Predicate (..), Path (..), pathNotation, destination, genPathPair) where
+module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, literalsOf, quantity, agreeOn, genNumberPair, literalBound, Relation (..), otherDirection, boundariesApart, Calculation (..), integerNotation, calculated, genCalculationPair, Predicate (..), Path (..), pathNotation, destination, genPathPair) where
 
 import Control.Monad (join)
 import Data.Bifunctor (first)
@@ -190,6 +190,12 @@ relationSymbol relation = case relation of
 otherBoundary :: Relation -> Maybe Relation
 otherBoundary relation = lookup relation [(Less, AtMost), (AtMost, Less), (Greater, AtLeast), (AtLeast, Greater)]
 
+-- | The relations of order in the other direction, and none for a relation of equality.
+otherDirection :: Relation -> [Relation]
+otherDirection relation = concat [upper | relation `elem` lower] <> concat [lower | relation `elem` upper]
+  where
+    (lower, upper) = ([Less, AtMost], [Greater, AtLeast])
+
 -- | Whether the two notations differ, and in nothing but the boundaries of their relations of order.
 boundariesApart :: String -> String -> Bool
 boundariesApart before after = before /= after && map strict before == map strict after
@@ -225,20 +231,26 @@ calculated calculation inputs = case calculation of
     Quantity number -> Right <$> quantity inputs number
     Compare relation left right -> fmap Left (holds relation <$> quantity inputs left <*> quantity inputs right)
 
--- | A calculation with itself, with a change of its relation, of its boundary, or of one number, or with another calculation.
+{- | A calculation with itself, with one change, or with another calculation.
+A change gives a comparison a relation of the other direction, its other boundary, or another right operand.
+Four calculations in ten compare a number with itself, with its sum with 0, or with its sum with -1.
+The first two have a difference of zero, where the strict relations of both directions agree, and the third has a difference that no argument makes zero, where both boundaries agree.
+-}
 genCalculationPair :: Gen (Calculation, Calculation)
 genCalculationPair = do
     left <- calculation
-    right <- Gen.frequency [(1, pure left), (2, changed left), (1, calculation)]
+    right <- Gen.frequency [(1, pure left), (5, changed left), (1, calculation)]
     pure (left, right)
   where
     orders :: Gen Relation
     orders = Gen.element [Less, AtMost, Greater, AtLeast]
     calculation :: Gen Calculation
-    calculation = Gen.choice [Quantity <$> genNumber 1, Compare <$> orders <*> genNumber 1 <*> genNumber 1]
+    calculation = Gen.frequency [(3, Quantity <$> genNumber 1), (3, Compare <$> orders <*> genNumber 1 <*> genNumber 1), (4, beside)]
+    beside :: Gen Calculation
+    beside = genNumber 1 >>= \number -> Compare <$> orders <*> pure number <*> Gen.element [number, Plus number (Literal 0), Plus number (Literal (-1))]
     changed term = case term of
         Quantity number -> Quantity <$> rewrittenNumber number
-        Compare relation left right -> Gen.choice [(\other -> Compare other left right) <$> orders, pure (Compare (fromMaybe relation (otherBoundary relation)) left right), Compare relation left <$> rewrittenNumber right]
+        Compare relation left right -> Gen.frequency [(2, (\other -> Compare other left right) <$> Gen.element (otherDirection relation)), (2, pure (Compare (fromMaybe relation (otherBoundary relation)) left right)), (1, Compare relation left <$> rewrittenNumber right)]
 
 -- | A condition of the guard path notation over the numbers of the scalar notation.
 type Predicate :: Type

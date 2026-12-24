@@ -2,7 +2,7 @@
 
 module BooleanProofTests (booleanProofTests) where
 
-import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, boundariesApart, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, literalsOf, notation, pathNotation, quantity, scalarNotation, tokens)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, boundariesApart, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, literalsOf, notation, otherDirection, pathNotation, quantity, scalarNotation, tokens)
 import Control.Monad (forM, when)
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
@@ -48,6 +48,7 @@ numericDecisions =
     [ scalarReferenceTest
     , testProperty "certifies two scalar terms exactly when the reference evaluator equates them" scalarDecision
     , integerReferenceTest
+    , directionReferenceTest
     , testProperty "certifies no two integer terms that the reference evaluator separates" integerDecision
     , pathReferenceTest
     , addressReferenceTest
@@ -130,9 +131,24 @@ integerReferenceTest = testCase "equates a strict integer comparison with its in
     [agreeOn [-2 .. 2] [0] (calculated before) (calculated after) | (before, after) <- pairs] @?= [True, False, False]
     [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False, False]
 
+{- | Comparisons of opposite directions over operands of equal value, which have the same result at every argument when both are strict or both inclusive.
+A strict one differs from an inclusive one at every argument, so each row fails for a checker that reads the strict relation of one direction as its inclusive one.
+-}
+directionReferenceTest :: TestTree
+directionReferenceTest = testCase "equates integer comparisons of opposite directions over equal operands when both are strict or both inclusive" $ do
+    let operands = [(Slot 0, Slot 0), (Plus (Slot 0) (Literal 1), Plus (Literal 1) (Slot 0))]
+        pairs = [(Compare lower left right, Compare upper left right) | (left, right) <- operands, lower <- [Less, AtMost], upper <- [Greater, AtLeast]]
+        notations = [(integerNotation before, integerNotation after) | (before, after) <- pairs]
+        expected = concat (replicate 2 [True, False, False, True])
+    take 5 notations @?= [("#<xx", "#>xx"), ("#<xx", "#gxx"), ("#lxx", "#>xx"), ("#lxx", "#gxx"), ("#<+x[1]+[1]x", "#>+x[1]+[1]x")]
+    [agreeOn [-2 .. 2] [0] (calculated before) (calculated after) | (before, after) <- pairs] @?= expected
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= expected
+
 {- | The checker on the integer notation and the reference evaluator.
 The evaluator gives the argument a failure and every integer up to the sum of the literals, beyond which no comparison of two linear terms changes.
 The checker decides two numbers, and two comparisons of the same operands, exactly as the evaluator does.
+Two comparisons of opposite directions over operands of equal value show a checker that takes the strict relation of one direction for its inclusive one.
+The generator gives such a pair in about 9 cases of 100, and in about 7 a pair with the same results that differs in the boundary alone.
 -}
 integerDecision :: Property
 integerDecision = withTests 400 . property $ do
@@ -146,9 +162,13 @@ integerDecision = withTests 400 . property $ do
         compared = case (left, right) of
             (Compare _ a b, Compare _ c d) -> (a, b) == (c, d)
             _ -> False
+        opposed = case (left, right) of
+            (Compare one a b, Compare other _ _) -> compared && other `elem` otherDirection one && agreeOn [0, 1] [0] (`quantity` a) (`quantity` b)
+            _ -> False
         certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
     cover 10 "different calculations that the checker certifies" (certified && left /= right)
     cover 5 "comparisons of the same operands that the evaluator separates" (compared && not equated)
+    cover 3 "comparisons of opposite directions over operands of equal value" opposed
     cover 2 "comparisons that differ in the boundary alone, which the evaluator equates" (equated && or (zipWith boundariesApart terms (drop 1 terms)))
     cover 40 "calculations with a negative literal" (any (any (< 0) . literalsOf) terms)
     when (certified || numbers || compared) (certified === equated)
