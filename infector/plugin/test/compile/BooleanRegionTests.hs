@@ -68,6 +68,12 @@ booleanRegionTests harness =
             map canonical ["%?<2[12]uu", "~+2-1[12]"] @?= ["%?<0[BC]uu", "~+0-1[BC]"]
         , testCase "gives the notation of a whole function as its first reading" $
             concatMap (take 1 . readings) [Calculating (Quantity (Slot 0)), Scaling (Plus (Slot 1) (Literal 0)), Walking (Tested (Truth True)), Calculating (Compare Greater (Slot 0) (Literal 2)), Walking (Branch (Truth False) (Tested (Relate AtLeast (Slot 1) (Slot 2))) (Tested (Relate Less (Slot 0) (Slot 1))))] @?= ["#x", "~+1[0]", "%Pt", "#>x[2]", "%?fPg12P<01"]
+        , testCase "runs both mutants of a pair proof to the same lines, which the original doesn't print" $ do
+            let functions = [Walking (Branch (Relate Less (Slot 0) (Slot 1)) Kept Kept)]
+            (manifest, _, paired) <- certifiedRuns harness O1 (`writtenFunctions` functions)
+            map snd (proofMembers "peer-replacement" manifest) @?= ["%?g01uu"]
+            map (uncurry (==)) paired @?= [True]
+            map ((== printing (functionLines functions)) . fst) paired @?= [False]
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
 
@@ -83,9 +89,10 @@ projection harness = withTests 8 . withShrinks 0 . property $ do
     generated <- forAll (Gen.list (Range.linear 1 3) (Gen.choice [repeating, Gen.resize 24 (snd <$> genPair 3)]))
     optimisation <- forAll Gen.enumBounded
     let terms = generated <> [And (Input 0) (Input 0)]
-    (manifest, runs) <- evalIO (certifiedRuns harness optimisation (`written` terms))
+    (manifest, runs, paired) <- evalIO (certifiedRuns harness optimisation (`written` terms))
     let inputs = proofMembers "original" manifest
     annotateShow inputs
+    for_ paired (uncurry (===))
     cover 50 "more certified mutants than the one of the last function" (length (nub (map fst inputs)) > 1)
     assert (not (null inputs))
     for_ [original | (_, original) <- inputs, not (any (`Text.isPrefixOf` original) ["%", "~", "@", "#"])] $ \original ->
@@ -101,14 +108,24 @@ projection harness = withTests 8 . withShrinks 0 . property $ do
             If test yes no -> concatMap subterms [test, yes, no]
             _ -> []
 
--- | Builds the program that the action writes with the plugin, and gives the manifest with the run of each mutant that has a proof input with an original term.
-certifiedRuns :: Harness -> Optimisation -> (Workspace -> IO Program) -> IO (ByteString, [(ExitCode, String, String)])
+{- | Builds the program that the action writes with the plugin, and gives the manifest with two lists of runs.
+The first list holds the run of each mutant that has a proof input with an original term.
+The second holds the runs of both mutants of each pair proof, which claims that the two agree with each other.
+-}
+certifiedRuns :: Harness -> Optimisation -> (Workspace -> IO Program) -> IO (ByteString, [Run], [(Run, Run)])
 certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
     program <- write workspace
     (result, _) <- buildInstrumented harness workspace optimisation program ["Main.hs"]
     manifest <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Main"
-    runs <- traverse (runProgram workspace . activeEnvironment . Text.unpack) (nub (map fst (proofMembers "original" manifest)))
-    pure (manifest, runs)
+    let run :: Text -> IO Run
+        run = runProgram workspace . activeEnvironment . Text.unpack
+    runs <- traverse run (nub (map fst (proofMembers "original" manifest)))
+    paired <- traverse (\(mutant, peer) -> (,) <$> run mutant <*> run peer) (proofMembers "peer" manifest)
+    pure (manifest, runs, paired)
+
+-- | What a run of a program gives: its exit code, its output, and its errors.
+type Run :: Type
+type Run = (ExitCode, String, String)
 
 {- | The plugin's proof inputs for a generated program over the integers, whose last three functions always have a certified mutant.
 Up to two functions before them come from the generator of free functions, at every size of the property.
@@ -116,6 +133,7 @@ The manifest holds the notation of each of those three functions.
 The replacement of one input in the guard path notation holds a changed end, since a mutant of the sum at an end that no argument reaches keeps every result.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
 The run with each certified mutant prints the lines that the reference evaluators give for the original functions.
+The runs of both mutants of each pair proof print the same lines.
 -}
 numericProjection :: Harness -> Property
 numericProjection harness = withTests 8 . withShrinks 0 . property $ do
@@ -123,10 +141,12 @@ numericProjection harness = withTests 8 . withShrinks 0 . property $ do
     decided <- forAll genDecided
     optimisation <- forAll Gen.enumBounded
     let functions = free <> decided
-    (manifest, runs) <- evalIO (certifiedRuns harness optimisation (`writtenFunctions` functions))
+    (manifest, runs, paired) <- evalIO (certifiedRuns harness optimisation (`writtenFunctions` functions))
     let inputs = proofMembers "original" manifest
         originals = map (canonical . Text.unpack . snd) inputs
     annotateShow inputs
+    cover 75 "programs with a pair proof" (not (null paired))
+    for_ paired (uncurry (===))
     assert (or [Text.any (== 'v') replacement | (_, replacement) <- proofMembers "replacement" manifest, "%" `Text.isPrefixOf` replacement])
     cover 50 "programs with a free function" (not (null free))
     cover 25 "programs with a free comparison" (or [True | Calculating Compare{} <- free])
