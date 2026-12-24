@@ -2,7 +2,7 @@
 
 module BooleanProofTests (booleanProofTests) where
 
-import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Relation (AtMost, Less), Term (And, Input, Not, Or), agree, agreeOn, calculated, genCalculationPair, genNumberPair, genPair, integerNotation, literalBound, notation, quantity, scalarNotation, tokens)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered), Predicate (Relate), Relation (AtMost, Less), Term (And, Input, Not, Or), agree, agreeOn, calculated, destination, genCalculationPair, genNumberPair, genPair, integerNotation, literalBound, notation, pathNotation, quantity, scalarNotation, tokens)
 import Control.Monad (forM, when)
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
@@ -49,7 +49,19 @@ numericDecisions =
     , testProperty "certifies two scalar terms exactly when the reference evaluator equates them" scalarDecision
     , integerReferenceTest
     , testProperty "certifies no two integer terms that the reference evaluator separates" integerDecision
+    , pathReferenceTest
     ]
+
+-- | A change of a boundary below the branch of an order that decides it, and the same change at the root.
+pathReferenceTest :: TestTree
+pathReferenceTest = testCase "equates a boundary of a guard path under the order that decides it and separates it at the root" $ do
+    let relate relation = Branch (Relate relation (Slot 0) (Slot 1)) Kept Changed
+        under inner = Ordered (Slot 0) (Slot 1) inner Kept Kept
+        pairs = [(under (relate AtMost), under (relate Less)), (relate AtMost, relate Less)]
+        notations = [(pathNotation before, pathNotation after) | (before, after) <- pairs]
+    notations @?= [("%Cc01?l01uvuu", "%Cc01?<01uvuu"), ("%?l01uv", "%?<01uv")]
+    [agreeOn [0, 1] [0, 1] (destination before) (destination after) | (before, after) <- pairs] @?= [True, False]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False]
 
 -- | A change of the boundary of a comparison, which moves the result only where an argument makes both sides equal.
 integerReferenceTest :: TestTree

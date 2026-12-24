@@ -3,9 +3,10 @@
 {- | A model of the terms of the proof notations: their generators and their reference evaluators.
 No evaluator shares code with the extracted kernel or with the modules that map GHC syntax to terms.
 -}
-module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, quantity, agreeOn, genNumberPair, literalBound, Relation (..), Calculation (..), integerNotation, calculated, genCalculationPair) where
+module BooleanTermModel (Term (..), Outcome (..), notation, slotsOf, outcome, agree, genTerm, genPair, Number (..), scalarNotation, tokens, quantity, agreeOn, genNumberPair, literalBound, Relation (..), Calculation (..), integerNotation, calculated, genCalculationPair, Predicate (..), Path (..), pathNotation, destination) where
 
 import Control.Monad (join)
+import Data.Bifunctor (first)
 import Data.Kind (Type)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
@@ -221,3 +222,61 @@ genCalculationPair = do
     changed term = case term of
         Quantity number -> Quantity <$> rewrittenNumber number
         Compare relation left right -> Gen.choice [(\other -> Compare other left right) <$> orders, Compare relation left <$> rewrittenNumber right]
+
+-- | A condition of the guard path notation over the numbers of the scalar notation.
+type Predicate :: Type
+data Predicate = Truth Bool | Relate Relation Number Number | Complement Predicate | Both Predicate Predicate | OneOf Predicate Predicate
+    deriving stock (Eq, Show)
+
+{- | A term of the guard path notation.
+A path ends at an expression that the notation leaves closed, kept or changed, or at the result of a condition.
+-}
+type Path :: Type
+data Path = Kept | Changed | Tested Predicate | Branch Predicate Path Path | Ordered Number Number Path Path Path
+    deriving stock (Eq, Show)
+
+-- | The condition in the notation of the guard paths.
+predicateNotation :: Predicate -> String
+predicateNotation predicate = case predicate of
+    Truth value -> if value then "t" else "f"
+    Relate relation left right -> relationSymbol relation : concatMap (numberNotation show) [left, right]
+    Complement inner -> '!' : predicateNotation inner
+    Both left right -> '&' : concatMap predicateNotation [left, right]
+    OneOf left right -> '|' : concatMap predicateNotation [left, right]
+
+-- | The path in the guard path notation with its prefix.
+pathNotation :: Path -> String
+pathNotation = ('%' :) . walk
+  where
+    walk :: Path -> String
+    walk path = case path of
+        Kept -> "u"
+        Changed -> "v"
+        Tested predicate -> 'P' : predicateNotation predicate
+        Branch test yes no -> '?' : predicateNotation test <> concatMap walk [yes, no]
+        Ordered left right lower equal upper -> "Cc" <> concatMap (numberNotation show) [left, right] <> concatMap walk [lower, equal, upper]
+
+-- | Whether the condition holds, read from the left and no further than the result needs.
+truth :: (Int -> Maybe Integer) -> Predicate -> Either Int Bool
+truth inputs predicate = case predicate of
+    Truth value -> Right value
+    Relate relation left right -> holds relation <$> quantity inputs left <*> quantity inputs right
+    Complement inner -> not <$> truth inputs inner
+    Both left right -> truth inputs left >>= \value -> if value then truth inputs right else Right False
+    OneOf left right -> truth inputs left >>= \value -> if value then Right True else truth inputs right
+
+{- | Where the path ends: the branches that the walk takes and the mark of its end.
+A closed expression gives its mark, and a condition at the end gives its result.
+-}
+destination :: Path -> (Int -> Maybe Integer) -> Either Int ([Int], String)
+destination path inputs = case path of
+    Kept -> Right ([], "u")
+    Changed -> Right ([], "v")
+    Tested predicate -> (,) [] . show <$> truth inputs predicate
+    Branch test yes no -> truth inputs test >>= \value -> if value then below 0 yes else below 1 no
+    Ordered left right lower equal upper -> do
+        order <- compare <$> quantity inputs left <*> quantity inputs right
+        below (fromEnum order) ([lower, equal, upper] !! fromEnum order)
+  where
+    below :: Int -> Path -> Either Int ([Int], String)
+    below index inner = first (index :) <$> destination inner inputs
