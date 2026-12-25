@@ -1956,6 +1956,7 @@ The developer command `repository-gates` and the policy test suites run those sa
 `repository-gates` accepts the commands `check`, `check-packages`, `staged`, `format`, `commit-message`, `test`, `e2e`, and `advisories`.
 `check` runs every gate over its default targets.
 Together those targets hold the sources and package descriptions of the development package and the two product packages, `.github/workflows`, and the Cabal project at the repository root.
+The targets of `format-haskell` and `lint` also hold the three Haskell scripts outside the packages, `proof/Check.hs`, `docs/haddock-links.hs`, and `docs/haddock-driver.hs`.
 `staged` runs the gates that check single files over the files it receives, and it skips every file below the fixture roots `policy/fixtures`, `infector/fixtures`, and `infector/plugin/fixtures`.
 It never runs the `warnings` and `listed-test-suites` gates, whose verdicts depend on the whole project.
 `format` runs Fourmolu and cabal-gild in their rewriting modes over the default targets of the two formatting gates, and it never rewrites a file below a fixture root.
@@ -2011,7 +2012,7 @@ In the source of the pinned base, `numberToRational` has two callers.
 `readFloatP` in the internal numeric module, which doesn't export it, calls it with no bound on the exponent.
 `numberToRangedRational` in the lexer calls it only after its bound on the exponent, or for a number without an exponent.
 The instances of `Read` convert through `numberToInteger` and `numberToRangedRational`, so the rule leaves the parsers of `Read` alone.
-The rule acts on the files with the extension `.hs` below the default targets of `lint`, the sources and test suites of `policy` and of both packages of `infector`.
+The rule acts on the files with the extension `.hs` below the default targets of `lint`, the sources and test suites of `policy` and of both packages of `infector`, and on the three scripts outside the packages.
 The fixtures stay outside it, and so would a literate source, a source of a preprocessor, or a `Setup.hs` beside a package description, none of which exists today.
 A dependency that calls `readFloat` itself stays outside the rule, unless an advisory names that dependency.
 `core-purity` applies the rules in `policy/core-purity.yaml` to modules under an `Infector/Core/` directory, in the same two runs.
