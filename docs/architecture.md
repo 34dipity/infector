@@ -2885,32 +2885,4 @@ If `waitid` with `WNOWAIT` doesn't behave as expected on macOS, the contract tes
 The product's future dependencies must support GHC 9.10.1, 9.12.1, and 9.14.1, and the work that introduces each dependency checks that support with `cabal build --dry-run`.
 A dependency without support gives way to an alternative with the same role.
 
-## Later work
-
-The plan includes the following work, which has no detailed design yet.
-Optional adapters for tasty and hspec would select individual test cases through each framework's existing command-line arguments, using per-test-case reach records.
-A suite without an adapter keeps suite-level runs.
-Reuse of journaled runs across source changes would key each record by the hash of its mutable file instead of the whole `sources` input.
-Support for stack projects, process supervision on Windows through job objects, and a static black-and-white HTML report follow.
-The library is POSIX-only today: the interpreter depends on `unix`, gives a suite `/dev/null` as its standard input, and reads random bytes from `/dev/urandom`.
-Windows support replaces those three with the platform's own means.
-The plugin could decode a source file with bytes that aren't UTF-8 in its comments line by line instead of failing the whole module.
-The native report writes a path of the file system as text character by character, and a path that isn't valid Unicode needs its own encoding.
 The plugin inside GHC still reads paths in GHC's locale, so a project path beyond ASCII under a locale that isn't UTF-8 stays unverified.
-On a platform whose variable names ignore case, such as Windows, a name that cabal spells differently would look added, and the Windows work decides how the capture compares names.
-Publication on Hackage waits for a separate decision after the release gate passes.
-Deadlines, the precedence of inconclusive results, and the exclusive confirmation of a timeout stay with the engine's unit as well.
-The composed and removed channels with the real cabal stay with the zero-configuration unit, since that cabal changed no search path and removed nothing in the verifier's gate.
-Cabal's spelling of a suite in a package below the project root, or in a project of more than one package, stays with that unit too.
-The second container run of commit `14f55dc` ran the contract suite and the acceptance test on `linux/amd64` under emulation and a UTF-8 locale, and both passed.
-Testing on native Linux under a non-UTF-8 locale remains part of the platform work.
-A check of the dependency closure in cabal's plan would close what `ghc-free-components` leaves open, a dependency on `ghc` through another package.
-The `warnings` gate checks GHC diagnostics and misses C compiler diagnostics for the sources under `infector/cbits`.
-It also misses a diagnostic header that the output of another job splits across lines, which a later change of the decision may close.
-It misses a header whose file touches text with a colon and no space between, such as `details):src/A.hs:3:5: error:` or the text of an operating system command without a terminator.
-Reading the location from the right end of the word would close that case.
-A message of GHC without such a header doesn't count either, and those four are what the rule misses after the colours and the preprocessors.
-
-The first campaign's unit leaves one limit of the process to the supervisor's unit, without tests.
-A process that starts with one of its three standard descriptors closed isn't handled yet, so a file that infector opens could receive that number.
-The supervisor's unit opens the null device at each closed standard descriptor at the start.
