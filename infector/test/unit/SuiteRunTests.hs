@@ -15,7 +15,7 @@ import Hedgehog.Range qualified as Range
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.EnvironmentChange (VariableChange (SetTo))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate))
-import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
 import Infector.Core.SuiteRun (
     DeadlineRunEnding (RunEndedAs, RunEndedBySignal),
     ProcessEnding (ExitedWith, KilledBy),
@@ -26,6 +26,8 @@ import Infector.Core.SuiteRun (
     deadlineRunEnding,
     mutantRun,
     observeMutantRun,
+    outputLimitBytes,
+    polledEnding,
     runEndingOf,
  )
 import Infector.Protocol.MutantIdentity (MutantId, parseMutantId, renderMutantId)
@@ -78,6 +80,10 @@ suiteRunTests =
             Map.toList (runEnvironment (mutantRun setup trace mutant)) === Map.toList (Map.insert "INFECTOR_ACTIVE" (Text.unpack (renderMutantId mutant)) expected)
         , testCase "bounds a mutant by the slower baseline with a five second floor" $
             map deadlineMicroseconds [0, 1666666666, 1666666667, 2000000000, 10 ^ (30 :: Int)] @?= [5000000, 5000000, 5000001, 6000000, maxBound]
+        , testCase "ends a polled run at its deadline or beyond the output cap, and at its deadline when both hold" $ do
+            outputLimitBytes @?= 64 * 1048576
+            [polledEnding 5000000 elapsed captured | elapsed <- [4999999999, 5000000000], captured <- [0, outputLimitBytes, outputLimitBytes + 1]]
+                @?= [Nothing, Nothing, Just ExceededOutputLimit, Just TimedOut, Just TimedOut, Just TimedOut]
         , testCase "observes a run of a mutant by its process's ending and its trace's names" $ do
             mutant <- mutantIdOfDigits "0123456789abcdef"
             [observeMutantRun mutant "layout:test:layout-test" ending names | (ending, names, _) <- observations] @?= [Right expected | (_, _, expected) <- observations]
