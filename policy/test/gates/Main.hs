@@ -9,7 +9,7 @@ import CompilerDiagnosticsTests (compilerDiagnosticsTests)
 import Data.Char (isAlphaNum, isUpper)
 import Data.Foldable (for_)
 import Data.Kind (Type)
-import Data.List (find, inits, tails)
+import Data.List (find, inits, sort, tails)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Maybe (isJust)
@@ -56,7 +56,7 @@ import SelectionTests (selectionTests)
 import StagedPlanTests (stagedPlanTests)
 import SuiteListTests (suiteListTests)
 import SuiteRunTests (suiteRunTests)
-import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, removeFile)
+import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, listDirectory, removeFile)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeExtension, (</>))
 import Test.Tasty (TestTree, localOption, mkTimeout, testGroup)
@@ -142,6 +142,12 @@ defaultTargetTests =
             repository <- assembleRepository environment scratch
             discoveries <- traverse (discover (Environment repository [])) (concatMap gateDefaultTargets gates)
             [target | Absent target <- discoveries] @?= []
+        , testCase "a scratch copy of the repository holds every proof source beside the proof check" . withScratch $ \scratch -> do
+            environment <- locateEnvironment
+            repository <- assembleRepository environment scratch
+            copied <- listDirectory (repository </> "proof")
+            shipped <- listDirectory (repositoryRoot environment </> "proof")
+            sort copied @?= sort shipped
         , testCase "the gates of format, lint, and core purity hold every source and description of the packages outside the fixtures" . withScratch $ \scratch -> do
             environment <- locateEnvironment
             repository <- assembleRepository environment scratch
