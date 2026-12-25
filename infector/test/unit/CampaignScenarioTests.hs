@@ -161,6 +161,7 @@ campaignScenarioTests =
             , testCase "jobs records only the isolated confirmation of a timeout and repeats the provisional run after an interruption" parallelTimeout
             , testCase "jobs journals a confirmed timeout before a later detection and replays both without running the mutant" timeoutBeforeKill
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
+            , testCase "bounds each run by the larger of the floor and the factor times the longer baseline, which default to five seconds and 3" optionDeadlines
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
             , testCase "reports a mutant whose run floods its output as output-limit, with the status 2 and one such result in the report's summary" floodedMutant
@@ -702,6 +703,35 @@ baselineDeadlines = do
             (_, result) <- campaign (layoutWorld values){worldClock = map (* 1000000000) readings} arguments
             (worldClock result, worldDeadlines result) @?= ([], replicate 3 12000000)
     mapM_ check [[40, 44, 80, 82], [40, 42, 80, 84]]
+
+{- | A longer baseline of four seconds under each choice of the two timeout options.
+Without an option the deadline is three times the baseline, as it was before the options existed.
+With them it's the larger of the floor and the factor times the baseline, rounded up to a whole microsecond.
+Each case gives the options, the deadline of the @baseline@ line, and the microseconds that bound each of the three runs.
+-}
+optionDeadlines :: Assertion
+optionDeadlines = do
+    values <- either assertFailure pure fixture
+    let bounded :: [String] -> IO ([Text], [Int])
+        bounded options = do
+            (_, result) <- campaign (longBaselines (layoutWorld values)) (arguments <> options)
+            pure ([line | line <- progressLog result, "infector: baseline" `Text.isPrefixOf` line], worldDeadlines result)
+        cases :: [([String], Text, Int)]
+        cases =
+            [ ([], "12.0 s", 12000000)
+            , (["--timeout-factor", "3", "--timeout-floor", "5"], "12.0 s", 12000000)
+            , (["--timeout-factor", "1.5", "--timeout-floor", "2"], "6.0 s", 6000000)
+            , (["--timeout-factor", "1.5", "--timeout-floor", "7.5"], "7.5 s", 7500000)
+            , (["--timeout-floor=7.500000", "--timeout-factor=001.50"], "7.5 s", 7500000)
+            , (["--timeout-factor", "1", "--timeout-floor", "0"], "4.0 s", 4000000)
+            , (["--timeout-factor", "1.0000001", "--timeout-floor", "0.000001"], "4.0 s", 4000001)
+            , (["--timeout-factor", "3", "--timeout-floor", "12.000001"], "12.0 s", 12000001)
+            , (["--timeout-factor", "2.5"], "10.0 s", 10000000)
+            , (["--timeout-factor", "1"], "5.0 s", 5000000)
+            , (["--timeout-floor", "20"], "20.0 s", 20000000)
+            ]
+    results <- traverse (\(options, _, _) -> (,) options <$> bounded options) cases
+    results @?= [(options, (["infector: baseline layout:test:layout-test 4.0 s, deadline " <> shown], replicate 3 microseconds)) | (options, shown, microseconds) <- cases]
 
 allKilled :: Assertion
 allKilled = do

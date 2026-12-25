@@ -18,6 +18,7 @@ module Infector.Core.SuiteRun (
     runEndingOf,
     outputLimitBytes,
     polledEnding,
+    deadlineUnder,
     deadlineMicroseconds,
 ) where
 
@@ -25,10 +26,12 @@ import Data.Kind (Type)
 import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Ratio ((%))
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.CaptureProtocol (isInfectorName)
+import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor, defaultDeadlinePolicy)
 import Infector.Core.EnvironmentChange (VariableChange)
 import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), interruptingSignalOf)
@@ -156,6 +159,13 @@ polledEnding deadline elapsed captured
     | captured > outputLimitBytes = Just ExceededOutputLimit
     | otherwise = Nothing
 
--- | Allow three times the slower baseline, with a five-second minimum.
+{- | A suite's deadline in microseconds under this policy, from the nanoseconds of the suite's slower baseline.
+It's the larger of the policy's floor and its factor times the baseline, rounded up to a whole microsecond.
+The largest 'Int' caps it.
+-}
+deadlineUnder :: DeadlinePolicy -> Integer -> Int
+deadlineUnder policy nanoseconds = fromInteger (min (toInteger (maxBound :: Int)) (max (deadlineFloor policy) (ceiling (deadlineFactor policy * (nanoseconds % 1000)))))
+
+-- | A suite's deadline under the policy of a campaign without a timeout option.
 deadlineMicroseconds :: Integer -> Int
-deadlineMicroseconds nanoseconds = fromInteger (min (toInteger (maxBound :: Int)) (max 5000000 ((3 * nanoseconds + 999) `div` 1000)))
+deadlineMicroseconds = deadlineUnder defaultDeadlinePolicy

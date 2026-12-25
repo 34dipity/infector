@@ -13,6 +13,8 @@ module Infector.Core.CommandLine (
     runDeadlinePolicy,
     DeadlinePolicy,
     defaultDeadlinePolicy,
+    deadlineFactor,
+    deadlineFloor,
     parseTimeoutFactor,
     parseTimeoutFloor,
     MinimumScore,
@@ -138,6 +140,14 @@ data DeadlinePolicy = DeadlinePolicy Rational Integer
 -- | The policy of a campaign without a timeout option: a factor of 3 and a floor of five seconds.
 defaultDeadlinePolicy :: DeadlinePolicy
 defaultDeadlinePolicy = DeadlinePolicy 3 5000000
+
+-- | The factor that a suite's baseline duration takes, which is at least 1.
+deadlineFactor :: DeadlinePolicy -> Rational
+deadlineFactor (DeadlinePolicy factor _) = factor
+
+-- | The floor of a deadline in microseconds, which isn't negative.
+deadlineFloor :: DeadlinePolicy -> Integer
+deadlineFloor (DeadlinePolicy _ floorMicroseconds) = floorMicroseconds
 
 {- | The policy with the factor that this value spells: an unsigned decimal number of at least 1, which 'unsignedDecimal' reads.
 A factor below 1 would end a run that takes as long as its baseline.

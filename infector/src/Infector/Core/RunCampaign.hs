@@ -84,7 +84,7 @@ import Infector.Core.CampaignProgram (
  )
 import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFailure, decodeCaptureFile)
 import Infector.Core.CaptureProtocol (RunId, runIdOf, saltLength, snapshotOf, snapshotVariables)
-import Infector.Core.CommandLine (Command (CampaignCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), RunSettings (RunSettings, runJournal, runMinimumScore), UsageError (ConflictingReportDestination), parseCommandLine)
+import Infector.Core.CommandLine (Command (CampaignCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), RunSettings (RunSettings, runDeadlinePolicy, runJournal, runMinimumScore), UsageError (ConflictingReportDestination), parseCommandLine)
 import Infector.Core.ExitStatus (ExitStatus (Interrupted), scoredExitStatus)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy), waited)
 import Infector.Core.MutableSources (ComponentSources (sourcesComponent), MutableSources (mutablePaths), SourceComponent (Executable, ForeignLibrary, PublicLibrary, SubLibrary), candidatePaths, configuredSources, mutableSources, testsBuildLibrary)
@@ -115,7 +115,7 @@ import Infector.Core.Pipeline (
  )
 import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportWithReasons)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotReached, Pending, Survived), RunEnding (Passed), RunObservation (runEnding), observationStatus, summarize)
-import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding, runEndingOf)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineUnder, mutantRun, observeRunEnding, runEndingOf)
 import Infector.Core.Workspace (
     BaselineOutputPaths (baselineOutputStandardError, baselineOutputStandardOutput),
     CampaignInput (CompilerInput, EnvironmentInput, ManifestsInput, PluginInput, SourcesInput, ToolInput, UnitsInput),
@@ -461,7 +461,7 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
             tool <- digestOf <$!> readBytes executable
             executables <- traverse (digestOfFile . setupExecutable) setups
             let longest = Map.unionWith max firstDurations secondDurations
-                deadlines = fmap deadlineMicroseconds longest
+                deadlines = fmap (deadlineUnder (runDeadlinePolicy settings)) longest
                 scheduled = Map.intersectionWith (,) numbered deadlines
                 measured = Set.fromDistinctAscList (firstMutant : rest)
                 reaching = fmap (Map.intersection scheduled) (Map.restrictKeys (Map.unionWith Map.union firstReach secondReach) measured)
@@ -500,7 +500,7 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
                 measuredCount = Map.size (sitesMeasured reaching)
                 journaling = Journaling root (runIdOf salt) inputs executables (journalReused reuse) (Map.keysSet decidedByJournal)
             progress
-                ( [BaselineMeasured suite elapsed (deadlineMicroseconds elapsed) | (suite, elapsed) <- Map.toAscList longest]
+                ( [BaselineMeasured suite elapsed deadline | (suite, (elapsed, deadline)) <- Map.toAscList (Map.intersectionWith (,) longest deadlines)]
                     <> [ if Set.null ignoredIds
                             then MutantsSelected measuredCount (Map.size (Map.filter Map.null reaching)) (length ids)
                             else MutantsSelectedWithIgnored measuredCount (Map.size (Map.filter Map.null reaching)) (length ids) (Set.size ignoredIds)
