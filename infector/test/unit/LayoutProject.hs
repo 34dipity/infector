@@ -34,7 +34,7 @@ module LayoutProject (
     otherSource,
 ) where
 
-import CampaignWorld (Entry (Directory, RegularFile), SuiteAct (SuiteAct), World (World, worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldElapsed, worldEntries, worldEnvironment, worldExecutable, worldInterruption, worldLog, worldRandom, worldRoot, worldSeparator, worldSuites, worldUnwritable, worldWaits), WorldCabal (WorldCabal, cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalPrepended, cabalRemoved, cabalSession, cabalSuites), cabalSpelling, interfaceResponse, (</>))
+import CampaignWorld (Entry (Directory, RegularFile), SuiteAct (SuiteAct), World (World, worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldElapsed, worldEntries, worldEnvironment, worldExecutable, worldInterruption, worldLog, worldOutputBytes, worldRandom, worldRoot, worldSeparator, worldSuites, worldUnwritable, worldWaits), WorldCabal (WorldCabal, cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalPrepended, cabalRemoved, cabalSession, cabalSuites), cabalSpelling, interfaceResponse, (</>))
 import CompositionExamples (composedOf)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString (ByteString)
@@ -229,6 +229,7 @@ projectWorld values suites =
         , worldClock = []
         , worldElapsed = 0
         , worldDurations = Map.empty
+        , worldOutputBytes = Map.empty
         , worldDeadlines = []
         , worldExecutable = "/work/bin/infector"
         , worldSeparator = ':'

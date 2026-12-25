@@ -11,7 +11,7 @@ import CampaignWorld (
     Interruption (Interruption),
     RunView (viewEnvironment, viewExecutable),
     SuiteAct (SuiteAct),
-    World (worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldEntries, worldEnvironment, worldInterruption, worldLog, worldRandom, worldRoot, worldSuites, worldUnwritable, worldWaits),
+    World (worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldEntries, worldEnvironment, worldInterruption, worldLog, worldOutputBytes, worldRandom, worldRoot, worldSuites, worldUnwritable, worldWaits),
     WorldCabal (cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalRemoved, cabalSession, cabalSuites),
     cabalSpelling,
     interfaceResponse,
@@ -74,15 +74,15 @@ import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromB
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
-import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants))
+import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), ReportAnnotations (ReportAnnotations))
-import Infector.Core.Result (MutantStatus (Duplicate, Ignored, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize, summaryCount)
+import Infector.Core.Result (MutantStatus (Duplicate, Ignored, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (ExceededOutputLimit, Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize, summaryCount)
 import Infector.Core.RunCampaign (runCampaign)
-import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
+import Infector.Core.SuiteRun (SuiteRun (SuiteRun), outputLimitBytes)
 import Infector.Core.Workspace (
     BaselineOutputPaths (BaselineOutputPaths),
     JournalLine (JournalEntry),
@@ -163,6 +163,7 @@ campaignScenarioTests =
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
+            , testCase "reports a mutant whose run floods its output as output-limit, with the status 2 and one such result in the report's summary" floodedMutant
             , testCase "changes the exit status across one third without measuring any mutant again" minimumScoreCampaign
             , testCase "preserves the status without score data or after an interruption" minimumScoreWithoutData
             , testCase "completes an empty selection without any suite launches" noMutant
@@ -713,6 +714,24 @@ onlyInconclusive = do
     let names = map digits (fixtureIds values)
     (outcome, _) <- campaign (withActs suiteExecutable ((Nothing, SuiteAct names (Just (ExitedWith 0))) : [(Just name, SuiteAct [] (Just (ExitedWith 0))) | name <- names]) (layoutWorld values)) arguments
     snd (outcomeExit outcome) @?= InconclusiveResults
+
+{- | The one selected mutant's run writes one byte more than the output cap, long before its deadline.
+The campaign reports the mutant as @output-limit@, journals that ending, and exits with the status 2.
+The native report gives the mutant that status and counts it in its summary.
+-}
+floodedMutant :: Assertion
+floodedMutant = do
+    values <- either assertFailure pure fixture
+    (killed, _, _, _) <- mutantIds values
+    let flooding = (layoutWorld values){worldOutputBytes = Map.singleton (digits killed) (outputLimitBytes + 1)}
+        reported :: [ByteString.ByteString]
+        reported = ["\"status\": \"output-limit\"", "\"output-limit\": 1,", "\"exit-code\": 2"]
+    (outcome, after) <- campaign flooding (arguments <> ["--mutant", digits killed])
+    (summaryLine outcome, exitStatusCode (snd (outcomeExit outcome)), mutantRuns after) @?= (["infector: 1 output-limit"], 2, [(suiteId, digits killed)])
+    [(recordMutant record, recordObservation record) | record <- journalRecords after] @?= [(killed, RunObservation ExceededOutputLimit Witnessed)]
+    case reportOf after of
+        Just (RegularFile bytes) -> filter (`ByteString.isInfixOf` bytes) reported @?= reported
+        _ -> assertFailure "expected the report"
 
 {- | The fixture scores one third and leaves one result inconclusive.
 The two thresholds straddle the exact score, so the status changes from 2 to 1 without another measurement.
