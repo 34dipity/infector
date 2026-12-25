@@ -2830,7 +2830,7 @@ All four steps exited with status 0: the ten gates accepted, every fast and slow
 The `cabal` process printed `Ticker: poll failed: Interrupted system call` many times, in passing steps too, and no check tied that line to the emulation.
 The gates, the suites, and the advisory command thus pass on `linux/amd64` in a container, under emulation and a UTF-8 locale.
 The container experiment covered an exported checkout under a UTF-8 locale.
-The full suites and Cabal cache steps later passed in the [first public Ubuntu workflow](https://github.com/P4suta/infector/actions/runs/47745673262).
+The full suites and Cabal cache steps later passed in the [first public Ubuntu workflow](https://github.com/34dipity/infector/actions/runs/47745673262).
 The suites that load the plugin passed there, but no check looked at how GHC loaded the shared libraries of the plugin's internal libraries.
 
 Only the swaps between `+` and `-` ran as head switches, the swap of `+` to `-` in experiment 2 and both swaps in the plugin's switch tests.

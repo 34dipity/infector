@@ -49,9 +49,9 @@ infector run --mutant 3675ea67442a428a --report json=report.json
 
 ## Contact
 
-Report bugs and request features in [GitHub Issues](https://github.com/P4suta/infector/issues).
+Report bugs and request features in [GitHub Issues](https://github.com/34dipity/infector/issues).
 For general questions, private inquiries, or questions about more than one project, email [hi@yasunobu.dev](mailto:hi@yasunobu.dev).
-Follow the [security policy](https://github.com/P4suta/infector/blob/main/SECURITY.md) to report a vulnerability.
+Follow the [security policy](https://github.com/34dipity/infector/blob/main/SECURITY.md) to report a vulnerability.
 
 ## License
 
