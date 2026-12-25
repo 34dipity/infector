@@ -204,6 +204,7 @@ campaignScenarioTests =
             , testCase "ends a campaign whose journal can't be written with the status 5 and the journal's path" unwritableJournal
             , testCase "runs a mutant again whose record timed out under a shorter deadline than the campaign's" timedOutUnderLongerDeadline
             , testCase "runs a mutant again whose record took longer than the campaign's deadline" finishedUnderShorterDeadline
+            , testCase "runs a mutant again whose record doesn't hold under the deadline of the campaign's timeout options" recordsUnderTimeoutOptions
             , testCase "names a suite whose executable can't be read, journals none of its runs, and keeps its records for a later campaign" unreadableSuiteExecutable
             , testCase "takes no record whose run's entry is a regular file or a symbolic link, and removes the entry at the end" runEntryOfOtherKind
             , testCase "keeps every record of earlier inputs at any stop of a campaign under other inputs until that campaign has journaled all its runs" stoppedUnderOtherInputs
@@ -705,7 +706,7 @@ baselineDeadlines = do
     mapM_ check [[40, 44, 80, 82], [40, 42, 80, 84]]
 
 {- | A longer baseline of four seconds under each choice of the two timeout options.
-Without an option the deadline is three times the baseline, as it was before the options existed.
+Without an option the deadline is three times the baseline, as before the options existed.
 With them it's the larger of the floor and the factor times the baseline, rounded up to a whole microsecond.
 Each case gives the options, the deadline of the @baseline@ line, and the microseconds that bound each of the three runs.
 -}
@@ -1175,6 +1176,30 @@ finishedUnderShorterDeadline = do
     (second, afterSecond) <- campaign (nextCampaign 17 afterFirst) arguments
     mutantRuns afterSecond @?= [(suiteId, digits survived)]
     (snd (outcomeExit second), summaryLine second, reportOf afterSecond) @?= (snd (outcomeExit reference), summaryLine reference, reportOf afterReference)
+
+{- | The survived mutant's run takes 7 seconds under baselines that give the default deadline of 5 seconds, so its first record is a timeout.
+A campaign with a floor of 12 seconds runs that mutant alone again, since its record's deadline is shorter, and the next campaign with that floor runs none.
+A campaign with a floor of 6 seconds then runs the mutant again, since its record's time exceeds that deadline.
+Each of the two ends as a first campaign under its options does.
+-}
+recordsUnderTimeoutOptions :: Assertion
+recordsUnderTimeoutOptions = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let slow = (layoutWorld values){worldDurations = Map.singleton (digits survived) 7000000000}
+        longer = arguments <> ["--timeout-floor", "12"]
+        shorter = arguments <> ["--timeout-factor", "1", "--timeout-floor", "6"]
+        ended :: (RunOutcome, World) -> (ExitStatus, [Text], Maybe Entry)
+        ended (outcome, world) = (snd (outcomeExit outcome), summaryLine outcome, reportOf world)
+    (_, afterFirst) <- campaign slow arguments
+    longerReference <- campaign slow longer
+    shorterReference <- campaign slow shorter
+    second@(_, afterSecond) <- campaign (nextCampaign 17 afterFirst) longer
+    (_, afterThird) <- campaign (nextCampaign 33 afterSecond) longer
+    fourth@(_, afterFourth) <- campaign (nextCampaign 49 afterThird) shorter
+    map mutantRuns [afterSecond, afterThird, afterFourth] @?= [[(suiteId, digits survived)], [], [(suiteId, digits survived)]]
+    (ended second, ended fourth) @?= (ended longerReference, ended shorterReference)
+    assertBool "expected the two floors to give different reports" (reportOf afterSecond /= reportOf afterFourth)
 
 {- | Three campaigns of the project of two suites, where the second can't read the executable of @layout:test:layout-doctests@.
 The second campaign's line names that suite as one whose executable the campaign can't read.
