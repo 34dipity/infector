@@ -2,11 +2,14 @@
 
 {- | Written forms that the traversal enters below a negation or a pragma, and notations that it lists as skipped regions.
 The fixtures import the @template-haskell@ package, which a session exposes on request alone.
+The last cases read the sources of the library @ghc-api@ in the package directory, where cabal runs the suite.
+They pin the one declaration that decides the treatment of each shape.
 -}
 module SkippedFormTests (skippedFormTests) where
 
 import Control.Monad (filterM)
 import Data.ByteString qualified as ByteString
+import Data.ByteString.Char8 qualified as Char8
 import Data.Foldable (for_, toList)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text (Text)
@@ -14,7 +17,7 @@ import Harness.Session (Harness, Optimisation (O0, O1), PluginUse (WithPlugin), 
 import Harness.Workspace (withWorkspace)
 import Infector.Protocol.Manifest (SkippedRegion (SkippedRegion), parseSkipReason, renderSkipReason)
 import Outcomes (assertCompiled)
-import PluginSessions (interfaceOf, manifestSuffix)
+import PluginSessions (filesBelow, interfaceOf, manifestSuffix)
 import SwitchBuilds (activeEnvironment, instrumentedRequest, moduleManifestSkipping, plainRequest, printing, programSession, runProgram, siteId)
 import SwitchPrograms (
     Occurrence (Occurrence),
@@ -66,7 +69,14 @@ skippedFormTests harness =
             expected <- moduleManifestSkipping workspace session notations "Notations" "Notations.hs" [] [] regions
             written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Notations"
             written @?= expected
+        , testCase "declares the treatment of the shapes in one module below ghc-api" $ do
+            declaring <- filterM declaresTreatment =<< filesBelow "ghc-api"
+            declaring @?= ["ghc-api/shared/Infector/Ghc/ExpressionForm.hs"]
         ]
+
+-- | Whether the file holds the signature of a top-level @treatment@.
+declaresTreatment :: FilePath -> IO Bool
+declaresTreatment path = any ("treatment ::" `ByteString.isPrefixOf`) . Char8.lines <$> ByteString.readFile path
 
 -- | Each plus sign below a negation or a pragma has a mutant, whose activation changes the line of that plus sign alone.
 switchesEnclosed :: Harness -> Optimisation -> Assertion

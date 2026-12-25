@@ -1,10 +1,16 @@
+{-# LANGUAGE DerivingStrategies #-}
+
 {- | The forms of an expression and of a statement that the traversal distinguishes, with the same names for every supported GHC series.
 Each series reads its syntax into these forms with a case that names every constructor of GHC's syntax tree.
+The declaration 'treatment' decides what the traversal does with a node of each 'Shape', for every series at once.
 -}
 module Infector.Ghc.ExpressionForm (
     TypedForm (..),
     RenamedForm (..),
     StatementForm (..),
+    Shape (..),
+    Treatment (..),
+    treatment,
 ) where
 
 import Data.Kind (Type)
@@ -38,7 +44,7 @@ import GHC.Tc.Utils.TcType (TcTyVar, TcType)
 import GHC.Types.Basic (Boxity)
 import GHC.Types.Fixity (Fixity)
 import GHC.Types.Var (Id)
-import Infector.Protocol.Manifest (SkipReason)
+import Infector.Protocol.Manifest (SkipReason (ArrowNotation, StaticForm, TemplateQuote))
 import Language.Haskell.Syntax.Extension (
     NoGhcTc,
     XApp,
@@ -63,6 +69,62 @@ import Language.Haskell.Syntax.Extension (
     XRecordCon,
  )
 import Language.Haskell.Syntax.Pat (ConLikeP)
+
+-- | What a node is, for each expression and each statement that the traversal has no case of its own for.
+type Shape :: Type
+data Shape
+    = OverloadedLiteral
+    | Literal
+    | Hole
+    | RecordSelector
+    | TypedSplice
+    | Tick
+    | BinaryTick
+    | UnboxedSum
+    | MultiWayIfWithoutAlternatives
+    | Negation
+    | Pragma
+    | TypedQuote
+    | UntypedQuote
+    | ArrowProcedure
+    | StaticPointer
+    | RecursiveStatement
+    | ApplicativeStatement
+    | ParallelStatementWithoutBlocks
+    deriving stock (Bounded, Enum, Eq, Show)
+
+-- | What the traversal does with a node.
+type Treatment :: Type
+data Treatment
+    = -- | The traversal visits the expression that the form of the node holds.
+      Enter
+    | -- | The traversal leaves the node as it stands and reports nothing.
+      PassOver
+    | -- | The traversal leaves the node as it stands and reports its region with this reason.
+      Skip SkipReason
+    deriving stock (Eq, Show)
+
+-- | The treatment of each shape, which every supported GHC series shares.
+treatment :: Shape -> Treatment
+treatment shape = case shape of
+    OverloadedLiteral -> PassOver
+    Literal -> PassOver
+    Hole -> PassOver
+    RecordSelector -> PassOver
+    TypedSplice -> PassOver
+    Tick -> PassOver
+    BinaryTick -> PassOver
+    UnboxedSum -> PassOver
+    MultiWayIfWithoutAlternatives -> PassOver
+    Negation -> Enter
+    Pragma -> Enter
+    TypedQuote -> Skip TemplateQuote
+    UntypedQuote -> Skip TemplateQuote
+    ArrowProcedure -> Skip ArrowNotation
+    StaticPointer -> Skip StaticForm
+    RecursiveStatement -> PassOver
+    ApplicativeStatement -> PassOver
+    ParallelStatementWithoutBlocks -> PassOver
 
 -- | A typechecked expression by the form that decides how the traversal treats it, with the fields of GHC's constructor.
 type TypedForm :: Type
