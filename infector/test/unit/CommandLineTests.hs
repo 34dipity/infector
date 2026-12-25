@@ -24,6 +24,8 @@ import Infector.Core.CommandLine (
         InvalidJobs,
         InvalidMinimumScore,
         InvalidMutantId,
+        InvalidTimeoutFactor,
+        InvalidTimeoutFloor,
         MissingOption,
         MissingValue,
         NoCommand,
@@ -123,6 +125,11 @@ commandLineTests =
             , testCase "help describes the range of --min-score" $ do
                 assertBool "missing minimum option" ("[--jobs N] [--min-score PCT] [--fresh]" `Text.isInfixOf` usageText)
                 assertBool "missing minimum description" ("\n  --min-score PCT          fail when the score falls below PCT percent (0 to 100)\n" `Text.isInfixOf` usageText)
+            , testCase "each timeout option refuses a missing and an empty value" $ do
+                let options :: [String]
+                    options = ["--timeout-factor", "--timeout-floor"]
+                [parseCommandLine ["run", option] | option <- options] @?= map (Left . MissingValue) options
+                [parseCommandLine ["run", option <> "="] | option <- options] @?= map (Left . EmptyValue) options
             , testCase "help states the grammar and the default of --timeout-factor and of --timeout-floor" $ do
                 let listed :: [Text]
                     listed =
@@ -217,7 +224,7 @@ commandLineTests =
                         ]
             , testProperty "renders every argument inert on one line, as the inert text function does with line feeds escaped" $ withTests 200 $ property $ do
                 argument <- forAll steeringText
-                for_ [UnknownCommand, UnknownOption, MissingValue, EmptyValue, MissingOption, RepeatedOption, UnknownReportFormat, ReportWithoutPath, UnexpectedArgument, InvalidJobs, InvalidMinimumScore] $ \failure -> do
+                for_ [UnknownCommand, UnknownOption, MissingValue, EmptyValue, MissingOption, RepeatedOption, UnknownReportFormat, ReportWithoutPath, UnexpectedArgument, InvalidJobs, InvalidMinimumScore, InvalidTimeoutFactor, InvalidTimeoutFloor] $ \failure -> do
                     annotateShow (failure argument)
                     assert (Text.all (not . steers) (renderUsageError (failure argument)))
                     renderUsageError (failure argument) === renderUsageError (failure (Text.unpack (inertText EscapeLineFeeds argument)))
@@ -245,6 +252,8 @@ commandLineTests =
         , (UnexpectedArgument "extra", "infector: argument that isn't an option: extra")
         , (InvalidJobs "0", "infector: expected a positive decimal integer for --jobs: 0")
         , (InvalidMinimumScore "101", "infector: expected a decimal percentage from 0 to 100 for --min-score: 101")
+        , (InvalidTimeoutFactor "0.5", "infector: expected a decimal number of at least 1 for --timeout-factor: 0.5")
+        , (InvalidTimeoutFloor "-5", "infector: expected an unsigned decimal number of seconds with at most 6 fractional digits for --timeout-floor: -5")
         ]
 
 -- | The settings of a campaign's command.
