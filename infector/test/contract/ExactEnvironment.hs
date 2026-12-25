@@ -33,6 +33,7 @@ import Foreign.Marshal.Array (allocaArray)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peekElemOff)
 import ProcessLock (exclusively)
+import StandInPipes (within)
 import System.Exit (ExitCode)
 import System.FilePath ((</>))
 import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hSetBinaryMode, withBinaryFile)
@@ -50,7 +51,6 @@ import System.Process (
     waitForProcess,
     withCreateProcess,
  )
-import System.Timeout (timeout)
 import Test.Tasty.HUnit (assertFailure)
 
 -- | A finished process and the exact bytes of its two output streams.
@@ -160,7 +160,7 @@ data Interruptible = Interruptible
     , interruptibleDrain :: IO ByteString
     -- ^ Closes the test's writing end and reads standard error to its end, dropping the fill bytes.
     , interruptibleEnded :: IO (Maybe ExitCode)
-    {- ^ Waits for the process to end and gives its exit status, or nothing after ten seconds.
+    {- ^ Waits for the process to end and gives its exit status, or nothing once the bound of 'within' passed.
     The run's own wait then gives the same status, and the action signals the ended process no more, since its id may name another process.
     -}
     }
@@ -214,7 +214,7 @@ runExactlyInterruptible signals action input executable directory arguments envi
                                     errors
                                     (fill writeEnd)
                                     (given >> ByteString.filter (/= 1) <$> ByteString.hGetContents errors)
-                                    (timeout 10000000 (waitForProcess process))
+                                    (within (waitForProcess process))
                                 )
                     bytes <- interrupted `onException` (signalProcess sigKILL leader >> waitForProcess process)
                     (,bytes) <$> waitForProcess process

@@ -8,10 +8,10 @@ Every case that starts a process holds the process-wide lock, so no other test's
 -}
 module InterpreterInterruptionContract (interpreterInterruptionTests) where
 
-import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (AsyncException (ThreadKilled), SomeException, bracket, try)
-import Control.Monad (void)
+import Control.Monad (unless, void)
 import Data.ByteString qualified as ByteString
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Kind (Type)
@@ -20,9 +20,8 @@ import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word64)
-import GHC.Clock (getMonotonicTime)
 import Infector.Adapter.CampaignInterpreter (interpret, interpretProjectWithin, performWithin)
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, diagnosedText, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, diagnosedText, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
@@ -31,7 +30,7 @@ import Infector.Core.Result (RunEnding (Passed))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
 import InterpreterTree (withBase)
 import ProcessLock (exclusively)
-import StandInPipes (StandInPipes (pipesAlive, pipesRelease, pipesReleased, pipesStart, pipesStartEnd), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesAlive, pipesRelease, pipesReleased, pipesStart, pipesStartEnd), awaited, blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, patience, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesPathExist, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath (takeDirectory, (<.>), (</>))
@@ -57,10 +56,10 @@ interpreterInterruptionTests =
         , testCase "stops both groups when the thread waiting for a concurrent run ends" cancelledWait
         , testCase "rejects a guard that ends without a start reply or an exit report" missingGuardReport
         , testCase "can end children while a guard has yet to acknowledge the start" guardStarting
-        , testCase "ends a suite whose group ignores SIGTERM at once, whatever the grace of a building child" suiteAtOnce
+        , testCase "ends a suite whose group ignores SIGTERM, though the clock of a building child's grace stands still" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
-        , testCase "ends a building child's group that outlives SIGTERM with SIGKILL once the grace passed" buildingAfterGrace
-        , testCase "ends a building child's group that outlives SIGTERM at once for a second signal" buildingSecondSignal
+        , testCase "ends a building child's group that outlives SIGTERM with SIGKILL once its clock reaches the grace, and not a nanosecond sooner" buildingAfterGrace
+        , testCase "ends a building child's group that outlives SIGTERM for a second signal, though the clock of its grace stands still" buildingSecondSignal
         , testCase "ends the reads of a failed command's standard error a second on its clock after their start, while a process outside the command's group keeps the pipe filled, and relays what they took" filledError
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
         , testCase "takes a signal less than a second after the first or before its reading as the same interruption, and one a second after it as the second signal" deliveryWindow
@@ -76,12 +75,22 @@ data AnyStep = forall a. AnyStep (Step (Waited a))
 waitingSteps :: FilePath -> FilePath -> [AnyStep]
 waitingSteps directory executable =
     [ suiteStep directory executable
-    , AnyStep (RunWithDeadline 20000000 (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") id)
+    , AnyStep (RunWithDeadline unreachedDeadline (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") id)
     , AnyStep (InterfaceUsesManifest executable (directory </> "Module.hi.infector.json") "edits" id)
     , AnyStep (ReadInterfaceEvidence executable (directory </> "Module.hi") Nothing id)
     , AnyStep (RegisteredPluginLibrary directory executable (PluginLocation (directory </> "db") (UnitId "infector-plugin-0-inplace")) id)
-    , AnyStep (AwaitRun (ScheduledRun 20000000 (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") (\_ _ -> id) :| []))
+    , AnyStep (AwaitRun (ScheduledRun unreachedDeadline (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") (\_ _ -> id) :| []))
     ]
+
+{- | A deadline in microseconds that no wait of the suite reaches: an hour, where each wait ends after 'patience'.
+A run that a defect leaves alone thus gives no answer, and its case fails at the wait.
+-}
+unreachedDeadline :: Int
+unreachedDeadline = 30 * patience
+
+-- | A supervisor whose clock stands still, so the grace of a building child never passes.
+newSupervisorOnStillClock :: IO Supervisor
+newSupervisorOnStillClock = newSupervisorWith 60000000 (pure (MonotonicTime 0))
 
 -- | The run of the suite at this path in this directory, as 'RunSuite' starts it.
 suiteStep :: FilePath -> FilePath -> AnyStep
@@ -139,23 +148,21 @@ lockBeforeStart = withBase $ \base -> do
 
 {- | Starts the request in a thread of its own, waits for the stand-in's start line, and applies the action to the supervisor.
 It gives the start line, the request's answer, and whether the liveness pipe ended.
-A request that gives no answer within ten seconds, or that fails with an exception, gives its failure as text.
+A request that gives no answer before the bound of 'within' passes, or that fails with an exception, gives its failure as text.
 -}
 blockedRequest :: Supervisor -> AnyStep -> StandInPipes -> IO () -> IO (Maybe String, Either String (Maybe InterruptingSignal), Bool)
-blockedRequest supervisor step pipes act = (\(line, answer, ended, _) -> (line, answer, ended)) <$> blockedWait (interruptionOf supervisor step) pipes act
+blockedRequest supervisor step = blockedWait (interruptionOf supervisor step)
 
--- | Runs the wait as 'blockedRequest' runs a request, and also gives the seconds from the action's start to the wait's answer.
-blockedWait :: IO (Either String (Maybe InterruptingSignal)) -> StandInPipes -> IO () -> IO (Maybe String, Either String (Maybe InterruptingSignal), Bool, Double)
+-- | Runs the wait as 'blockedRequest' runs a request.
+blockedWait :: IO (Either String (Maybe InterruptingSignal)) -> StandInPipes -> IO () -> IO (Maybe String, Either String (Maybe InterruptingSignal), Bool)
 blockedWait wait pipes act = do
     answer <- newEmptyMVar
     _ <- forkIO (try @SomeException wait >>= putMVar answer)
     line <- startedWithin pipes
-    acted <- getMonotonicTime
     act
     result <- within (takeMVar answer)
-    answered <- getMonotonicTime
     ended <- endedWithin pipes
-    pure (line, maybe (Left "no answer within ten seconds") (either (Left . show) id) result, ended, answered - acted)
+    pure (line, maybe (Left "no answer before the wait's bound") (either (Left . show) id) result, ended)
 
 -- | The wait for a building child that the stand-in at this path starts, with the signal of an interruption, or nothing when the child ended.
 buildingWait :: Supervisor -> FilePath -> IO (Either String (Maybe InterruptingSignal))
@@ -163,19 +170,19 @@ buildingWait supervisor executable =
     Right . either (\(Interruption signal) -> Just signal) (const Nothing)
         <$> try @Interruption (startChild supervisor TerminatedFirst (proc executable []) >>= awaitChild supervisor . snd)
 
-{- | A suite stand-in that ignores @SIGTERM@ under a grace of a minute for a building child.
-The record ends its group at once, so the answer arrives within ten seconds.
+{- | A suite stand-in that ignores @SIGTERM@, under a supervisor whose clock stands still.
+The record ends its group at once, so the wait answers, where a wait for a building child's grace would give no answer.
 -}
 suiteAtOnce :: Assertion
 suiteAtOnce = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> exclusively $ do
     let executable = base </> "stand-in"
     standIn executable ("trap '' TERM" : blockingLines "suite" pipes)
-    supervisor <- newSupervisorWithGrace 60000000
+    supervisor <- newSupervisorOnStillClock
     result <- blockedRequest supervisor (suiteStep base executable) pipes (void (recordSignal supervisor Terminate))
     result @?= (Just "suite", Right (Just Terminate), True)
 
-{- | A building stand-in that ends by @SIGTERM@ and leaves a marker in its handler, under a grace of a minute.
-The answer within ten seconds and the marker show that @SIGTERM@ came first and ended the group.
+{- | A building stand-in that ends by @SIGTERM@ and leaves a marker in its handler, under a supervisor whose clock stands still.
+The answer and the marker show that @SIGTERM@ came first and ended the group, since no grace passes on that clock.
 -}
 buildingTerminated :: Assertion
 buildingTerminated = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
@@ -184,40 +191,55 @@ buildingTerminated = withBase $ \base -> withStandInPipes base "builder" $ \pipe
         handler = "trap " <> quoted ("printf '%s\\n' terminated > " <> quoted marker <> "; exit 143") <> " TERM"
         (opening, waiting) = splitAt 2 (blockingLines "builder" pipes)
     standIn executable (opening <> [handler] <> waiting)
-    supervisor <- newSupervisorWithGrace 60000000
-    (line, answer, ended, _) <- blockedWait (buildingWait supervisor executable) pipes (void (recordSignal supervisor Interrupt))
+    supervisor <- newSupervisorOnStillClock
+    (line, answer, ended) <- blockedWait (buildingWait supervisor executable) pipes (void (recordSignal supervisor Interrupt))
     noted <- notedWithin marker
     (line, answer, ended, noted) @?= (Just "builder", Right (Just Interrupt), True, Just ["terminated"])
 
-{- | A building stand-in whose group outlives @SIGTERM@, under a grace of three tenths of a second.
-The marker shows that @SIGTERM@ came first, and the group still ends, no sooner than the grace after the record.
+{- | A building stand-in whose group outlives @SIGTERM@, under a grace of three tenths of a second on a clock that the case sets.
+The marker shows that @SIGTERM@ came first.
+The supervisor goes on reading its clock while the clock stands a nanosecond before the grace, and the wait answers once the clock reaches the grace.
+A supervisor that ended the group sooner would read its clock no more, and the case would fail at the wait for those readings.
 -}
 buildingAfterGrace :: Assertion
 buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
     let executable = base </> "stand-in"
         marker = base </> "terminated"
     standIn executable (outlivingLines marker "builder" pipes)
-    supervisor <- newSupervisorWithGrace 300000
-    (line, answer, ended, seconds) <- blockedWait (buildingWait supervisor executable) pipes (void (recordSignal supervisor Hangup))
-    noted <- notedWithin marker
-    (line, answer, ended, noted) @?= (Just "builder", Right (Just Hangup), True, Just ["term"])
-    assertBool ("expected the group to end no sooner than the grace, but it ended after " <> show seconds <> " s") (seconds >= 0.3)
+    clock <- newIORef (0, 0 :: Int)
+    supervisor <- newSupervisorWith 300000 (atomicModifyIORef' clock (\(reading, readings) -> ((reading, readings + 1), MonotonicTime reading)))
+    let readTwiceMore :: IO ()
+        readTwiceMore = do
+            (_, before) <- readIORef clock
+            let poll :: IO ()
+                poll = readIORef clock >>= \(_, readings) -> unless (readings >= before + 2) (threadDelay 1000 >> poll)
+            awaited "two more readings of the supervisor's clock" poll
+        standAt :: Word64 -> IO ()
+        standAt reading = atomicModifyIORef' clock (\(_, readings) -> ((reading, readings), ()))
+    result <- blockedWait (buildingWait supervisor executable) pipes $ do
+        _ <- recordSignal supervisor Hangup
+        notedWithin marker >>= (@?= Just ["term"])
+        readTwiceMore
+        standAt 299999999
+        readTwiceMore
+        standAt 300000000
+    result @?= (Just "builder", Right (Just Hangup), True)
 
-{- | A building stand-in whose group outlives @SIGTERM@, under a grace of a minute.
-Once the marker shows the first signal's @SIGTERM@, ending every child's group as a second signal does ends the group within ten seconds.
+{- | A building stand-in whose group outlives @SIGTERM@, under a supervisor whose clock stands still.
+Once the marker shows the first signal's @SIGTERM@, ending every child's group as a second signal does ends the group, since no grace passes on that clock.
 -}
 buildingSecondSignal :: Assertion
 buildingSecondSignal = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
     let executable = base </> "stand-in"
         marker = base </> "terminated"
     standIn executable (outlivingLines marker "builder" pipes)
-    supervisor <- newSupervisorWithGrace 60000000
-    (line, answer, ended, _) <-
+    supervisor <- newSupervisorOnStillClock
+    result <-
         blockedWait (buildingWait supervisor executable) pipes $ do
             _ <- recordSignal supervisor Terminate
             notedWithin marker >>= (@?= Just ["term"])
             endChildren supervisor
-    (line, answer, ended) @?= (Just "builder", Right (Just Terminate), True)
+    result @?= (Just "builder", Right (Just Terminate), True)
 
 {- | Each blocking request: the test waits for the stand-in's line, sets the record, and expects the signal as the answer and the end of the liveness pipe.
 The compiler of the package request answers @--info@, so the stand-in that blocks there is the package tool beside it.
@@ -237,7 +259,7 @@ oneCompletion = withBase $ \base -> withStandInPipes base "held" $ \pipes -> exc
     let scheduled :: FilePath -> ScheduledRun (FilePath, Bool, Waited (Maybe DeadlineRunEnding))
         scheduled name =
             let suite = SuiteRun (base </> name) [] base Map.empty (base </> name <.> "trace")
-             in ScheduledRun 20000000 suite (base </> name <.> "out") (base </> name <.> "err") (\start end reply -> (name, start <= end, reply))
+             in ScheduledRun unreachedDeadline suite (base </> name <.> "out") (base </> name <.> "err") (\start end reply -> (name, start <= end, reply))
     standIn (base </> "held") (blockingLines "held" pipes)
     standIn (base </> "done") ["read -r key < " <> quoted (pipesStart pipes), "[ \"$key\" = held ]"]
     supervisor <- newSupervisor
@@ -257,7 +279,7 @@ oneCompletion = withBase $ \base -> withStandInPipes base "held" $ \pipes -> exc
 -- | The interpreter can lose its own thread in the middle of a wait.
 cancelledWait :: Assertion
 cancelledWait = withBase $ \base -> withStandInPipes base "left" $ \left -> withStandInPipes base "right" $ \right -> exclusively $ do
-    let scheduled name = ScheduledRun 20000000 (suiteRun (base </> name) (base </> name </> "suite")) (base </> name <.> "out") (base </> name <.> "err") (\_ _ _ -> ())
+    let scheduled name = ScheduledRun unreachedDeadline (suiteRun (base </> name) (base </> name </> "suite")) (base </> name <.> "out") (base </> name <.> "err") (\_ _ _ -> ())
         prepare name pipes = do
             createDirectory (base </> name)
             standIn (base </> name </> "suite") (blockingLines name pipes)
@@ -520,7 +542,7 @@ linkedLibrary = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> ex
             setPermissions directory . setOwnerWritable False =<< getPermissions directory
             void (recordSignal supervisor Interrupt)
         answer = either (Left . Text.unpack) (Right . waited Just id) <$> interpretProjectWithin supervisor (request (RegisteredPluginLibrary base compiler location id) >>= program)
-    (line, result, _, _) <- blockedWait answer pipes interrupt
+    (line, result, _) <- blockedWait answer pipes interrupt
     directory <- takeMVar temporary
     setPermissions directory . setOwnerWritable True =<< getPermissions directory
     removeDirectoryRecursive directory

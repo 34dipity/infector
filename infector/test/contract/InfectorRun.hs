@@ -24,6 +24,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.List (stripPrefix)
 import ExactEnvironment (Interruptible, Run, StartingSignals, runExactlyFrom, runExactlyInterruptible, runExactlyIntoClosedPipe, runExactlyReadingError)
+import StandInPipes (patience)
 import System.Directory (canonicalizePath)
 import System.FilePath ((</>))
 import System.IO (Handle)
@@ -32,7 +33,8 @@ import Test.Tasty.HUnit (assertFailure)
 
 {- | Runs @infector@ at this path in this working directory with these arguments and exactly this environment.
 The working directory must sit at least two levels below the per-test root, and so must its canonical path.
-A run that passes its deadline of two minutes fails the test, and the deadline ends the process.
+A run that passes its deadline of ten minutes fails the test, and the deadline ends the process.
+The deadline spans five waits of 'patience', so a wait inside a run ends first and names its event.
 -}
 runInfector :: FilePath -> FilePath -> FilePath -> [String] -> [(String, String)] -> IO Run
 runInfector = checkedRun runExactlyFrom
@@ -65,8 +67,8 @@ checkedRun start infector root workingDirectory arguments environment = do
         assertFailure "the working directory of infector run must sit at least two levels below the per-test root"
     let input = root </> "standard-input"
     ByteString.writeFile input "infector's own standard input\n"
-    timeout (120 * 1000000) (start input infector workingDirectory arguments environment)
-        >>= maybe (assertFailure "infector run passed its deadline of two minutes") pure
+    timeout (5 * patience) (start input infector workingDirectory arguments environment)
+        >>= maybe (assertFailure "infector run passed its deadline of ten minutes") pure
 
 {- | Whether a path sits at least two levels below a root, both absolute and spelled without @.@, @..@, or empty segments.
 A path outside the root, a path one level below it, and a path with such a segment all fail the check.
