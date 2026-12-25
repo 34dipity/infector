@@ -59,7 +59,7 @@ interpreterRunTests =
         , testCase "a deadline ends the suite and its child" deadlineEndsChild
         , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
         , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
-        , testCase "counts an output file that the suite removed by its path, and ends the suite and its children at the output cap" removedOutputCap
+        , testCase "counts an output file that the suite removed by its path as its first action, and ends the suite and its children at the output cap" removedOutputCap
         , testCase "answers that a suite didn't start for an output file that the interpreter can write and can't read, and no process ran" unreadableOutput
         , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
@@ -161,17 +161,18 @@ A run that the cap leaves alone gives no answer before the wait's bound, and the
 The stand-in writes a bounded amount, since an endless write would fill the disk of a host whose interpreter has no cap.
 -}
 outputCapEndsGroup :: Assertion
-outputCapEndsGroup = floodedBy bothStreams (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
+outputCapEndsGroup = floodedBy (const []) (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
 
 {- | The same stand-in as the one run of a concurrent request, which the campaign sends for its check of interference.
 The worker that waits for the run ends its group at the cap and answers as the single request does.
 -}
 scheduledOutputCap :: Assertion
-scheduledOutputCap = floodedBy bothStreams (\run output errors -> AwaitRun (ScheduledRun (30 * patience) run output errors (\_ _ reply -> reply) :| []))
+scheduledOutputCap = floodedBy (const []) (\run output errors -> AwaitRun (ScheduledRun (30 * patience) run output errors (\_ _ reply -> reply) :| []))
 
-{- | The stand-in writes half of the cap to its standard error and then removes its standard output file by its path.
-It then writes one byte more than the other half to its standard output, through the descriptor that it got at its start.
+{- | The stand-in removes its standard output file by its path as its first action, before it starts its children.
+It then floods both streams, and its standard output goes through the descriptor that it got at its start.
 The removed file keeps growing, so the cap ends the run as it ends any other.
+The interpreter opened both files for reading before the process existed, so the verdict depends on no order of the two processes.
 An interpreter that reads the sizes by the two paths fails the request at its first poll after the removal.
 -}
 removedOutputCap :: Assertion
@@ -196,28 +197,26 @@ unreadableOutput = withBase $ \base -> do
     sizes <- traverse (fmap fileSize . getFileStatus) unreadable
     (results, ran, sizes) @?= (replicate 2 (Right (Answered Nothing)), False, [7, 7])
 
--- | The writes of a stand-in that floods both streams, whatever the path of its standard output is.
-bothStreams :: FilePath -> [String]
-bothStreams _ = [flood "standard-output-line" (outputCap `div` 2), flood "standard-error-line" (outputCap - outputCap `div` 2 + 1) <> " 1>&2"]
+-- | The writes of a stand-in that floods both streams: half of the cap to its standard output, and one byte more than the other half to its standard error.
+bothStreams :: [String]
+bothStreams = [flood "standard-output-line" (outputCap `div` 2), flood "standard-error-line" (outputCap - outputCap `div` 2 + 1) <> " 1>&2"]
 
--- | The writes of a stand-in that removes the file at this path, its standard output, between them.
+-- | The first line of a stand-in that removes the file at this path, its standard output, before any other action.
 removingOutput :: FilePath -> [String]
-removingOutput standardOutput =
-    [ flood "standard-error-line" (outputCap `div` 2) <> " 1>&2"
-    , "/bin/rm " <> quoted standardOutput
-    , flood "standard-output-line" (outputCap - outputCap `div` 2 + 1)
-    ]
+removingOutput standardOutput = ["/bin/rm " <> quoted standardOutput]
 
 -- | A command that writes this many bytes of this line, repeated, to its standard output.
 flood :: String -> Int -> String
 flood line count = "/usr/bin/yes " <> line <> " | /usr/bin/head -c " <> show count
 
--- | The flooding stand-in with the writes for its standard output's path, under the request that this function gives for its run and its two output files.
+{- | The flooding stand-in under the request that this function gives for its run and its two output files.
+The stand-in begins with the first lines for its standard output's path, and then it starts its children and floods both streams.
+-}
 floodedBy :: (FilePath -> [String]) -> (SuiteRun -> FilePath -> FilePath -> Step (Waited (Maybe DeadlineRunEnding))) -> Assertion
-floodedBy writes requested = withBase $ \base -> withStandInPipes base "flood" $ \pipes -> exclusively $ do
+floodedBy first requested = withBase $ \base -> withStandInPipes base "flood" $ \pipes -> exclusively $ do
     let suite = base </> "flooding-suite"
         run = requested (plainRun base suite []) (base </> "stdout") (base </> "stderr")
-    standIn suite (startChildren "flood" pipes <> writes (base </> "stdout") <> ["wait \"$!\""])
+    standIn suite (first (base </> "stdout") <> startChildren "flood" pipes <> bothStreams <> ["wait \"$!\""])
     ending <- within (perform run)
     started <- startedWithin pipes
     ended <- endedWithin pipes
