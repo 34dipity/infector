@@ -59,6 +59,7 @@ interpreterRunTests =
         , testCase "a deadline ends the suite and its child" deadlineEndsChild
         , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
         , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
+        , testCase "counts an output file that the suite removed by its path, and ends the suite and its children at the output cap" removedOutputCap
         , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
 
@@ -159,30 +160,48 @@ A run that the cap leaves alone gives no answer before the wait's bound, and the
 The stand-in writes a bounded amount, since an endless write would fill the disk of a host whose interpreter has no cap.
 -}
 outputCapEndsGroup :: Assertion
-outputCapEndsGroup = floodedBy (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
+outputCapEndsGroup = floodedBy bothStreams (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
 
 {- | The same stand-in as the one run of a concurrent request, which the campaign sends for its check of interference.
 The worker that waits for the run ends its group at the cap and answers as the single request does.
 -}
 scheduledOutputCap :: Assertion
-scheduledOutputCap = floodedBy (\run output errors -> AwaitRun (ScheduledRun (30 * patience) run output errors (\_ _ reply -> reply) :| []))
+scheduledOutputCap = floodedBy bothStreams (\run output errors -> AwaitRun (ScheduledRun (30 * patience) run output errors (\_ _ reply -> reply) :| []))
 
--- | The flooding stand-in under the request that this function gives for its run and its two output files.
-floodedBy :: (SuiteRun -> FilePath -> FilePath -> Step (Waited (Maybe DeadlineRunEnding))) -> Assertion
-floodedBy requested = withBase $ \base -> withStandInPipes base "flood" $ \pipes -> exclusively $ do
+{- | The stand-in writes half of the cap to its standard error and then removes its standard output file by its path.
+It then writes one byte more than the other half to its standard output, through the descriptor that it got at its start.
+The removed file keeps growing, so the cap ends the run as it ends any other.
+An interpreter that reads the sizes by the two paths fails the request at its first poll after the removal.
+-}
+removedOutputCap :: Assertion
+removedOutputCap = floodedBy removingOutput (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
+
+-- | The writes of a stand-in that floods both streams, whatever the path of its standard output is.
+bothStreams :: FilePath -> [String]
+bothStreams _ = [flood "standard-output-line" (outputCap `div` 2), flood "standard-error-line" (outputCap - outputCap `div` 2 + 1) <> " 1>&2"]
+
+-- | The writes of a stand-in that removes the file at this path, its standard output, between them.
+removingOutput :: FilePath -> [String]
+removingOutput standardOutput =
+    [ flood "standard-error-line" (outputCap `div` 2) <> " 1>&2"
+    , "/bin/rm " <> quoted standardOutput
+    , flood "standard-output-line" (outputCap - outputCap `div` 2 + 1)
+    ]
+
+-- | A command that writes this many bytes of this line, repeated, to its standard output.
+flood :: String -> Int -> String
+flood line count = "/usr/bin/yes " <> line <> " | /usr/bin/head -c " <> show count
+
+-- | The flooding stand-in with the writes for its standard output's path, under the request that this function gives for its run and its two output files.
+floodedBy :: (FilePath -> [String]) -> (SuiteRun -> FilePath -> FilePath -> Step (Waited (Maybe DeadlineRunEnding))) -> Assertion
+floodedBy writes requested = withBase $ \base -> withStandInPipes base "flood" $ \pipes -> exclusively $ do
     let suite = base </> "flooding-suite"
-        half = outputCap `div` 2
         run = requested (plainRun base suite []) (base </> "stdout") (base </> "stderr")
-    standIn suite $
-        startChildren "flood" pipes
-            <> [ "/usr/bin/yes standard-output-line | /usr/bin/head -c " <> show half
-               , "/usr/bin/yes standard-error-line | /usr/bin/head -c " <> show (outputCap - half + 1) <> " 1>&2"
-               , "wait \"$!\""
-               ]
-    ending <- within (answered =<< answer run)
+    standIn suite (startChildren "flood" pipes <> writes (base </> "stdout") <> ["wait \"$!\""])
+    ending <- within (perform run)
     started <- startedWithin pipes
     ended <- endedWithin pipes
-    (ending, started, ended) @?= (Just (Just (RunEndedAs ExceededOutputLimit)), Just "flood", True)
+    (ending, started, ended) @?= (Just (Right (Answered (Just (RunEndedAs ExceededOutputLimit)))), Just "flood", True)
 
 -- | A minimal run of this stand-in with these arguments in the base directory.
 plainRun :: FilePath -> FilePath -> [String] -> SuiteRun
