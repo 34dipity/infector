@@ -65,6 +65,43 @@ Run `mise run test:distribution-ghc-9.10` to install the CLI from its source arc
 `mise run test:compilers` runs `mise run test:compatibility` and then those two tasks.
 The table `vars` of `mise.toml` names each of those compilers with its cabal-install once, and the tasks read the pair from there.
 
+## Keep the user guide equal to the code
+
+The [user guide](docs/README.md) holds three fenced blocks that the fast suites render from the code.
+A case of `infector:test:infector-test` compares the block of the usage text under `Look up an option`.
+A case of `infector-plugin:test:infector-plugin-compile-test` compares the operator IDs and the rows of replacements under `Look up an operator`.
+After a change to the usage text or to the operator catalog, paste the expected blocks of the failing case into the guide.
+Each case reads `docs/README.md` from its package directory, and both packages ship the guide.
+
+## Verify the source distributions
+
+From the checkout, run `mise run test:distribution` to build both archives and test them outside the source tree.
+The check installs the CLI from its own archive and exercises a surviving mutation before and after adding a boundary assertion.
+
+## Build the API reference
+
+From the checkout, generate the documentation archives for Hackage with the following command.
+
+```sh
+cabal run docs/haddock-links.hs -- build --project-file=cabal.project.haddock --haddock-for-hackage infector:lib:infector infector-plugin:lib:infector-plugin
+```
+
+The renderer supplies its absolute executable path so Cabal can use it in dependency build directories.
+Cabal writes both archives to `dist-newstyle`.
+Run `mise run test:docs` to check the module pages, source listings, assets, and Quick Jump entries from fresh source distributions.
+Run `mise run test:links` to check the links in the Markdown documentation, including external sites.
+After publishing each source package, pass its documentation archive to `cabal upload --documentation --publish`.
+The user guide gives the [command for an unpacked source distribution](docs/README.md#build-the-api-reference).
+
+## Verify upstream suites
+
+From the Infector checkout, run `mise run test:upstream` to fetch the pinned Parsec and containers commits over HTTPS with Git.
+The task runs the public suites before checking each mutation and Infector's regression cases.
+The checker uses QuickCheck replay seed `42` for plain builds, instrumented builds, and builds with a source patch.
+On failure, the checker prints the path to the temporary workspace and keeps the test output.
+Use the commands below to replay a single change in the corresponding repository.
+For a failing QuickCheck property, inspect its counterexample in the reported output before starting another campaign.
+
 ## Prepare a GitHub release
 
 Release Please opens or updates one pull request for the CLI and the bundled plugin when release-worthy Conventional Commits reach `main`.
@@ -144,7 +181,7 @@ mise x -- cabal upload --publish "infector-plugin-$version.tar.gz" &&
 
 When resuming an interrupted release, open `https://hackage.haskell.org/package/infector-plugin-$version` and publish the CLI after the page exists.
 
-Then upload both documentation archives as described in [Build the API reference](docs/README.md#build-the-api-reference).
+Then upload both documentation archives as described in [Build the API reference](#build-the-api-reference).
 Authenticate with a Hackage API token through `--token` or the `token` field of the Cabal configuration.
 
 ## Verify the release assets
