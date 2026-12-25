@@ -336,26 +336,39 @@ An interruption with undecided mutants uses native format 4 or 5 and counts them
 The Stryker report shows each undecided mutant as `Pending`.
 The native report of an interrupted campaign records 128 plus the signal number as its `exit-code`.
 
-## Verify the source distributions
+## Check a pull request
 
-From the checkout, run `mise run test:distribution` to build both archives and test them outside the source tree.
-The check installs the CLI from its own archive and exercises a surviving mutation before and after adding a boundary assertion.
+A check of a pull request measures the mutations on the lines that the pull request changes.
+Run the following command in a clone that has the head of the pull request checked out.
+
+```sh
+infector run --since "$(git merge-base origin/main HEAD)" --min-score 80 --report json=dist-infector/report.json
+```
+
+Replace `origin/main` with the base branch of the pull request and `80` with your threshold.
+Without `--min-score`, the tests must detect every mutation that counts toward the score.
+
+Pass the merge base of the base branch and the head, which `git merge-base` prints.
+`--since` compares the working tree with that one commit, so the commit decides which lines count.
+From the merge base, the lines that differ are the lines that the pull request changes.
+From the tip of a base branch that gained commits after the fork, they also include lines that the base branch alone changed.
+The working tree still holds the old text of such a line, so the line differs from the tip.
+
+The job must fetch the base branch and the history of both branches down to their merge base.
+A clone of the whole history holds both, and `actions/checkout` makes one with `fetch-depth: 0`.
+In a clone that lacks that history, `git merge-base` prints nothing, and `infector` exits with status 64 for the empty value.
+
+The job reads the exit status of the command.
+Status 0 means that the changed lines passed, including a pull request that changes no mutable line.
+Status 1 means that the score fell short of the threshold.
+Status 2 means that the score passed or had no data, but an inconclusive result remains.
+Statuses 3, 4, and 5 mean a failing baseline, a failing build, and an infrastructure error.
+Status 64 means a usage error, such as a commit that Git can't resolve.
+After a completed campaign, the native report lists the selected mutants with their statuses and records the exit status as its `exit-code`.
 
 ## Build the API reference
 
-From the checkout, generate the documentation archives for Hackage with the following command.
-
-```sh
-cabal run docs/haddock-links.hs -- build --project-file=cabal.project.haddock --haddock-for-hackage infector:lib:infector infector-plugin:lib:infector-plugin
-```
-
-The renderer supplies its absolute executable path so Cabal can use it in dependency build directories.
-Cabal writes both archives to `dist-newstyle`.
-Run `mise run test:docs` to check the module pages, source listings, assets, and Quick Jump entries from fresh source distributions.
-Run `mise run test:links` to check the links in the Markdown documentation, including external sites.
-After publishing each source package, pass its documentation archive to `cabal upload --documentation --publish`.
-
-An unpacked source distribution includes the same Haddock driver.
+An unpacked source distribution includes a Haddock driver.
 Run the following command in its root to generate the local reference.
 
 ```sh
