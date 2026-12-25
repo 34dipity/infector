@@ -17,6 +17,7 @@ import Data.ByteString qualified as ByteString
 import Data.Foldable (traverse_)
 import Data.Kind (Type)
 import Data.List (intercalate, sort)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -24,7 +25,7 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Text.Read (decimal)
 import Infector.Adapter.CampaignInterpreter (perform)
-import Infector.Core.CampaignProgram (Step (RunSuite, RunWithDeadline))
+import Infector.Core.CampaignProgram (ScheduledRun (ScheduledRun), Step (AwaitRun, RunSuite, RunWithDeadline))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Result (RunEnding (ExceededOutputLimit, TimedOut))
@@ -57,6 +58,7 @@ interpreterRunTests =
         , testCase "ends the suite's process when an exception interrupts the wait, and passes the exception on" interruptedWait
         , testCase "a deadline ends the suite and its child" deadlineEndsChild
         , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
+        , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
         , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
 
@@ -157,10 +159,20 @@ A run that the cap leaves alone gives no answer before the wait's bound, and the
 The stand-in writes a bounded amount, since an endless write would fill the disk of a host whose interpreter has no cap.
 -}
 outputCapEndsGroup :: Assertion
-outputCapEndsGroup = withBase $ \base -> withStandInPipes base "flood" $ \pipes -> exclusively $ do
+outputCapEndsGroup = floodedBy (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
+
+{- | The same stand-in as the one run of a concurrent request, which the campaign sends for its check of interference.
+The worker that waits for the run ends its group at the cap and answers as the single request does.
+-}
+scheduledOutputCap :: Assertion
+scheduledOutputCap = floodedBy (\run output errors -> AwaitRun (ScheduledRun (30 * patience) run output errors (\_ _ reply -> reply) :| []))
+
+-- | The flooding stand-in under the request that this function gives for its run and its two output files.
+floodedBy :: (SuiteRun -> FilePath -> FilePath -> Step (Waited (Maybe DeadlineRunEnding))) -> Assertion
+floodedBy requested = withBase $ \base -> withStandInPipes base "flood" $ \pipes -> exclusively $ do
     let suite = base </> "flooding-suite"
         half = outputCap `div` 2
-        run = RunWithDeadline (30 * patience) (plainRun base suite []) (base </> "stdout") (base </> "stderr") id
+        run = requested (plainRun base suite []) (base </> "stdout") (base </> "stderr")
     standIn suite $
         startChildren "flood" pipes
             <> [ "/usr/bin/yes standard-output-line | /usr/bin/head -c " <> show half
