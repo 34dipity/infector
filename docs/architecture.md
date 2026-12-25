@@ -301,6 +301,10 @@ GHC 9.10 holds the wrapper and the expression together in the one field of `Wrap
 Before it embeds a right-hand side, the plugin runs `lintExpr` on it once, with the Core's free variables in scope.
 A right-hand side that Lint rejects is an absorbed failure, so the module compiles unchanged and its manifest records `internal-error` with the binding's name and Lint's errors.
 Without that check, a probe built with a wrong type for `lookupEnv` reached the desugared module, and only a build with `-dcore-lint` refused it.
+Lint accepts consistent Core of any type, so the plugin then requires `eqType` to hold between `exprType` of the right-hand side and `idType` of its binder.
+A right-hand side of another type is an absorbed failure too, and the detail of the manifest names the binding and gives both types.
+Without that comparison, a probe built with `String` as the result of `unsafePerformIO` passed Lint, and a build with `-dcore-lint` failed after desugaring beside a manifest that said `instrumented`.
+The plugin builds each guard from its own probe and `Bool`, so the probe is the one binding whose Core type an imported entity can change.
 
 In experiment 2, the guards and the probe passed `-dcore-lint`, `-dstg-lint`, and `-dcmm-lint` at `-O0`, `-O1`, and `-O1 -fexpose-all-unfoldings`, and the program linked and ran, so the synthesis needs no fallback.
 The instrumented modules also passed `-fwrite-ide-info -fvalidate-ide-info` with valid scopes and no round-trip errors.
@@ -371,6 +375,8 @@ The generated `>>` occurrences of an expanded `do` block are a second exception,
 The plugin skips Template Haskell quotes and all code that splices and quasi-quotes produce.
 The typechecked tree carries no marker for splice output, and GHC gives every node of that output the span of the expression that the splice ran.
 The plugin records that span in `spliceRunAction`, which GHC calls once for each expression splice, declaration splice, and quasi-quote.
+GHC also calls that action for the expression of an `ANN` pragma, which applies `toAnnotationWrapper`.
+Such a run generates no code, so the plugin keeps no span for it, and a module with annotations and no splice lists no `splice` region.
 It keeps the spans in the module's Template Haskell state, `tcg_th_state`, and skips every node whose span lies inside one of them.
 The outermost node of a typed splice's output starts at the splice's dollar signs, two columns before the expression.
 The plugin thus widens each span by two columns to the left.
@@ -430,10 +436,16 @@ A named function in a `let` guard keeps its enclosing declaration path, as it do
 The plugin visits the guards and results of a [multi-way conditional](https://github.com/ghc/ghc/blob/ghc-9.14.1-release/docs/users_guide/exts/multiway_if.rst) in source order.
 Inside an ordinary `do` block, the plugin follows statement expansions and switches an identifier only when its resolved name and span also occur in the renamed source.
 The same check selects written elements from GHC's expansion of an [overloaded list](https://downloads.haskell.org/ghc/9.14.1/docs/users_guide/exts/overloaded_lists.html).
+A `rec` statement of an ordinary `do` block reaches the traversal through that expansion, so an operator inside the statement is a candidate.
+The traversal enters no expansion of an `mdo` block, so it skips the whole block.
+The traversal enters GHC's expansion of an expression only when the written form is an ordinary `do` block, a list, a record update, an infix use, or a section.
+It skips every other expansion, such as the expansion of a field selection under [`OverloadedRecordDot`](https://downloads.haskell.org/ghc/9.14.1/docs/users_guide/exts/overloaded_record_dot.html).
+The traversal keeps the patterns of a match as GHC gives them, so it skips the expression of a [view pattern](https://downloads.haskell.org/ghc/9.14.1/docs/users_guide/exts/view_patterns.html).
 The traversal also skips a function binding whose name GHC derived, such as the builder of a pattern synonym, whose `where` clause the user wrote.
 An occurrence in a skipped form is neither a mutant nor a rejected candidate.
 The manifest lists a skipped form as a skipped region when the form is a splice, a quote, a static form, arrow notation, or an unexpanded `do` block.
-The other skipped forms appear nowhere in the manifest, such as an unboxed sum, an implicit parameter binding, and a binding whose name GHC derived.
+The other skipped forms appear nowhere in the manifest.
+Among them are an unboxed sum, an implicit parameter binding, an `mdo` block, a binding whose name GHC derived, a field selection, and the expression of a view pattern.
 
 The plugin reads the module's source file again as the section on source positions describes.
 A file that it can't read again, whose digest differs from the source hash, or that isn't UTF-8 is an absorbed failure.
@@ -709,6 +721,23 @@ An assignment gives each input true, false, or a failure that names the input.
 Another property writes programs of Boolean functions from generated terms and compiles them with the plugin.
 It expects each projected term to be the term of a function or of a subterm.
 It also expects each certified mutant to print the lines that the evaluator gives for the original terms.
+Three more properties generate pairs of scalar terms, of integer terms, and of guard paths, each with a reference evaluator over the integers.
+An assignment of those gives each input an integer or a failure that names the input.
+The checker is to certify two scalar terms exactly when the evaluator gives both the same result for every assignment.
+The integer checker and the guard path checker refuse some equal pairs, so their properties expect no certified pair that the evaluator separates.
+They expect the evaluator's answer for two numbers, for two comparisons of the same operands, and for two paths whose conditions all relate the same two inputs.
+Both properties require pairs with a negative literal and pairs that differ in the boundary of one relation alone.
+The guard path property also requires pairs that the evaluator separates by the place of an end alone, where both paths reach ends of the same mark.
+A further property writes programs of integer calculations, scalar numbers, and guard paths from generated terms and compiles them with the plugin.
+Ten functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
+Those ten hold a negation, guards that end at `otherwise`, a match on the truth values, and arguments of `Int`, `Word`, `Char`, and `Bool`.
+Four more functions come from the generators without such a promise: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
+The property expects each projected term to be a reading of a part of one function, and each certified mutant to print the lines of the evaluators.
+The plugin proves a mutant of a path beyond 64 tokens in the branch notation, which the property passes over and a separate case pins.
+It also runs both mutants of each pair proof and expects the same lines from both.
+A copy of the sources whose checker read the strict relation of a guard path as the inclusive one failed the guard path property.
+A copy that read `l` of an integer comparison as the strict relation failed the integer property.
+A copy whose projection wrote a tested end, or a changed end, as a kept end failed the program property.
 Tests compare the parallel schedule with the serial model across every completion order of small generated campaigns.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
 The [switch coverage decision](adr/check-every-switch-before-skipping-tests.md) extends the [Boolean equivalence decision](adr/prove-boolean-equivalence-before-running-a-mutant.md).
@@ -2632,6 +2661,10 @@ Two of those entries come from `LINE` pragmas that name the module's own file by
 Unary negation, a module's own operator named `+`, and a module outside the mutable set yield no candidate.
 The fixture's written `Show` method prints `42` in the original build and `40` when its addition changes to subtraction.
 The pattern synonym builder has no entry in the manifest.
+The passed-over program holds a plus sign in an unboxed sum, one in an implicit parameter binding, and two in an `mdo` block.
+It also holds one in the record of a field selection and one in the expression of a view pattern.
+None of them has an entry in the manifest.
+Its two plus signs in a `rec` statement of a `do` block are mutants, and each changes its line.
 The constructor and tuple bindings have entries for the operators in their guards, results, and local functions.
 The addition in `[1, 40 + 2]` produces `[1, 38]` in both the active mutant and the patched build.
 The patch comparison also covers a plus sign in a pattern guard and in a `let` guard.
@@ -2647,12 +2680,16 @@ An expansion that changes the character next to the token records `preprocessed`
 The run with the id that a displaced or preprocessed candidate would have prints the baseline, and the program's accepted site changes its line in the same session.
 The splices program holds written conditions beside an expression splice, a declaration splice, a typed splice, and a quasi-quote that generate conditions and plus signs.
 Its manifest lists each splice as a skipped region and no candidate from splice output, and each written condition changes its line alone.
+The module ends with an `ANN` pragma, which adds no region.
+The annotations program holds an `ANN` pragma of the module and one of a binding beside a written condition, and its manifest lists the condition's mutant and no skipped region.
 The notations program holds plus signs below a negation and below a cost-center pragma, and each has a mutant at `-O0` and `-O1`.
 Its manifest lists the unexpanded `do` block, the arrow notation, the quote, and the static form as skipped regions without a candidate.
 Two tests of the validation pin `validation-exception` with the name of the failed step.
 One gives a preprocessed module a preprocessor that removes itself after its first run, and the other gives the desugarer `fromIntegral` in place of `+` under `-Widentities`.
 A third keeps `span-text-mismatch` for a replacement that a function-like macro intercepts, where the preprocessor exits with a failure.
 A helper plugin gives `lookupEnv` another result type before the plugin builds the probe, and the module then compiles unchanged with an `internal-error` manifest.
+A second helper gives `unsafePerformIO` the result type `String`, so the Core of the probe passes Lint with another type than its binder.
+The module compiles unchanged then too, and the detail of its `internal-error` manifest gives both types.
 The positions program holds plus signs after tabs, in a file with a byte order mark, and after characters beyond ASCII on their own lines and on earlier lines.
 Each of them stays a mutant.
 The scope program gives the replacement's spelling another meaning in each of six modules, and their candidates get `replacement-not-in-scope` with the expected details.
@@ -2814,7 +2851,6 @@ Process supervision has contract tests on real processes.
 They synchronize readiness through FIFOs, deadlines through injected timers, and process exit through the release of a `flock`, and they never sleep.
 
 The end-to-end fixtures cover tasty, hspec, a project with more than one package, and a source directory that a test suite shares with the library.
-They cover `-Werror`, Template Haskell, and data files.
 They also cover a test that starts its own package's executable, a mutant that never terminates, an unstable baseline, a failing baseline, and a broken build.
 A project whose `cabal.project` turns the plugin off in a `package` stanza expects an infrastructure error that names the stanza.
 A package with coverage turned on and a suite that clears `INFECTOR_ACTIVE` before the mutation site complete the set.
