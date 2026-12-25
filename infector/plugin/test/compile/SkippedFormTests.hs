@@ -101,6 +101,7 @@ skippedFormTests harness =
             [(shape, treatment shape) | shape <- [minBound .. maxBound]] @?= shapeTreatments
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.14" (namesNoTreatment "ghc-9.14")
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.12" (namesNoTreatment "ghc-9.12")
+        , testCase "names no treatment and no reason of a skip in the reading of GHC 9.10" (namesNoTreatment "ghc-9.10")
         ]
 
 {- | The reading of a series names neither a treatment nor a reason of a skip, so a change of a treatment edits 'treatment' alone.

@@ -124,9 +124,9 @@ import GHC.Types.Var (Id, varName)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
     Shape,
-    StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, NamedStatement, OpaqueStatement, ParallelStatement, TransformStatement),
+    StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, NamedStatement, ParallelStatement, TransformStatement),
     Treatment (Enter, PassOver, Skip),
-    TypedForm (Application, Around, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Named, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Unentered, Variable, Wrapped),
+    TypedForm (Application, Around, Case, Conditional, ConstructorUse, Do, Expansion, Lambda, Let, List, MultiWayIf, Named, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
     treatment,
  )
 import Infector.Ghc.MethodDeclarations (MethodDeclarations, methodParent)
@@ -309,7 +309,6 @@ statement visit filters context site original = case statementForm original of
         rewrittenUsing <- expression visit context using
         rewrittenKey <- traverse (expression visit context) key
         pure $! rebuild rewrittenQualifiers rewrittenUsing rewrittenKey
-    OpaqueStatement -> pure original
     NamedStatement shape -> treated visit site shape original (pure original)
   where
     parallelBlock :: ParStmtBlock GhcTc GhcTc -> TcM (ParStmtBlock GhcTc GhcTc)
@@ -344,7 +343,6 @@ expressionAt visit context node
 
 expressionBody :: Visitor -> Context -> LHsExpr GhcTc -> TcM (LHsExpr GhcTc)
 expressionBody visit context node@(L location body) = case typedForm body of
-    Inert -> skip
     Variable _ -> visitIdentifierOr skip
     Lambda extension variant group -> rebuilt (HsLam extension variant <$!> matchGroup visit context group)
     Application extension applied argument -> rebuilt $ do
@@ -397,8 +395,6 @@ expressionBody visit context node@(L location body) = case typedForm body of
         fromWritten written = enterExpansion (writtenUses written visit) context
         enterExpansion action inner = rebuilt ((\(L _ rewritten) -> XExpr (ExpandedThingTc original rewritten)) <$!> expression action inner (L location expanded))
     ConstructorUse{} -> visitIdentifierOr skip
-    Enclosing inner enclose -> rebuilt (enclose <$!> expression visit context inner)
-    Unentered reason -> node <$ visitSkipped visit reason (getLocA node)
     Named shape -> treated visit (getLocA node) shape node skip
     Around shape inner enclose -> treated visit (getLocA node) shape node (rebuilt (enclose <$!> expression visit context inner))
   where
@@ -620,7 +616,6 @@ usedIdentifier node@(L location body) = case typedForm body of
     Parenthesized _ inner -> usedIdentifier inner
     RecordConstruction (XExpr (ConLikeTc (RealDataCon constructor) [] [])) name _ -> Just (getLocA name, idHsWrapper, getName constructor)
     RecordConstruction{} -> Nothing
-    Inert -> Nothing
     Lambda{} -> Nothing
     Application{} -> Nothing
     Tuple{} -> Nothing
@@ -632,8 +627,6 @@ usedIdentifier node@(L location body) = case typedForm body of
     List{} -> Nothing
     Signature{} -> Nothing
     Sequence{} -> Nothing
-    Enclosing{} -> Nothing
-    Unentered{} -> Nothing
     Named{} -> Nothing
     Around{} -> Nothing
   where

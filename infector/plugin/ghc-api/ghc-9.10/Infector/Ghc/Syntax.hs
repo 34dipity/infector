@@ -1,5 +1,6 @@
 {- | The syntax that GHC 9.10 spells differently from GHC 9.12 or GHC 9.14, read into the forms and values that the shared modules match on.
-Each case over an expression or a statement names every constructor, so a constructor that a later GHC adds stops the compilation until this module decides about it.
+Each case over an expression or a statement names every constructor, so a constructor that a later GHC adds stops the compilation until this module reads it into a form.
+A form names what a node is and holds its children, and the shared module "Infector.Ghc.ExpressionForm" decides what the traversal does with each shape.
 The extension constructor of a typechecked statement has a strict field without values.
 GHC 9.10 reports an alternative for that constructor as redundant, so the case over statements leaves the constructor out.
 -}
@@ -101,34 +102,34 @@ import GHC.Unit.Module.Imported (ImportedMods)
 import GHC.Unit.Types (Module)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
-    StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, OpaqueStatement, ParallelStatement, TransformStatement),
-    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Unentered, Variable, Wrapped),
+    Shape (ApplicativeStatement, ArrowProcedure, BinaryTick, Hole, Literal, MultiWayIfWithoutAlternatives, Negation, OverloadedLiteral, ParallelStatementWithoutBlocks, Pragma, RecordSelector, RecursiveStatement, StaticPointer, Tick, TypedQuote, TypedSplice, UnboxedSum, UntypedQuote),
+    StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, NamedStatement, ParallelStatement, TransformStatement),
+    TypedForm (Application, Around, Case, Conditional, ConstructorUse, Do, Expansion, Lambda, Let, List, MultiWayIf, Named, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
  )
-import Infector.Protocol.Manifest (SkipReason (ArrowNotation, StaticForm, TemplateQuote))
 import Language.Haskell.Syntax.Extension (XMultiIf, XParStmt, dataConCantHappen)
 
 typedForm :: HsExpr GhcTc -> TypedForm
 typedForm expression = case expression of
     HsVar _ (L _ identifier) -> Variable identifier
-    HsUnboundVar{} -> Inert
-    HsRecSel{} -> Inert
+    HsUnboundVar{} -> Named Hole
+    HsRecSel{} -> Named RecordSelector
     HsOverLabel impossible _ _ -> dataConCantHappen impossible
     HsIPVar impossible _ -> dataConCantHappen impossible
-    HsOverLit{} -> Inert
-    HsLit{} -> Inert
+    HsOverLit{} -> Named OverloadedLiteral
+    HsLit{} -> Named Literal
     HsLam extension variant group -> Lambda extension variant group
     HsApp extension applied argument -> Application extension applied argument
     HsAppType argument applied syntax -> TypeApplication argument applied syntax
     OpApp impossible _ _ _ -> dataConCantHappen impossible
-    NegApp extension inner negation -> Enclosing inner (\rewritten -> NegApp extension rewritten negation)
+    NegApp extension inner negation -> Around Negation inner (\rewritten -> NegApp extension rewritten negation)
     HsPar extension inner -> Parenthesized extension inner
     SectionL impossible _ _ -> dataConCantHappen impossible
     SectionR impossible _ _ -> dataConCantHappen impossible
     ExplicitTuple extension arguments boxity -> Tuple extension arguments boxity
-    ExplicitSum{} -> Inert
+    ExplicitSum extension alternative arity inner -> Around UnboxedSum inner (ExplicitSum extension alternative arity)
     HsCase extension scrutinee group -> Case extension scrutinee group
     HsIf extension condition consequent alternative -> Conditional extension condition consequent alternative
-    HsMultiIf extension alternatives -> maybe Inert (MultiWayIf extension) (nonEmpty alternatives)
+    HsMultiIf extension alternatives -> maybe (Named MultiWayIfWithoutAlternatives) (MultiWayIf extension) (nonEmpty alternatives)
     HsLet extension binds inner -> Let extension binds inner
     HsDo extension flavour qualifiers -> Do extension flavour qualifiers
     ExplicitList extension elements -> List extension elements
@@ -138,20 +139,20 @@ typedForm expression = case expression of
     HsProjection impossible _ -> dataConCantHappen impossible
     ExprWithTySig extension inner signature -> Signature extension inner signature
     ArithSeq extension conversion terms -> Sequence extension conversion terms
-    HsTypedBracket{} -> Unentered TemplateQuote
-    HsUntypedBracket{} -> Unentered TemplateQuote
-    HsTypedSplice{} -> Inert
+    HsTypedBracket extension inner -> Around TypedQuote inner (HsTypedBracket extension)
+    HsUntypedBracket{} -> Named UntypedQuote
+    HsTypedSplice{} -> Named TypedSplice
     HsUntypedSplice impossible _ -> dataConCantHappen impossible
-    HsProc{} -> Unentered ArrowNotation
-    HsStatic{} -> Unentered StaticForm
-    HsPragE extension pragma inner -> Enclosing inner (HsPragE extension pragma)
+    HsProc{} -> Named ArrowProcedure
+    HsStatic extension inner -> Around StaticPointer inner (HsStatic extension)
+    HsPragE extension pragma inner -> Around Pragma inner (HsPragE extension pragma)
     HsEmbTy impossible _ -> dataConCantHappen impossible
     XExpr extension -> case extension of
         WrapExpr (HsWrap wrapper inner) -> Wrapped wrapper inner
         ExpandedThingTc original expanded -> Expansion original expanded
         ConLikeTc constructor variables arguments -> ConstructorUse constructor variables arguments
-        HsTick{} -> Inert
-        HsBinTick{} -> Inert
+        HsTick tickish inner -> Around Tick inner (XExpr . HsTick tickish)
+        HsBinTick whenTrue whenFalse inner -> Around BinaryTick inner (XExpr . HsBinTick whenTrue whenFalse)
 
 renamedForm :: HsExpr GhcRn -> RenamedForm
 renamedForm expression = case expression of
@@ -202,10 +203,10 @@ statementForm statement = case statement of
     BindStmt extension pattern_ value -> BindStatement extension pattern_ value
     BodyStmt extension condition sequencing guarding -> BodyStatement extension condition sequencing guarding
     LetStmt extension binds -> LetStatement extension binds
-    ParStmt extension blocks mzip bind -> maybe OpaqueStatement (\present -> ParallelStatement extension present mzip bind) (nonEmpty blocks)
+    ParStmt extension blocks mzip bind -> maybe (NamedStatement ParallelStatementWithoutBlocks) (\present -> ParallelStatement extension present mzip bind) (nonEmpty blocks)
     TransStmt{trS_stmts = qualifiers, trS_using = using, trS_by = key} -> TransformStatement qualifiers using key (\rewrittenQualifiers rewrittenUsing rewrittenKey -> statement{trS_stmts = rewrittenQualifiers, trS_using = rewrittenUsing, trS_by = rewrittenKey})
-    ApplicativeStmt{} -> OpaqueStatement
-    RecStmt{} -> OpaqueStatement
+    ApplicativeStmt{} -> NamedStatement ApplicativeStatement
+    RecStmt{} -> NamedStatement RecursiveStatement
 
 -- | The expression under the wrapper, which GHC 9.10 holds in one field of its constructor.
 wrapExpression :: HsWrapper -> HsExpr GhcTc -> HsExpr GhcTc

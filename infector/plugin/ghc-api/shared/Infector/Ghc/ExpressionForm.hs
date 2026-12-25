@@ -126,12 +126,10 @@ treatment shape = case shape of
     ApplicativeStatement -> PassOver
     ParallelStatementWithoutBlocks -> PassOver
 
--- | A typechecked expression by the form that decides how the traversal treats it, with the fields of GHC's constructor.
+-- | A typechecked expression by the form that names what it is, with the fields of GHC's constructor.
 type TypedForm :: Type
 data TypedForm
-    = -- | A form that the traversal never enters, such as a literal, a hole, a splice, a tick, or a record selector.
-      Inert
-    | Variable Id
+    = Variable Id
     | Lambda (XLam GhcTc) HsLamVariant (MatchGroup GhcTc (LHsExpr GhcTc))
     | Application (XApp GhcTc) (LHsExpr GhcTc) (LHsExpr GhcTc)
     | TypeApplication (XAppTypeE GhcTc) (LHsExpr GhcTc) (LHsWcType (NoGhcTc GhcTc))
@@ -151,10 +149,6 @@ data TypedForm
     | -- | The expansion of a renamed form that the type checker replaced.
       Expansion HsThingRn (HsExpr GhcTc)
     | ConstructorUse ConLike [TcTyVar] [Scaled TcType]
-    | -- | A form around one expression, such as a negation or a pragma, with the form around a replacement of that expression.
-      Enclosing (LHsExpr GhcTc) (LHsExpr GhcTc -> HsExpr GhcTc)
-    | -- | A written notation that the traversal doesn't enter, with the reason that the manifest gives for its region.
-      Unentered SkipReason
     | -- | A form by its shape alone, which holds no expression for the traversal.
       Named Shape
     | -- | A form of this shape around one expression, with the form around a replacement of that expression.
@@ -168,12 +162,10 @@ data RenamedForm
     | RightSection (LHsExpr GhcRn) (LHsExpr GhcRn)
     | NotInfix
 
--- | A typechecked statement of a guard or a comprehension by the form that decides how the traversal treats it, with the fields of GHC's constructor that the traversal reads.
+-- | A typechecked statement of a guard or a comprehension by the form that names what it is, with the fields of GHC's constructor that the traversal reads.
 type StatementForm :: Type
 data StatementForm
-    = -- | A statement that the traversal never enters, such as a recursive one.
-      OpaqueStatement
-    | -- | A statement by its shape alone, which holds no part for the traversal.
+    = -- | A statement by its shape alone, which holds no part for the traversal.
       NamedStatement Shape
     | LastStatement (XLastStmt GhcTc GhcTc (LHsExpr GhcTc)) (LHsExpr GhcTc) (Maybe Bool) (SyntaxExpr GhcTc)
     | BindStatement (XBindStmt GhcTc GhcTc (LHsExpr GhcTc)) (LPat GhcTc) (LHsExpr GhcTc)
