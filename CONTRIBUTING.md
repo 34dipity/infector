@@ -150,16 +150,30 @@ Authenticate with a Hackage API token through `--token` or the `token` field of 
 ## Verify the release assets
 
 Each release attaches both archives, a CycloneDX bill of materials for each, their `SHA256SUMS` file, and the Sigstore bundles of the attestations.
-Pass a bundle to `gh attestation verify` with `--bundle` to verify an asset without the attestation API.
 Set `version` to the release's version, for example with `version=$(cat version.txt)` in a checkout of its tag.
-The first command checks that an asset came from the attestation workflow at the release tag.
-The second checks that the same workflow attested a bill of materials for the archive.
-Run both for each archive, and the first for each bill.
-The attestations of `v0.1.0` record the repository as `P4suta/infector`, the name it had at signing, so pass that name in both options for that release.
+The commands read the archives, the bills, and the bundles from the current directory, and the first line fetches the missing ones.
+
+The first loop checks that each archive and each bill came from the attestation workflow at the release tag.
+The second checks that the same workflow attested a bill of materials for each archive.
+Each command reads its attestation from an attached bundle and prints the identifier of the repository that the certificate records.
+Compare each printed identifier with `1485869090`, the identifier of this repository, which a rename keeps.
+
+With `--bundle`, `gh attestation verify` compares `--repo` with the repository's name at signing.
+It can't detect a rename or another repository under that name, so the identifier carries the proof.
+Set `repository` to the name at signing, which is `P4suta/infector` for `v0.1.0` and `34dipity/infector` for each later release.
 
 ```sh
-gh attestation verify "infector-$version.tar.gz" --repo 34dipity/infector \
-  --signer-workflow 34dipity/infector/.github/workflows/attest-source-archives.yml --source-ref "refs/tags/v$version"
-gh attestation verify "infector-$version.tar.gz" --repo 34dipity/infector --predicate-type https://cyclonedx.org/bom \
-  --signer-workflow 34dipity/infector/.github/workflows/attest-source-archives.yml --source-ref "refs/tags/v$version"
+gh release download "v$version" --repo 34dipity/infector --skip-existing
+repository=34dipity/infector
+workflow="$repository/.github/workflows/attest-source-archives.yml"
+identifier='.[].verificationResult.signature.certificate.sourceRepositoryIdentifier'
+for asset in "infector-$version.tar.gz" "infector-plugin-$version.tar.gz" "infector-$version.cdx.json" "infector-plugin-$version.cdx.json"; do
+  gh attestation verify "$asset" --bundle "infector-$version.provenance.sigstore.json" --repo "$repository" \
+    --signer-workflow "$workflow" --source-ref "refs/tags/v$version" --format json --jq "$identifier"
+done
+for archive in "infector-$version.tar.gz" "infector-plugin-$version.tar.gz"; do
+  gh attestation verify "$archive" --bundle "$archive.bill.sigstore.json" --repo "$repository" \
+    --predicate-type https://cyclonedx.org/bom \
+    --signer-workflow "$workflow" --source-ref "refs/tags/v$version" --format json --jq "$identifier"
+done
 ```
