@@ -15,8 +15,8 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Traversable (for)
 import Harness (assembleRepository, locateEnvironment, withScratch)
-import Infector.Policy.Gate (Check (RunTool), Environment (Environment, repositoryRoot), Executable (executableName), Gate (gateDefaultTargets), Invocation (invocationArguments, invocationExecutable), plan)
-import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, lint, workflowSecurity, workflowSyntax)
+import Infector.Policy.Gate (Check (RunTool), Environment (Environment, repositoryRoot), Executable (executableName), Gate (gateDefaultTargets, gateName), GateName (gateNameText), Invocation (invocationArguments, invocationExecutable), plan)
+import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, lint, workflowSecurity, workflowSyntax)
 import Infector.Policy.Run (discover)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, emptyPermissions, setOwnerExecutable, setOwnerReadable, setPermissions)
 import System.Environment (lookupEnv)
@@ -60,6 +60,8 @@ requiredTaskTests =
                 , Text.replace "'''" "\"\"\""
                 ]
                 @?= [True, False, False, False]
+        , testCase "counts every gate as one that the required task restates or as one that the compiled command alone runs" $
+            sort (map (gateNameText . gateName) restated <> gatesThatTheCompiledCommandAloneRuns) @?= sort (map (gateNameText . gateName) gates)
         ]
   where
     toolsOf :: [Run] -> [String]
@@ -67,6 +69,9 @@ requiredTaskTests =
 
     commandOf :: Run -> (String, [String])
     commandOf (tool, arguments, _) = (tool, arguments)
+
+    gatesThatTheCompiledCommandAloneRuns :: [Text]
+    gatesThatTheCompiledCommandAloneRuns = ["ghc-free-components", "listed-test-suites", "warnings", "guarded-ignores"]
 
     filesThatSeparateTheSelectionRules :: [FilePath]
     filesThatSeparateTheSelectionRules =
@@ -80,9 +85,13 @@ requiredTaskTests =
 type Run :: Type
 type Run = (String, [String], [FilePath])
 
+-- | The six gates that the required task restates.
+restated :: [Gate]
+restated = [formatHaskell, formatCabal, lint, corePurity, workflowSyntax, workflowSecurity]
+
 -- | The runs that the six gates plan over their default targets in a repository, in ascending order, or the refusal of a gate.
 gateRuns :: Environment -> IO (Either String [Run])
-gateRuns environment = fmap (sort . concat) . sequenceA <$> traverse runsOf [formatHaskell, formatCabal, lint, corePurity, workflowSyntax, workflowSecurity]
+gateRuns environment = fmap (sort . concat) . sequenceA <$> traverse runsOf restated
   where
     runsOf :: Gate -> IO (Either String [Run])
     runsOf gate = do
