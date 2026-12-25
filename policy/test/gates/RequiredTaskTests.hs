@@ -16,10 +16,10 @@ import Harness (assembleRepository, locateEnvironment, withScratch)
 import Infector.Policy.Gate (Check (RunTool), Environment (Environment, repositoryRoot), Executable (executableName), Gate (gateDefaultTargets), Invocation (invocationArguments, invocationExecutable), plan)
 import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, lint, workflowSecurity, workflowSyntax)
 import Infector.Policy.Run (discover)
-import System.Directory (canonicalizePath, createDirectory, emptyPermissions, setOwnerExecutable, setOwnerReadable, setPermissions)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, emptyPermissions, setOwnerExecutable, setOwnerReadable, setPermissions)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (ExitSuccess))
-import System.FilePath (takeFileName, (</>))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.Process (CreateProcess (cwd, env), proc, readCreateProcessWithExitCode)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase, (@?=))
@@ -28,10 +28,12 @@ requiredTaskTests :: TestTree
 requiredTaskTests =
     testGroup
         "required task"
-        [ testCase "starts each run that the six gates plan" . withScratch $ \scratch -> do
+        [ testCase "starts each run that the six gates plan, also over files that separate the selection rules" . withScratch $ \scratch -> do
             environment <- locateEnvironment
             script <- requiredScript environment
             repository <- canonicalizePath =<< assembleRepository environment scratch
+            for_ filesThatSeparateTheSelectionRules $ \file ->
+                createDirectoryIfMissing True (takeDirectory (repository </> file)) *> ByteString.writeFile (repository </> file) ""
             expected <- either assertFailure pure =<< gateRuns (Environment repository [])
             started <- taskRuns scratch repository script [(tool, 0) | tool <- toolsOf expected]
             fmap (map commandOf) started @?= Right (map commandOf expected)
@@ -52,6 +54,14 @@ requiredTaskTests =
 
     commandOf :: Run -> (String, [String])
     commandOf (tool, arguments, _) = (tool, arguments)
+
+    filesThatSeparateTheSelectionRules :: [FilePath]
+    filesThatSeparateTheSelectionRules =
+        [ ".github/workflows/long-extension.yaml"
+        , "policy/src/Infector/Core/OutsideTheProduct.hs"
+        , "infector/unlisted/Source.hs"
+        , "infector/unlisted/description.cabal"
+        ]
 
 -- | One run of a tool: its name, its arguments before the separator @--@, and its files in ascending order.
 type Run :: Type
