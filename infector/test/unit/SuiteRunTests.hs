@@ -13,7 +13,7 @@ import Hedgehog (Gen, PropertyT, cover, evalEither, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
-import Infector.Core.CommandLine (DeadlinePolicy, defaultDeadlinePolicy, parseTimeoutFactor, parseTimeoutFloor)
+import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor, defaultDeadlinePolicy, parseTimeoutFactor, parseTimeoutFloor)
 import Infector.Core.EnvironmentChange (VariableChange (SetTo))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate))
 import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
@@ -85,12 +85,18 @@ suiteRunTests =
                 deadlines :: Maybe DeadlinePolicy -> Maybe [Int]
                 deadlines = fmap (\chosen -> map (deadlineUnder chosen) [0, 1666666666, 1666666667, 2000000000, 10 ^ (30 :: Int)])
             deadlines (Just defaultDeadlinePolicy) @?= Just [5000000, 5000000, 5000001, 6000000, maxBound]
-            (policy "3" "5", policy "003.0" "5.000000") @?= (Just defaultDeadlinePolicy, Just defaultDeadlinePolicy)
             deadlines (policy "1" "0") @?= Just [0, 1666667, 1666667, 2000000, maxBound]
             deadlines (policy "1.0000001" "0.000001") @?= Just [1, 1666667, 1666667, 2000001, maxBound]
             deadlines (policy "99999999999999999999" "0") @?= Just [0, maxBound, maxBound, maxBound, maxBound]
             deadlines (policy "1" "9223372036854.775806") @?= Just [maxBound - 1, maxBound - 1, maxBound - 1, maxBound - 1, maxBound]
             deadlines (policy "1" "99999999999999999999") @?= Just (replicate 5 maxBound)
+        , testCase "reads the default's factor and floor from the values 3 and 5 in each spelling" $ do
+            let bounds :: DeadlinePolicy -> (Rational, Integer)
+                bounds chosen = (deadlineFactor chosen, deadlineFloor chosen)
+                spelled :: [Maybe DeadlinePolicy]
+                spelled = [parseTimeoutFactor factor defaultDeadlinePolicy >>= parseTimeoutFloor floorSeconds | (factor, floorSeconds) <- [("3", "5"), ("003.0", "5.000000")]]
+            bounds defaultDeadlinePolicy @?= (3, 5000000)
+            map (fmap bounds) spelled @?= replicate 2 (Just (3, 5000000))
         , testCase "ends a polled run at its deadline or beyond the output cap, and at its deadline when both hold" $ do
             outputLimitBytes @?= 64 * 1048576
             [polledEnding 5000000 elapsed captured | elapsed <- [4999999999, 5000000000], captured <- [0, outputLimitBytes, outputLimitBytes + 1]]
