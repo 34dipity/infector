@@ -37,7 +37,7 @@ import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermi
 import System.FilePath ((</>))
 import System.IO (IOMode (ReadWriteMode), hPutStrLn, withFile)
 import System.IO.Error (isEOFError, isFullError)
-import System.Posix.Files (createNamedPipe)
+import System.Posix.Files (createNamedPipe, fileSize, getFileStatus, setFileMode)
 import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (nonBlock), OpenMode (ReadOnly), closeFd, createPipe, defaultFileFlags, dup, dupTo, fdToHandle, openFd, setFdOption, stdInput)
 import System.Posix.IO.ByteString qualified as Posix
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
@@ -60,6 +60,7 @@ interpreterRunTests =
         , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
         , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
         , testCase "counts an output file that the suite removed by its path, and ends the suite and its children at the output cap" removedOutputCap
+        , testCase "answers that a suite didn't start for an output file that the interpreter can write and can't read, and no process ran" unreadableOutput
         , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
 
@@ -175,6 +176,25 @@ An interpreter that reads the sizes by the two paths fails the request at its fi
 -}
 removedOutputCap :: Assertion
 removedOutputCap = floodedBy removingOutput (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
+
+{- | An output file that the interpreter can write and can't read, first as the standard output and then as the standard error.
+Each request answers that the suite didn't start, since the interpreter opens both files for reading before the process exists.
+The stand-in makes a sentinel file as its first action, and no sentinel may exist after the requests.
+A process that the interpreter ends before that action leaves no sentinel either, so each unreadable file must keep its seven bytes too.
+The interpreter truncates an output file on its way to the process's start, after both opens for reading.
+-}
+unreadableOutput :: Assertion
+unreadableOutput = withBase $ \base -> do
+    let suite = base </> "sentinel-suite"
+        sentinel = base </> "sentinel"
+        unreadable = [base </> "stdout-1", base </> "stderr-2"]
+        request (output, errors) = RunWithDeadline patience (plainRun base suite []) output errors id
+    standIn suite [": > " <> quoted sentinel, "exit 0"]
+    traverse_ (\path -> ByteString.writeFile path "earlier" >> setFileMode path 0o200) unreadable
+    results <- traverse (exclusively . perform . request) [(base </> "stdout-1", base </> "stderr-1"), (base </> "stdout-2", base </> "stderr-2")]
+    ran <- doesPathExist sentinel
+    sizes <- traverse (fmap fileSize . getFileStatus) unreadable
+    (results, ran, sizes) @?= (replicate 2 (Right (Answered Nothing)), False, [7, 7])
 
 -- | The writes of a stand-in that floods both streams, whatever the path of its standard output is.
 bothStreams :: FilePath -> [String]
