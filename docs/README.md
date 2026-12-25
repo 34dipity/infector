@@ -1,4 +1,4 @@
-# Reproduce mutation reports
+# Infector user guide
 
 Run `infector run` in the directory containing your Cabal project or standalone package.
 The command builds the project, applies ignore directives, and checks the remaining selected mutations for equivalence before starting any test executable.
@@ -32,6 +32,60 @@ If you supply `--plugin-package-db` and `--plugin-unit-id`, use a plugin that re
 Infector loads the registered shared library and leaves package resolution to the target project.
 A custom plugin receives `--require-module-option` and the session path as its external plugin options.
 It must honor the module's `Infector.Plugin` session option so that Cabal configurations can turn off instrumentation.
+
+## Look up an option
+
+`infector --help` prints the following text on standard output and exits with status 0.
+`infector run --help` and `infector help run` print the same text.
+
+```text
+Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...
+       infector --version
+
+Find changes to Haskell source that the project's tests miss.
+Skip test execution for Boolean edits proven equivalent.
+
+  -h, --help               show this help
+  --version                show the version of infector
+  --plugin-package-db DIR  the package database that holds the plugin's package
+  --plugin-unit-id ID      the unit id of the plugin's package
+  --mutate-package PACKAGE select mutable sources from this local Cabal package
+  --mutant ID              run only this mutant against the current tests
+  --group-duplicates       measure one representative of proven duplicate edits
+  --jobs N                 run at most N suites at once (default 1)
+  --min-score PCT          fail when the score falls below PCT percent (0 to 100)
+  --fresh                  reuse no journaled run and start another journal
+  --since REF              select mutations on lines changed since a Git commit
+  --report json=PATH       write the native report in JSON to PATH, once for each option
+  --report stryker=PATH    write a Stryker mutation testing report to PATH
+```
+
+An option takes its value after `=` in the same argument or as the next argument.
+A command line with an error exits with status 64 before any build.
+Standard error then shows one line that names the error and the same text after it.
+
+## Select the mutations to measure
+
+Without a selecting option, a campaign covers every mutation in the sources of the local packages that the test suites build.
+`--mutate-package`, `--mutant`, and `--since` each narrow that selection.
+
+`--mutate-package PACKAGE` limits the mutable sources to one local Cabal package, and the test suites of every local package still run.
+A name that matches no local package exits with status 64.
+
+`--mutant ID` selects the mutation with that ID, which each report and each progress line of a measured mutant gives.
+An ID that the current sources lack exits with status 64.
+
+`--since REF` selects the mutations on the lines that differ from a commit.
+It compares the working tree with one commit, the commit that Git resolves `REF` to.
+The comparison reads the files as they stand, so committed, staged, and unstaged changes all count.
+A line that the working tree adds or changes counts, and a removed line selects nothing.
+An untracked source file counts as changed in full, unless Git ignores the file.
+A commit that Git can't resolve ends the command with status 64 before any build.
+Standard error then shows a line such as `infector: can't resolve the Git commit missing-commit`.
+
+A campaign measures the mutations that every given option selects.
+`--mutant` and `--since` together select the intersection, so an ID on an unchanged line selects nothing.
+A selection without mutations prints `infector: 0 mutants selected` and exits with status 0.
 
 ## Ignore a mutation with a reason
 
