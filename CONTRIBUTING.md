@@ -172,6 +172,71 @@ infector run --mutate-package containers --mutant 42e88709453bf3ac
 
 Looking up the last of 1,023 keys takes 10 comparisons with `div` and 512 with `mod`.
 
+### Parsec
+
+At the root of haskell/parsec at 6845fdd1, replay each change alone.
+
+No public suite reaches the character literal boundary.
+
+```sh
+infector run --mutant 0af8b3a0b1adbef2
+```
+
+Quoted U+001A survives the public suites.
+
+```sh
+infector run --mutant 9a3c62599530446c
+```
+
+`Bug35` detects the subtraction in the numeric parser.
+
+```sh
+infector run --mutant 98f8c20725cac426
+```
+
+No public suite reaches the equality method for `ParseError`.
+
+```sh
+infector run --mutant 1c1c3c6d89fc01e7
+```
+
+The mutant compares the error positions with `/=`.
+
+```sh
+infector run --mutant 9c4242eb3f987805
+```
+
+The mutant compares the error messages with `/=`.
+
+```sh
+infector run --mutant 8cb7ef2505a2c3aa
+```
+
+Infector's equality test detects all three changes using errors with matching and differing positions and messages.
+
+No public suite reaches the tab stop calculation.
+
+```sh
+infector run --mutant 5aae69bc199c75b6
+```
+
+After one letter and a tab, `sourceColumn` returns 9 with `mod` and 10 with `div`.
+
+The mutant makes `javaStyle` match reserved words case-sensitively.
+
+```sh
+infector run --mutant 08849344d88d0305
+```
+
+The mutant makes `emptyDef` match reserved words case-insensitively.
+
+```sh
+infector run --mutant f5101a1b8246d83e
+```
+
+The public suites reach neither setting.
+Infector checks how each parser handles `"class"`, `"CLASS"`, and `"className"`.
+
 ## Prepare a GitHub release
 
 Release Please opens or updates one pull request for the CLI and the bundled plugin when release-worthy Conventional Commits reach `main`.
