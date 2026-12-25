@@ -107,6 +107,7 @@ test-suite gates
     GuardedIgnoresTests
     ReleaseAssetsTests
     ReportTests
+    RequiredTaskTests
     SelectionTests
     StagedPlanTests
     SuiteListTests
