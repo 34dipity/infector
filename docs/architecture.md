@@ -722,6 +722,7 @@ Ten functions of each program have a mutant that the checker certifies, and the 
 Those ten hold a negation, guards that end at `otherwise`, a match on the truth values, and arguments of `Int`, `Word`, `Char`, and `Bool`.
 Four more functions come from the generators without such a promise: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 The property expects each projected term to be a reading of a part of one function, and each certified mutant to print the lines of the evaluators.
+The plugin proves a mutant of a path beyond 64 tokens in the branch notation, which the property passes over and a separate case pins.
 It also runs both mutants of each pair proof and expects the same lines from both.
 A copy of the sources whose checker read the strict relation of a guard path as the inclusive one failed the guard path property.
 A copy that read `l` of an integer comparison as the strict relation failed the integer property.
