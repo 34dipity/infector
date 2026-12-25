@@ -21,7 +21,10 @@ module StandInPipes (
     notedWithin,
     startedWithin,
     endedWithin,
+    patience,
     within,
+    awaited,
+    awaitedFor,
     quoted,
 ) where
 
@@ -38,6 +41,7 @@ import System.IO (Handle, hClose, hGetLine)
 import System.Posix.Files (createNamedPipe)
 import System.Posix.IO (FdOption (NonBlockingRead), OpenFileFlags (cloexec, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdReadBuf, fdToHandle, openFd, setFdOption)
 import System.Timeout (timeout)
+import Test.Tasty.HUnit (assertFailure)
 
 -- | The three named pipes of one stand-in, the test's end of the start pipe, and the release.
 type StandInPipes :: Type
@@ -126,7 +130,7 @@ holdingLines line marker waits pipes =
             , "open(my $m, '>', $marker) or die; print $m ($written ? \"written\\n\" : \"refused\\n\"); close $m;"
             ]
 
-{- | The lines of the file once it holds at least one within ten seconds.
+{- | The lines of the file once it holds at least one, or nothing once the bound of 'within' passed.
 No event announces the file's lines, so the wait polls the file a millisecond apart.
 -}
 notedWithin :: FilePath -> IO (Maybe [String])
@@ -138,11 +142,11 @@ notedWithin path = within poll
         noted <- if present then lines <$> readFile path else pure []
         if null noted then threadDelay 1000 >> poll else pure noted
 
--- | The stand-in's start line, once it arrives within ten seconds.
+-- | The stand-in's start line, or nothing once the bound of 'within' passed.
 startedWithin :: StandInPipes -> IO (Maybe String)
 startedWithin = within . hGetLine . pipesStartEnd
 
-{- | Whether the liveness pipe reaches its end within ten seconds, which happens once no process holds it for writing.
+{- | Whether the liveness pipe reaches its end before the bound of 'within' passes, which happens once no process holds it for writing.
 Only a stand-in that already wrote its start line holds the pipe, and before that the pipe ends at once.
 The read opens a reading end of its own, which its thread closes after the read.
 A group that outlives the test thus leaves the thread blocked, but never the close of the test's own end.
@@ -155,9 +159,24 @@ endedWithin pipes = do
     _ <- forkIO ((try @IOException (allocaBytes 1 (\buffer -> fdReadBuf reading buffer 1)) `finally` closeFd reading) >>= putMVar ended)
     (== Just (Right 0)) <$> within (takeMVar ended)
 
--- | The value of an action that ends within ten seconds.
+{- | The microseconds that a wait gives its event: two minutes.
+The bound ends a case whose event never comes, and no case takes its verdict from the moment at which the bound passes.
+Other work on the host delays a correct run by seconds, so the bound stays far from such a run.
+-}
+patience :: Int
+patience = 120 * 1000000
+
+-- | The value of an action that ends before 'patience' passed.
 within :: IO a -> IO (Maybe a)
-within = timeout (10 * 1000000)
+within = timeout patience
+
+-- | The value of an action that ends before 'patience' passed, or a failure of the case that names the event.
+awaited :: String -> IO a -> IO a
+awaited = awaitedFor patience
+
+-- | The value of an action that ends within this many microseconds, or a failure of the case that names the event.
+awaitedFor :: Int -> String -> IO a -> IO a
+awaitedFor bound event action = timeout bound action >>= maybe (assertFailure ("expected " <> event <> ", but the wait passed its bound")) pure
 
 -- | A shell word that holds this text as it stands.
 quoted :: String -> String
