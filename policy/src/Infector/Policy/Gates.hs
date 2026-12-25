@@ -78,7 +78,7 @@ formatHaskell :: Gate
 formatHaskell =
     Gate
         { gateName = GateName "format-haskell"
-        , gateDefaultTargets = haskellSources
+        , gateDefaultTargets = haskellSources <> scriptsOutsidePackages
         , gateScope = ReceivedFiles
         , gateCovers = const isHaskellSource
         , gateChecks = runningTools (fourmolu "check")
@@ -133,7 +133,7 @@ lint :: Gate
 lint =
     Gate
         { gateName = GateName "lint"
-        , gateDefaultTargets = haskellSources
+        , gateDefaultTargets = haskellSources <> scriptsOutsidePackages
         , gateScope = ReceivedFiles
         , gateCovers = const isHaskellSource
         , gateChecks = runningTools $ \environment sources ->
@@ -364,6 +364,9 @@ haskellSources =
     , Target "infector/plugin/protocol"
     , Target "infector/plugin/test"
     ]
+
+scriptsOutsidePackages :: [Target]
+scriptsOutsidePackages = [Target "proof/Check.hs", Target "docs/haddock-links.hs", Target "docs/haddock-driver.hs"]
 
 isHaskellSource :: FilePath -> Bool
 isHaskellSource path = takeExtension path == ".hs"

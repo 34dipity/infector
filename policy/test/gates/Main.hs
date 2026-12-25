@@ -48,6 +48,7 @@ import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, ghc
 import Infector.Policy.Run (runGate)
 import ReleaseAssetsTests (releaseAssetsTests)
 import ReportTests (reportTests)
+import RequiredTaskTests (requiredTaskTests)
 import Selection (refusesOwnEmptySelection, runSelectedTests)
 import SelectionTests (selectionTests)
 import StagedPlanTests (stagedPlanTests)
@@ -92,6 +93,7 @@ main =
             , refusesOwnEmptySelection
             , repairTests
             , restrictionRunTests
+            , requiredTaskTests
             , defaultTargetTests
             , publicModuleTests
             ]
@@ -130,10 +132,16 @@ defaultTargetTests =
         [ testCase "the format, lint, and core-purity gates hold the module of the public library" $
             [gateNameText (gateName gate) | gate <- [formatHaskell, lint, corePurity], not (any (`holds` publicModule) (gateDefaultTargets gate))]
                 @?= []
+        , testCase "the format and lint gates hold the three scripts outside the packages" $
+            [(gateNameText (gateName gate), script) | gate <- [formatHaskell, lint], script <- scripts, not (any (`holds` script) (gateDefaultTargets gate))]
+                @?= []
         ]
   where
     publicModule :: FilePath
     publicModule = "infector" </> "public" </> "Infector.hs"
+
+    scripts :: [FilePath]
+    scripts = ["proof" </> "Check.hs", "docs" </> "haddock-links.hs", "docs" </> "haddock-driver.hs"]
 
 publicModuleTests :: TestTree
 publicModuleTests =
