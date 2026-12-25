@@ -10,7 +10,7 @@ module InterpreterInterruptionContract (interpreterInterruptionTests) where
 
 import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
-import Control.Exception (AsyncException (ThreadKilled), SomeException, try)
+import Control.Exception (AsyncException (ThreadKilled), SomeException, bracket, try)
 import Control.Monad (void)
 import Data.ByteString qualified as ByteString
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
@@ -22,7 +22,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import Infector.Adapter.CampaignInterpreter (interpret, interpretProjectWithin, performWithin)
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, diagnosedText, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
@@ -31,11 +31,14 @@ import Infector.Core.Result (RunEnding (Passed))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
 import InterpreterTree (withBase)
 import ProcessLock (exclusively)
-import StandInPipes (StandInPipes (pipesReleased, pipesStart), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesAlive, pipesRelease, pipesReleased, pipesStart, pipesStartEnd), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesPathExist, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath (takeDirectory, (<.>), (</>))
+import System.IO (hClose, hFlush, hGetLine, hPutStrLn)
 import System.Info (os)
+import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (cloexec, creat), OpenMode (WriteOnly), closeFd, defaultFileFlags, dup, dupTo, fdToHandle, openFd, setFdOption, stdError)
+import System.Posix.Types (Fd)
 import System.Process (proc)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
@@ -58,6 +61,7 @@ interpreterInterruptionTests =
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
         , testCase "ends a building child's group that outlives SIGTERM with SIGKILL once the grace passed" buildingAfterGrace
         , testCase "ends a building child's group that outlives SIGTERM at once for a second signal" buildingSecondSignal
+        , testCase "ends the reads of a failed command's standard error a second on its clock after their start, while a process outside the command's group keeps the pipe filled, and relays what they took" filledError
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
         , testCase "takes a signal less than a second after the first or before its reading as the same interruption, and one a second after it as the second signal" deliveryWindow
         , testCase "answers a child that SIGTERM ended with the signal that the record gets within a twentieth of a second, and a child that SIGKILL ended at once" lateRecord
@@ -427,6 +431,61 @@ guardStarting = withBase $ \base -> withStandInPipes base "starting" $ \pipes ->
     result <- within (takeMVar done)
     (started, stopped) @?= (Just "starting", Just ())
     fmap (either (Left . show) Right) result @?= Just (Right ())
+
+{- | A failed command leaves a process outside its group that holds the command's standard error.
+For each reading of the supervisor's clock, that process writes a line there, and the reading waits for the write, so every read of the pipe gives bytes.
+Each reading shows four tenths of a second more than the one before.
+The reads still end at the first reading a second or more after their start, the fourth one, and the command's status comes back while the process still holds the pipe.
+The relayed end holds the command's line and the three lines that the reads took, and the test keeps it out of its own standard error.
+-}
+filledError :: Assertion
+filledError = withBase $ \base -> withStandInPipes base "writer" $ \pipes -> exclusively $ do
+    let executable = base </> "stand-in"
+    standIn executable (lateWriterLines pipes <> ["printf 'the stand-in failed\\n' >&2", "exit 1"])
+    readings <- newIORef (0 :: Word64, [] :: [Maybe String])
+    (result, relayed) <- capturingStandardError (base </> "relayed") . bracket (openFd (pipesRelease pipes) WriteOnly defaultFileFlags{cloexec = True} >>= fdToHandle) hClose $ \requests -> do
+        let clock :: IO MonotonicTime
+            clock = do
+                hPutStrLn requests "write" >> hFlush requests
+                answer <- within (hGetLine (pipesStartEnd pipes))
+                atomicModifyIORef' readings (\(time, answers) -> ((time + 400000000, answer : answers), MonotonicTime time))
+        supervisor <- newSupervisorWith 0 clock
+        within (diagnosedText supervisor KilledAtOnce (proc executable []))
+    pipesReleased pipes
+    ended <- endedWithin pipes
+    (_, answers) <- readIORef readings
+    (result, relayed, answers, ended) @?= (Just (ExitFailure 1, ""), "the stand-in failed\nlate line\nlate line\nlate line\n", replicate 4 (Just "written"), True)
+
+{- | Runs the action with the process's standard error in this file, and gives what the action wrote there.
+The file's end closes on exec, and so does the kept end of the standard error that the action's end puts back.
+-}
+capturingStandardError :: FilePath -> IO a -> IO (a, ByteString.ByteString)
+capturingStandardError path action = do
+    let kept :: IO Fd
+        kept = dup stdError >>= \saved -> saved <$ setFdOption saved CloseOnExec True
+    value <-
+        bracket kept (\saved -> dupTo saved stdError >> closeFd saved) $ \_ ->
+            bracket (openFd path WriteOnly defaultFileFlags{creat = Just 0o600, cloexec = True}) closeFd (\file -> dupTo file stdError >> action)
+    (value,) <$> ByteString.readFile path
+
+{- | The line of a stand-in that leaves a process in a group of its own and goes on once that process moved there.
+The process keeps the stand-in's standard error and the liveness pipe, and neither the stand-in's standard output nor its group.
+For each line of the release pipe, it writes a line to that standard error and then a line to the start pipe, until the release pipe ends.
+-}
+lateWriterLines :: StandInPipes -> [String]
+lateWriterLines pipes = ["/usr/bin/perl -e " <> quoted writer <> " " <> quoted (pipesStart pipes) <> " < " <> quoted (pipesRelease pipes) <> " > /dev/null 3> " <> quoted (pipesAlive pipes)]
+  where
+    writer :: String
+    writer =
+        unlines
+            [ "my ($answers) = @ARGV;"
+            , "pipe(my $ready, my $moved) or die;"
+            , "my $child = fork; die unless defined $child;"
+            , "if ($child) { close $moved; <$ready> or die; exit 0; }"
+            , "close $ready; setpgrp(0, 0) or die; print $moved \"ready\\n\"; close $moved;"
+            , "$SIG{PIPE} = 'IGNORE'; open(my $answer, '>', $answers) or die;"
+            , "while (<STDIN>) { syswrite(STDERR, \"late line\\n\"); syswrite($answer, \"written\\n\"); }"
+            ]
 
 -- | The platform's numbers of the signals equal the numbers that the core reports in an exit status.
 signalNumbers :: Assertion

@@ -70,16 +70,16 @@ import Foreign.C.Error (Errno (Errno), eAGAIN, eWOULDBLOCK)
 import Foreign.Marshal.Alloc (allocaBytes)
 import GHC.IO.Exception (IOException (ioe_errno))
 import Infector.Core.BuildPlan (UnitId (UnitId))
-import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed))
-import Infector.Core.CampaignProgram (Step (MakeDirectories), abortLine)
-import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (NoCommand, UnknownCommand), replayCommand)
+import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed, PluginProvisionFailed))
+import Infector.Core.CampaignProgram (GitCommit (GitCommit), Step (MakeDirectories, ReadChangedLines, ReadProjectCompiler, ResolveReportDestination), abortLine)
+import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (ConflictingReportDestination, NoCommand, UnknownCommand), replayCommand)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (ComposedOf, Removed, SetTo), composition)
 import Infector.Core.ExitStatus (ExitStatus)
 import Infector.Core.InertText (steersTerminal)
 import Infector.Core.Pipeline (RunOutcome (CampaignStopped, UsageFailed), outcomeExit, standardErrorBytes)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith))
-import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithSources)
-import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Survived))
+import Infector.Core.Report (Report (Report), ReportedMutant (ReportedMutant), SuiteRecord (SuiteRecord), encodeReportWithSources, summaryLine)
+import Infector.Core.Result (MutantStatus (Killed, NotActivated, NotReached, Survived), summarize)
 import Infector.Core.Workspace (JournalLine (JournalEntry), JournalRecord (recordMutant), decodeJournal)
 import Infector.Protocol.Digest (digestOf, fingerprintOf)
 import Infector.Protocol.Manifest (
@@ -98,8 +98,9 @@ import Infector.Protocol.Session (encodeSession, requireModuleOption, session, s
 import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (deepEnough, runInfector, runInfectorInterruptible, runInfectorReadingError, runInfectorWithBrokenError)
 import InterpreterTree (expectedBytes)
+import PackageInfo_infector (version)
 import StandInPipes (StandInPipes (pipesAlive, pipesReleased), endedWithin, startedWithin, withStandInPipes, within)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, setOwnerExecutable, setPermissions)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, renameFile, setOwnerExecutable, setPermissions)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, (</>))
 import System.IO (Handle, hIsEOF)
@@ -130,18 +131,38 @@ wholeRunTests infector =
                         assertBool "help lists the supported operations" (all (`ByteString.isInfixOf` runStandardOutput run) ["infector run", "--mutant", "--since", "--report", "--help"])
                 mapM_ check [["--help"], ["-h"], ["help"], ["help", "run"], ["run", "--help"], ["run", "--mutant", "invalid", "-h"]]
                 doesPathExist (projectDirectory project </> "dist-infector") >>= (@?= False)
+        , testCase "prints the version of the package to stdout before looking for Cabal or a project" $
+            withProject $ \project -> do
+                run <- runInfector infector (projectRoot project) (projectDirectory project) ["--version"] [("PATH", "/nonexistent")]
+                (runExitCode run, runStandardOutput run, runStandardError run) @?= (ExitSuccess, Char8.pack ("infector " <> showVersion version <> "\n"), "")
+                doesPathExist (projectDirectory project </> "dist-infector") >>= (@?= False)
         , testCase "ends a usage error with the status 64 also when its standard error can't be written" (brokenStandardError infector)
         , testCase "reports a killed, a survived, and a not-reached mutant with the status 1, the suite's record, and cabal's output on standard error" (oneSuite infector)
         , testCase "decides not-activated across two suites, never starts the second suite after a kill, and never gives a suite a mutant outside its reach" (twoSuites infector)
         , testCase "leaves no inherited value or removed value in any file below dist-infector, in the report, or on either stream, and finds cabal's added value" (noLeak infector)
         , testCase "writes each line to standard error while the next suite still runs, which waits until the test has read the line" (streamedProgress infector)
         , testCase "ends a campaign with its report and its status also when its standard error can't be written" (closedStandardError infector)
+        , testCase "names the build of the bundled plugin on standard error before the build starts, which waits until the test has read the line" (pluginBuildLine infector)
+        , testCase "selects mutants by a diff with a byte beyond ASCII under LANG=C and completes the campaign" (nonAsciiDiff infector)
+        , testCase "writes nothing of the standard error of cabal path, git, ghc --info, and ghc-pkg when each ends with 0, also beyond what a pipe holds" (quietHelpers infector)
+        , testCase "writes the report to dist-infector/report.json in a project without a workspace" (reportInWorkspace infector)
+        , testCase "completes a campaign whose one report is a Stryker report in the dist-infector of a project without a workspace" (strykerReportInWorkspace infector)
         , testGroup
             "failures"
             [ testCase "ends a build that failed with the status 4" (cabalEnds infector "1" (ExitFailure 4) (BuildFailedWithStatus 1))
             , testCase "ends a cabal that died of a signal with the status 5" (cabalEnds infector "kill" (ExitFailure 5) (CabalKilledBy 9))
             , testCase "ends a failure marker beside cabal's status 0 with the status 5" (failureMarker infector)
             , testCase "ends a run without cabal on the search path with the status 5" (cabalMissing infector)
+            , testCase "ends a report destination in a missing directory with the status 5 before the dry run of a project file makes the workspace" (missingReportDirectory infector)
+            , testCase "makes no dist-infector where a Stryker destination lies in it and the directory of a native one is missing" (nothingMadeAfterRefusal ["stryker=dist-infector/report.json", "json=missing/report.json"] "missing/report.json" infector)
+            , testCase "ends a destination spelled through .. into dist-infector with the status 5 beside one directly in it, and makes nothing" (nothingMadeAfterRefusal ["json=dist-infector/a.json", "stryker=src/../dist-infector/b.json"] "src/../dist-infector/b.json" infector)
+            , testCase "ends two spellings of one file in dist-infector with the status 5 of the spelling through .., in place of the usage error" (nothingMadeAfterRefusal ["json=dist-infector/b.json", "stryker=src/../dist-infector/b.json"] "src/../dist-infector/b.json" infector)
+            , testCase "ends a destination that crosses dist-infector through .. with the status 5 beside one directly in it, and makes nothing" (nothingMadeAfterRefusal ["json=dist-infector/a.json", "stryker=dist-infector/../r.json"] "dist-infector/../r.json" infector)
+            , testCase "leaves an empty dist-infector where both formats name one file directly in it, and ends with the usage error" (emptyWorkspaceAfterConflict infector)
+            , testCase "relays the end of a failed plugin build's standard error, which is more than a pipe holds, before the provision's line" (failedPluginBuild infector)
+            , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
+            , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
+            , testCase "relays the standard error of a failed ghc --info and of a failed ghc-pkg before the line of the registration" (failedRegistrationHelpers infector)
             , testCase "ends a failed baseline with the status 3, naming its output files, which hold the suite's output" (failedBaseline infector)
             , testCase "counts a suite that died of a signal in a witnessed mutant's run as killing the mutant" (killedBySignal infector)
             , testCase "ends a run whose dist-infector is a regular file with the fixed line of the workspace's directories and the status 5" (workspaceOnFile infector)
@@ -828,6 +849,73 @@ cabalMissing infector = withProject $ \project -> do
     endsWith (ExitFailure 5) run
     (runStandardError run, runStandardOutput run) @?= (failureBytes CabalDidNotStart, "")
 
+{- | The standard scenario with a project file and a relative report destination whose directory doesn't exist.
+The run ends with the destination's fixed line before it makes the workspace, so it starts no cabal and provisions no plugin.
+The project file asks for cabal's dry run, whose stand-in would make the workspace, so the missing workspace shows that no dry run started.
+-}
+missingReportDirectory :: FilePath -> Assertion
+missingReportDirectory infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    ByteString.writeFile (projectDirectory project </> "cabal.project") "packages: .\n"
+    let arguments = take 5 (campaignArguments project) <> ["--report", "json=missing/report.json"]
+        line = abortLine (ResolveReportDestination (projectDirectory project </> "missing/report.json") id)
+    run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    workspace <- doesPathExist (projectDirectory project </> "dist-infector")
+    (runExitCode run, runStandardError run, runStandardOutput run, workspace) @?= (ExitFailure 5, standardErrorBytes [line], "", False)
+
+{- | The standard scenario with these report destinations, of which the run refuses the one at this path below the project.
+Another destination lies directly in the build directory of a project that holds no workspace yet.
+The run asks for each destination outside the build directory before it makes that directory.
+It thus ends with the refused destination's fixed line and makes nothing.
+-}
+nothingMadeAfterRefusal :: [String] -> FilePath -> FilePath -> Assertion
+nothingMadeAfterRefusal reports refused infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let arguments = take 5 (campaignArguments project) <> concatMap (\report -> ["--report", report]) reports
+        line = abortLine (ResolveReportDestination (projectDirectory project </> refused) id)
+    run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    workspace <- doesPathExist (projectDirectory project </> "dist-infector")
+    (runExitCode run, runStandardError run, runStandardOutput run, workspace) @?= (ExitFailure 5, standardErrorBytes [line], "", False)
+
+{- | The standard scenario with both formats at @dist-infector/report.json@, in a project that holds no workspace yet.
+The run makes the build directory for those destinations and then ends with the usage error, before the campaign writes the ignore file.
+The build directory thus stays empty, and git lists no empty directory.
+A run that made no build directory gives no listing, which the comparison shows beside the run's status and standard error.
+-}
+emptyWorkspaceAfterConflict :: FilePath -> Assertion
+emptyWorkspaceAfterConflict infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let arguments = take 5 (campaignArguments project) <> ["--report", "json=dist-infector/report.json", "--report", "stryker=dist-infector/report.json"]
+        usage = fst (outcomeExit (UsageFailed (ConflictingReportDestination (projectDirectory project </> "dist-infector" </> "report.json"))))
+    run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    left <- either (\(_ :: IOException) -> Nothing) Just <$> try (listDirectory (projectDirectory project </> "dist-infector"))
+    (runExitCode run, runStandardError run, runStandardOutput run, left) @?= (ExitFailure 64, standardErrorBytes usage, "", Just [])
+
+{- | The standard scenario with the relative report destination @dist-infector/report.json@ in a project that holds no workspace yet.
+The run makes the build directory before it checks the destination, so the campaign completes and the workspace holds the report.
+-}
+reportInWorkspace :: FilePath -> Assertion
+reportInWorkspace infector = withProject $ \project -> do
+    (scenario, statuses) <- standardScenario project
+    run <- runScenario infector project{projectReport = "dist-infector" </> "report.json"} scenario
+    endsWith (ExitFailure 1) run
+    reportIs project{projectReport = projectDirectory project </> "dist-infector" </> "report.json"} ["layout-test"] statuses
+
+{- | The standard scenario with the Stryker destination @dist-infector/stryker.json@ alone, in a project that holds no workspace yet.
+The run makes the build directory for a Stryker destination as it does for a native one, so the campaign completes and the workspace holds the report.
+-}
+strykerReportInWorkspace :: FilePath -> Assertion
+strykerReportInWorkspace infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let arguments = take 5 (campaignArguments project) <> ["--report", "stryker=dist-infector/stryker.json"]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) arguments (scenarioEnvironment scenario)
+    written <- doesFileExist (projectDirectory project </> "dist-infector" </> "stryker.json")
+    (runExitCode run, runStandardOutput run, written) @?= (ExitFailure 1, "", True)
+
 {- | The standard scenario with a standard error that no line can reach, since it's a pipe without a reader.
 Every line of infector fails to arrive, and the campaign still ends with its report and its status.
 The cabal stand-in of the scenario writes nothing, so the broken stream never ends it.
@@ -877,6 +965,153 @@ openingGates project = go []
                 let (opened, shut) = partition ((`ByteString.isPrefixOf` line) . fst) gates
                 traverse_ (\(_, key) -> writeExpectation project ("open-" <> key) "") opened
                 go ((line <> "\n") : seen) shut handle
+
+{- | A campaign without an explicit plugin and with an empty cache, whose stand-in for the plugin's build waits until the test has read the line that names the build.
+A line that came after the build's start would keep the gate shut, so the stand-in would end without its note.
+The build fails after the gate, so the run ends with the line of the plugin's provision.
+-}
+pluginBuildLine :: FilePath -> Assertion
+pluginBuildLine infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    let noted = projectExpect project </> "built-after-line"
+        gate = projectExpect project </> "open-plugin"
+    bundledPluginCabal project ["tries=0", "until [ -f " <> quoted gate <> " ]; do", "  [ \"$tries\" -lt 300 ] || exit 118", "  tries=$((tries + 1))", "  sleep 0.1", "done", ": > " <> quoted noted, "exit 1"]
+    run <- runInfectorReadingError (openingGates project [("infector: building the bundled plugin", "plugin")]) infector (projectRoot project) (projectDirectory project) (bundledArguments project) (bundledEnvironment project scenario)
+    passed <- doesFileExist noted
+    (runStandardError run, passed, runExitCode run) @?= ("infector: building the bundled plugin, or reusing its cached build\n" <> failureBytes (PluginProvisionFailed "the offline build of lib:infector-plugin failed"), True, ExitFailure 4)
+
+{- | The standard scenario with @--since@ under @LANG=C@, whose Git stand-in writes a changed line with bytes beyond ASCII.
+The line holds a character in UTF-8 and a byte that isn't UTF-8, so neither an ASCII decoder nor a strict UTF-8 decoder takes it.
+The diff covers every line of the file, so the campaign selects every mutant and ends with the standard scenario's counts.
+-}
+nonAsciiDiff :: FilePath -> Assertion
+nonAsciiDiff infector = withProject $ \project -> do
+    (plain, statuses) <- standardScenario project
+    let scenario = plain{scenarioEnvironment = ("LANG", "C") : scenarioEnvironment plain}
+    _ <- prepare infector project scenario
+    gitStandIn project "printf '@@ -1,0 +1,100 @@\\n+title = \"\\303\\211lan \\351\"\\n'"
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
+    (runExitCode run, take 1 (reverse (Char8.lines (runStandardError run)))) @?= (ExitFailure 1, [encodeUtf8 (summaryLine (summarize [status | (_, status, _) <- statuses]))])
+
+{- | The standard scenario with @--since@, where each helper notes its start, writes a line on standard error, and then ends with 0 as its stand-in does.
+Cabal does so for its @path@ command alone, since the user gets the standard error of cabal's test command.
+Git writes 2000 lines of 64 bytes instead, more than a pipe holds, so it ends only because infector reads them while it runs.
+None of those lines reaches the user, and the campaign ends with the standard scenario's counts.
+-}
+quietHelpers :: FilePath -> Assertion
+quietHelpers infector = withProject $ \project -> do
+    (scenario, statuses) <- standardScenario project
+    _ <- prepare infector project scenario
+    gitStandIn project "printf '@@ -1,0 +1,100 @@\\n'"
+    let started = projectExpect project </> "helpers-started"
+        oneLine, beyondPipe :: String
+        oneLine = "printf 'noise of a helper that ends with 0\\n' >&2"
+        beyondPipe = "i=0; while [ \"$i\" -lt 2000 ]; do i=$((i + 1)); printf 'noise of a helper that ends with 0, line %022d\\n' \"$i\" >&2; done"
+        withNoise :: (String, String, String) -> IO ()
+        withNoise (tool, condition, noise) = do
+            let quiet = projectBin project </> "quiet-" <> tool
+            renameFile (projectBin project </> tool) quiet
+            writeScript (projectBin project </> tool) ["if " <> condition <> "; then", "  printf '%s\\n' " <> quoted tool <> " >> " <> quoted started, "  " <> noise, "fi", "exec " <> quoted quiet <> " \"$@\""]
+    traverse_ withNoise [("cabal", "[ \"$1\" = path ]", oneLine), ("git", "true", beyondPipe), ("ghc", "[ \"$1\" = --info ]", oneLine), ("ghc-pkg", "true", oneLine)]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
+    helpers <- Set.fromList . lines <$> readFile started
+    let written = Char8.lines (runStandardError run)
+    (runExitCode run, helpers, filter ("noise" `ByteString.isInfixOf`) written, take 1 (reverse written))
+        @?= (ExitFailure 1, Set.fromList ["cabal", "git", "ghc", "ghc-pkg"], [], [encodeUtf8 (summaryLine (summarize [status | (_, status, _) <- statuses]))])
+
+{- | The standard scenario with @--since@, whose Git stand-in fails its @diff@ command after a line on standard error.
+That line reaches the user just before the fixed line of the request for the changes.
+-}
+failedGitDiff :: FilePath -> Assertion
+failedGitDiff infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    gitStandIn project "printf 'fatal: the diff stand-in read no object\\n' >&2; exit 128"
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
+    (runStandardError run, runExitCode run)
+        @?= ("infector: checking the build's mutants\nfatal: the diff stand-in read no object\n" <> standardErrorBytes [abortLine (ReadChangedLines (projectDirectory project) (GitCommit standInCommit) [] id)], ExitFailure 5)
+
+{- | The standard scenario with a compiler that fails, and then with a @ghc-pkg@ that fails, each after a line on standard error.
+Each line reaches the user before the line of the plugin's registration that the failure leads to.
+-}
+failedRegistrationHelpers :: FilePath -> Assertion
+failedRegistrationHelpers infector = do
+    let failures :: [(FilePath, String, Text)]
+        failures = [("ghc", "ghc: the info stand-in failed", "the selected GHC did not report its library directory and version"), ("ghc-pkg", "ghc-pkg: the describe stand-in failed", "cannot read the registration for unit infector-plugin-0-inplace")]
+    ends <- traverse (\(tool, line, _) -> withProject (endWithFailing tool line)) failures
+    ends @?= [(Char8.pack line <> "\n" <> failureBytes (PluginProvisionFailed reason), ExitFailure 4) | (_, line, reason) <- failures]
+  where
+    endWithFailing :: FilePath -> String -> Project -> IO (ByteString, ExitCode)
+    endWithFailing tool line project = do
+        (scenario, _) <- standardScenario project
+        _ <- prepare infector project scenario
+        writeScript (projectBin project </> tool) ["printf '%s\\n' " <> quoted line <> " >&2", "exit 1"]
+        run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+        pure (runStandardError run, runExitCode run)
+
+{- | Puts a Git stand-in on the search path, which names one commit for any revision and no untracked file.
+This shell command answers its @diff@ command.
+-}
+gitStandIn :: Project -> String -> IO ()
+gitStandIn project diff = writeScript (projectBin project </> "git") ["[ \"$1\" = --literal-pathspecs ] || exit 1", "case \"$2\" in", "  rev-parse) printf '%s\\n' " <> standInCommit <> " ;;", "  ls-files) ;;", "  diff) " <> diff <> " ;;", "  *) exit 1 ;;", "esac"]
+
+-- | The commit that the Git stand-in names.
+standInCommit :: String
+standInCommit = "0123456789abcdef0123456789abcdef01234567"
+
+{- | A campaign without an explicit plugin, whose stand-in for the plugin's build fails after 2000 lines of 64 bytes on standard error and a line on standard output.
+Those 128000 bytes are more than a pipe holds, so the build ends only because infector reads them while the build runs.
+The last 4096 bytes of that standard error reach the user, the last 64 lines, between the line that names the build and the provision's line.
+Nothing of the build's standard output does.
+-}
+failedPluginBuild :: FilePath -> Assertion
+failedPluginBuild infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    bundledPluginCabal project ["i=0", "while [ \"$i\" -lt 2000 ]; do i=$((i + 1)); printf 'build error %051d\\n' \"$i\" >&2; done", "printf 'build output\\n'", "exit 1"]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (bundledArguments project) (bundledEnvironment project scenario)
+    let relayed = Char8.unlines [Char8.pack ("build error " <> replicate (51 - length (show number)) '0' <> show number) | number <- [1937 .. 2000 :: Int]]
+    (runStandardError run, runStandardOutput run, runExitCode run)
+        @?= ("infector: building the bundled plugin, or reusing its cached build\n" <> relayed <> failureBytes (PluginProvisionFailed "the offline build of lib:infector-plugin failed"), "", ExitFailure 4)
+
+{- | The standard scenario with a cabal whose @path@ command fails after a line on standard error.
+That line reaches the user before the fixed line of the request for the compiler.
+-}
+failedCabalPath :: FilePath -> Assertion
+failedCabalPath infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    writeScript (projectBin project </> "cabal") ["[ \"$1\" = path ] || exit 213", "printf 'cabal: the path stand-in found no project\\n' >&2", "exit 1"]
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project) (scenarioEnvironment scenario)
+    (runStandardError run, runStandardOutput run, runExitCode run)
+        @?= ("cabal: the path stand-in found no project\n" <> standardErrorBytes [abortLine (ReadProjectCompiler (projectDirectory project) id)], "", ExitFailure 5)
+
+{- | Puts a cabal stand-in for the provision of the bundled plugin before the scenario's stand-in, which gets every other command without @XDG_CACHE_HOME@.
+It names GHC 9.14.2 with cabal 3.18.2.0 and a tag of the binary interface, so infector provisions the bundled plugin.
+These lines stand in for the plugin's build.
+-}
+bundledPluginCabal :: Project -> [String] -> IO ()
+bundledPluginCabal project build = do
+    let campaignCabal = projectBin project </> "campaign-cabal"
+    renameFile (projectBin project </> "cabal") campaignCabal
+    writeScript (projectBin project </> "cabal") $
+        [ "PATH=/usr/bin:/bin"
+        , "if [ \"$1\" = path ]; then"
+        , "  printf '%s\\n' " <> quoted "{\"cabal-version\":\"3.18.2.0\",\"compiler\":{\"id\":\"ghc-9.14.2\",\"path\":\"/nonexistent/ghc\",\"abi-tag\":\"stand-in\"}}"
+        , "  exit 0"
+        , "fi"
+        , "case \"$1\" in --config-file=*) ;; *) exec /usr/bin/env -u XDG_CACHE_HOME " <> quoted campaignCabal <> " \"$@\" ;; esac"
+        ]
+            <> build
+
+-- | The command line of a campaign that provisions the bundled plugin, since it names no plugin registration.
+bundledArguments :: Project -> [String]
+bundledArguments project = ["run", "--report", "json=" <> projectReport project]
+
+-- | The scenario's environment with a cache of the per-test root, which holds no build of the plugin before the run.
+bundledEnvironment :: Project -> Scenario -> [(String, String)]
+bundledEnvironment project scenario = ("XDG_CACHE_HOME", projectRoot project </> "cache") : scenarioEnvironment scenario
 
 -- | The suite's baseline fails, and the failure names the baseline's two output files, which hold what the suite wrote.
 failedBaseline :: FilePath -> Assertion

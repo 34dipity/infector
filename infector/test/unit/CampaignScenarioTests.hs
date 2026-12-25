@@ -72,7 +72,7 @@ import Infector.Core.CampaignFailure (
 import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request, temporaryPath)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
-import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
+import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
@@ -248,6 +248,10 @@ campaignScenarioTests =
             , testCase "ends a completed campaign whose report can't be written with the status 5" unwritableReport
             , testCase "writes to every report target after a failed write and names the first target that failed" everyReportTarget
             , testCase "ends a completed campaign whose report path names a directory with the status 5, and leaves the directory" reportOntoDirectory
+            , testCase "asks for a report destination before the salt's random bytes, and the world refuses one in a missing directory" missingReportDirectory
+            , testCase "makes the build directory for a report destination directly in it, and writes the report there" reportIntoBuildDirectory
+            , testCase "makes no build directory where both formats name one file outside it, beside a destination directly in it" conflictOutsideBuildDirectory
+            , testCase "ends with the usage error where a link directly in the build directory and a spelling through .. name one file" conflictAcrossBuildDirectory
             , testCase "ends a plan that doesn't decode, a session that the protocol refuses, and an environment without variables with the status 5" protocolFailures
             , testCase "refuses a root and a mutable file whose canonical paths aren't valid Unicode, naming each path" pathsNotUnicode
             , testCase "refuses a root and a mutable file whose canonical paths aren't absolute, naming each path" pathsNotAbsolute
@@ -1698,6 +1702,49 @@ reportOntoDirectory = do
     values <- either assertFailure pure fixture
     (outcome, world) <- campaign (withEntry "/work/report.json" (Just Directory) (layoutWorld values)) arguments
     (outcome, Map.lookup "/work/report.json" (worldEntries world)) @?= (stopped (UnwritableFile "/work/report.json"), Just Directory)
+
+{- | A report destination below a directory that the world doesn't hold, in a world without random bytes.
+The world refuses the destination as the interpreter does.
+The program asks for it before the salt's random bytes, which come before the compiler, the plugin, and cabal's test command.
+-}
+missingReportDirectory :: Assertion
+missingReportDirectory = do
+    values <- either assertFailure pure fixture
+    let refusal = fst <$> interpret (layoutWorld values){worldRandom = []} (runCampaign ':' (reportingTo ["/work/missing/report.json"]))
+    refusal @?= Left "the program tried to resolve a report destination in /work/missing, which isn't a directory"
+
+{- | A report destination directly in the build directory, in a world that doesn't hold that directory yet.
+The program makes the build directory before it asks for the destination, so the campaign completes and writes the report there.
+-}
+reportIntoBuildDirectory :: Assertion
+reportIntoBuildDirectory = do
+    values <- either assertFailure pure fixture
+    let destination = root </> "dist-infector" </> "report.json"
+        written = Map.lookup destination . worldEntries . snd <$> interpret (layoutWorld values) (runCampaign ':' (reportingTo [destination]))
+    written @?= Right (Just (RegularFile (expectedReport values)))
+
+{- | Both formats at one file outside the build directory, beside a destination directly in that directory, in a world without it.
+The destinations outside the build directory decide the usage error, so the program ends before it makes that directory.
+-}
+conflictOutsideBuildDirectory :: Assertion
+conflictOutsideBuildDirectory = do
+    values <- either assertFailure pure fixture
+    let build = root </> "dist-infector"
+        reports = ["--report", "json=/work/out.json", "--report", "stryker=/work/out.json", "--report", "json=" <> build </> "x.json"]
+    (outcome, world) <- campaign (layoutWorld values) (take 5 arguments <> reports)
+    (outcome, Map.lookup build (worldEntries world)) @?= (UsageFailed (ConflictingReportDestination "/work/out.json"), Nothing)
+
+{- | A native destination directly in an existing build directory, which is a symbolic link to the file that a Stryker destination names through @..@.
+The spelling places the Stryker destination outside the build directory, so the program asks for the two in different steps.
+The usage error thus shows that the program asks for a destination directly in the build directory and compares the canonical paths of all of them.
+-}
+conflictAcrossBuildDirectory :: Assertion
+conflictAcrossBuildDirectory = do
+    values <- either assertFailure pure fixture
+    let build = root </> "dist-infector"
+        world = withEntry (build </> "a.json") (Just (SymbolicLink (build </> "b.json"))) (withEntry build (Just Directory) (layoutWorld values))
+    (outcome, _) <- campaign world (take 5 arguments <> ["--report", "json=dist-infector/a.json", "--report", "stryker=src/../dist-infector/b.json"])
+    outcome @?= UsageFailed (ConflictingReportDestination (build </> "b.json"))
 
 {- | A root whose package description is a symbolic link to a file elsewhere, beside a directory named like a package description.
 The request for the root's regular files follows the link, as cabal does, and never lists the directory.

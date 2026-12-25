@@ -135,7 +135,9 @@ data Step next
       A path that doesn't exist and a dangling symbolic link are thus failures, and a failure ends the run.
       -}
       CanonicalPath FilePath (FilePath -> next)
-    | -- | Resolve aliases in a report path whose output file may not exist yet.
+    | {- | Resolve aliases in a report path whose output file may not exist yet.
+      The directory that holds the file must exist, so a destination below a missing directory or below a file is a failure, and a failure ends the run.
+      -}
       ResolveReportDestination FilePath (FilePath -> next)
     | {- | The entries of the process's environment, in the order that the operating system lists them, with every repeated name kept.
       A failure ends the run.

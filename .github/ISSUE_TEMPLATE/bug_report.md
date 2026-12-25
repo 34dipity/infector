@@ -5,7 +5,8 @@ about: Report unexpected behavior in Infector with steps to reproduce it.
 
 ## Environment
 
-<!-- Include the Infector revision, operating system, GHC version, and cabal-install version. -->
+<!-- Include the output of `infector --version`, the operating system, the GHC version, and the cabal-install version. -->
+<!-- For a build from a checkout, include the Infector revision as well. -->
 
 ## Steps to reproduce
 
