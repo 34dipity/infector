@@ -512,7 +512,7 @@ versionLine = "infector " <> Text.pack (showVersion version)
 usageText :: Text
 usageText =
     Text.unlines
-        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
+        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
         , "       infector --version"
         , ""
         , "Find changes to Haskell source that the project's tests miss."
@@ -525,6 +525,8 @@ usageText =
         , "  --mutate-package PACKAGE select mutable sources from this local Cabal package"
         , "  --mutant ID              run only this mutant against the current tests"
         , "  --group-duplicates       measure one representative of proven duplicate edits"
+        , "  --timeout-factor X       end a run after X times its suite's baseline (a decimal number of at least 1, default 3)"
+        , "  --timeout-floor SECONDS  end no run before SECONDS (a decimal number with at most 6 fractional digits, default 5)"
         , "  --jobs N                 run at most N suites at once (default 1)"
         , "  --min-score PCT          fail when the score falls below PCT percent (0 to 100)"
         , "  --fresh                  reuse no journaled run and start another journal"

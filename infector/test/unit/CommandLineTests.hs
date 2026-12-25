@@ -123,6 +123,14 @@ commandLineTests =
             , testCase "help describes the range of --min-score" $ do
                 assertBool "missing minimum option" ("[--jobs N] [--min-score PCT] [--fresh]" `Text.isInfixOf` usageText)
                 assertBool "missing minimum description" ("\n  --min-score PCT          fail when the score falls below PCT percent (0 to 100)\n" `Text.isInfixOf` usageText)
+            , testCase "help states the grammar and the default of --timeout-factor and of --timeout-floor" $ do
+                let listed :: [Text]
+                    listed =
+                        [ "[--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N]"
+                        , "\n  --timeout-factor X       end a run after X times its suite's baseline (a decimal number of at least 1, default 3)\n"
+                        , "\n  --timeout-floor SECONDS  end no run before SECONDS (a decimal number with at most 6 fractional digits, default 5)\n"
+                        ]
+                filter (`Text.isInfixOf` usageText) listed @?= listed
             , testCase "discards the journal only when the flag is a separate option, with or without grouping" $ do
                 parseCommandLine (complete <> ["--fresh"]) @?= Right (RunCommand DiscardJournal (runOptions []))
                 parseCommandLine ("run" : "--fresh" : "--group-duplicates" : drop 1 complete) @?= Right (GroupedRunCommand DiscardJournal (runOptions []))

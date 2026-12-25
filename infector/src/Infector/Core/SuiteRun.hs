@@ -19,7 +19,6 @@ module Infector.Core.SuiteRun (
     outputLimitBytes,
     polledEnding,
     deadlineUnder,
-    deadlineMicroseconds,
 ) where
 
 import Data.Kind (Type)
@@ -31,7 +30,7 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.CaptureProtocol (isInfectorName)
-import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor, defaultDeadlinePolicy)
+import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor)
 import Infector.Core.EnvironmentChange (VariableChange)
 import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), interruptingSignalOf)
@@ -165,7 +164,3 @@ The largest 'Int' caps it.
 -}
 deadlineUnder :: DeadlinePolicy -> Integer -> Int
 deadlineUnder policy nanoseconds = fromInteger (min (toInteger (maxBound :: Int)) (max (deadlineFloor policy) (ceiling (deadlineFactor policy * (nanoseconds % 1000)))))
-
--- | A suite's deadline under the policy of a campaign without a timeout option.
-deadlineMicroseconds :: Integer -> Int
-deadlineMicroseconds = deadlineUnder defaultDeadlinePolicy
