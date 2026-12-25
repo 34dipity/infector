@@ -3,22 +3,23 @@
 -- | The required task of @mise.toml@, run with stand-ins for its tools and compared with the gates that it restates.
 module RequiredTaskTests (requiredTaskTests) where
 
-import Control.Monad (void)
+import Control.Monad (when)
 import Data.Bifunctor (bimap)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (fold, for_)
 import Data.Kind (Type)
-import Data.List (isPrefixOf, nub, sort, (\\))
+import Data.List (nub, sort, (\\))
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
+import Data.Traversable (for)
 import Harness (assembleRepository, locateEnvironment, withScratch)
 import Infector.Policy.Gate (Check (RunTool), Environment (Environment, repositoryRoot), Executable (executableName), Gate (gateDefaultTargets), Invocation (invocationArguments, invocationExecutable), plan)
 import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, lint, workflowSecurity, workflowSyntax)
 import Infector.Policy.Run (discover)
 import System.Directory (canonicalizePath, createDirectory, emptyPermissions, setOwnerExecutable, setOwnerReadable, setPermissions)
-import System.Environment (getEnvironment)
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (ExitSuccess))
-import System.FilePath ((</>))
+import System.FilePath (takeFileName, (</>))
 import System.Process (CreateProcess (cwd, env), proc, readCreateProcessWithExitCode)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertFailure, testCase, (@?=))
@@ -32,9 +33,18 @@ requiredTaskTests =
             script <- requiredScript environment
             repository <- canonicalizePath =<< assembleRepository environment scratch
             expected <- either assertFailure pure =<< gateRuns (Environment repository [])
-            started <- taskRuns scratch repository script (toolsOf expected)
+            started <- taskRuns scratch repository script [(tool, 0) | tool <- toolsOf expected]
             fmap (map commandOf) started @?= Right (map commandOf expected)
             [(tool, take 5 (files \\ others), take 5 (others \\ files)) | ((tool, _, files), (_, _, others)) <- zip (fold started) expected, files /= others] @?= []
+        , testCase "ends in failure when any one of its tools fails" . withScratch $ \scratch -> do
+            environment <- locateEnvironment
+            script <- requiredScript environment
+            repository <- canonicalizePath =<< assembleRepository environment scratch
+            tools <- toolsOf <$> (either assertFailure pure =<< gateRuns (Environment repository []))
+            ended <- for tools $ \failing -> do
+                createDirectory (scratch </> failing)
+                taskRuns (scratch </> failing) repository script [(tool, fromEnum (tool == failing)) | tool <- tools]
+            [failing | (failing, Right _) <- zip tools ended] @?= []
         ]
   where
     toolsOf :: [Run] -> [String]
@@ -68,23 +78,27 @@ requiredScript environment =
         <$> ByteString.readFile (repositoryRoot environment </> "mise.toml")
 
 {- | The runs that a script starts in a repository, in ascending order, or its status and its standard error when it fails.
-Git tracks every file of the repository, and a stand-in that records its command line replaces each of these tools.
-The script inherits the environment without the variables of git and without @PWD@, so the shell names its working directory itself.
+Git tracks every file of the repository, and a stand-in replaces each of these tools, records its command line, and ends with its given status.
+The script finds the stand-ins and the utilities of @\/usr\/bin@ and @\/bin@ alone, so a run of any other tool ends it in failure.
+It inherits the temporary directory alone, so the shell names its working directory itself and no variable of the host selects a branch.
+A list of files beyond the limit of @xargs@ would split one run of the script in two.
 -}
-taskRuns :: FilePath -> FilePath -> String -> [String] -> IO (Either String [Run])
+taskRuns :: FilePath -> FilePath -> String -> [(String, Int)] -> IO (Either String [Run])
 taskRuns scratch repository script tools = do
     createDirectory standIns
     ByteString.writeFile recorded ""
-    for_ tools $ \tool -> do
-        ByteString.writeFile (standIns </> tool) (encodeUtf8 ("#!/bin/sh\n{ printf '%s\\n' \"${0##*/}\" \"$@\"; echo; } >> '" <> Text.pack recorded <> "'\n"))
+    for_ tools $ \(tool, ending) -> do
+        when (takeFileName tool /= tool) (assertFailure ("the tool " <> tool <> " names a path, not a command"))
+        ByteString.writeFile (standIns </> tool) (encodeUtf8 ("#!/bin/sh\n{ printf '%s\\n' \"${0##*/}\" \"$@\"; echo; } >> '" <> Text.pack recorded <> "'\nexit " <> Text.pack (show ending) <> "\n"))
         setPermissions (standIns </> tool) (setOwnerExecutable True (setOwnerReadable True emptyPermissions))
-    inherited <- filter (\(name, _) -> name /= "PWD" && not ("GIT_" `isPrefixOf` name)) <$> getEnvironment
+    temporary <- lookupEnv "TMPDIR"
     let variables :: [(String, String)]
-        variables = ("PATH", standIns <> ":" <> concat [path | ("PATH", path) <- inherited]) : ("GIT_CONFIG_GLOBAL", "/dev/null") : ("GIT_CONFIG_NOSYSTEM", "1") : filter ((/= "PATH") . fst) inherited
-        inRepository :: FilePath -> [String] -> IO (ExitCode, String, String)
-        inRepository program arguments = readCreateProcessWithExitCode (proc program arguments){cwd = Just repository, env = Just variables} ""
-    for_ [["init", "--quiet"], ["add", "--all", "--force"]] (void . inRepository "git")
-    (status, _, errors) <- inRepository "sh" ["-c", script]
+        variables = [("PATH", standIns <> ":/usr/bin:/bin"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")] <> [("TMPDIR", directory) | Just directory <- [temporary]]
+        inRepository :: String -> IO (ExitCode, String, String)
+        inRepository commands = readCreateProcessWithExitCode (proc "/bin/sh" ["-c", commands]){cwd = Just repository, env = Just variables} ""
+    (tracked, _, refusal) <- inRepository "git init --quiet && git add --all --force"
+    when (tracked /= ExitSuccess) (assertFailure ("git could not track the files of the scratch repository: " <> refusal))
+    (status, _, errors) <- inRepository script
     commandLines <- map (map Text.unpack . Text.lines) . Text.splitOn "\n\n" . decodeUtf8Lenient <$> ByteString.readFile recorded
     pure (if status == ExitSuccess then Right (sort [run commandLine | commandLine <- commandLines, not (null commandLine)]) else Left (show status <> ": " <> errors))
   where
