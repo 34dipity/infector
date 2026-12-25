@@ -14,6 +14,7 @@ module Infector.Core.CommandLine (
     DeadlinePolicy,
     defaultDeadlinePolicy,
     parseTimeoutFactor,
+    parseTimeoutFloor,
     MinimumScore,
     parseMinimumScore,
     renderMinimumScore,
@@ -84,7 +85,7 @@ data RunSettings = GatedRunSettings
     , runMinimumScore :: Maybe MinimumScore
     -- ^ The threshold from @--min-score@, or 'Nothing' for the default gate.
     , runDeadlinePolicy :: DeadlinePolicy
-    -- ^ The factor and the floor of each suite's deadline, where @--timeout-factor@ gives the factor.
+    -- ^ The factor and the floor of each suite's deadline, which @--timeout-factor@ and @--timeout-floor@ give.
     }
     deriving stock (Eq, Show)
 
@@ -128,10 +129,10 @@ unsignedDecimal value = case break (== '.') value of
         | otherwise = Nothing
 
 {- | The factor and the floor in microseconds that give each suite's deadline.
-'parseTimeoutFactor' alone changes the factor, so it's at least 1.
+'parseTimeoutFactor' alone changes the factor, so it's at least 1, and 'parseTimeoutFloor' alone changes the floor, so it isn't negative.
 -}
 type DeadlinePolicy :: Type
-data DeadlinePolicy = DeadlinePolicy Rational Int
+data DeadlinePolicy = DeadlinePolicy Rational Integer
     deriving stock (Eq, Show)
 
 -- | The policy of a campaign without a timeout option: a factor of 3 and a floor of five seconds.
@@ -147,6 +148,14 @@ parseTimeoutFactor value (DeadlinePolicy _ floorMicroseconds) = do
     let factor :: Rational
         factor = digits % 10 ^ places
     if factor >= 1 then Just (DeadlinePolicy factor floorMicroseconds) else Nothing
+
+{- | The policy with the floor that this value spells: an unsigned decimal number of seconds, which 'unsignedDecimal' reads.
+At most six fractional digits may follow the period, so the floor is a whole number of microseconds.
+-}
+parseTimeoutFloor :: String -> DeadlinePolicy -> Maybe DeadlinePolicy
+parseTimeoutFloor value (DeadlinePolicy factor _) = do
+    (digits, places) <- unsignedDecimal value
+    if places <= 6 then Just (DeadlinePolicy factor (digits * 10 ^ (6 - places))) else Nothing
 
 -- | The exact spelling of the threshold.
 renderMinimumScore :: MinimumScore -> Text
@@ -211,6 +220,7 @@ The two plugin options may be supplied together to override the bundled plugin.
 @--jobs@ takes a positive decimal value that fits in an 'Int' and defaults to one.
 @--min-score@ takes a percentage that 'parseMinimumScore' accepts, and it may appear once.
 @--timeout-factor@ takes an unsigned decimal number of at least 1, which may have a fraction, and it may appear once.
+@--timeout-floor@ takes an unsigned decimal number of seconds with at most six fractional digits, and it may appear once.
 An empty value fails with 'EmptyValue' before any other rule for that value, and an unknown option fails with 'UnknownOption' whether a value follows it or not.
 A bare @--@ is an unknown option too, since @run@ takes no argument that isn't an option.
 A value of @--plugin-unit-id@ with a lone surrogate, which GHC gives for bytes that aren't UTF-8, fails with 'UnitIdNotUnicode'.
@@ -250,7 +260,7 @@ hasHelpFlag (argument : rest)
 
 -- | An option of @run@.
 type RunOption :: Type
-data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore | TimeoutFactor
+data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore | TimeoutFactor | TimeoutFloor
     deriving stock (Bounded, Enum, Eq)
 
 -- | The name of an option on the command line.
@@ -267,6 +277,7 @@ optionName option = case option of
     Jobs -> "--jobs"
     MinScore -> "--min-score"
     TimeoutFactor -> "--timeout-factor"
+    TimeoutFloor -> "--timeout-floor"
 
 -- | Each option of @run@ that takes a value by its name on the command line.
 runOptionNames :: [(String, RunOption)]
@@ -351,14 +362,15 @@ runCommand values = do
     grouping <- flagOf Group MeasureIndividually GroupDuplicates values
     jobs <- maybe (Right 1) jobCount =<< optionalValue Jobs
     minimumScore <- traverse minimumScoreOf =<< optionalValue MinScore
-    policy <- maybe (Right defaultDeadlinePolicy) timeoutFactorOf =<< optionalValue TimeoutFactor
+    factored <- timeoutOf InvalidTimeoutFactor parseTimeoutFactor defaultDeadlinePolicy =<< optionalValue TimeoutFactor
+    policy <- timeoutOf InvalidTimeoutFloor parseTimeoutFloor factored =<< optionalValue TimeoutFloor
     pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore policy) options)
   where
     minimumScoreOf :: String -> Either UsageError MinimumScore
     minimumScoreOf value = maybe (Left (InvalidMinimumScore value)) Right (parseMinimumScore value)
 
-    timeoutFactorOf :: String -> Either UsageError DeadlinePolicy
-    timeoutFactorOf value = maybe (Left (InvalidTimeoutFactor value)) Right (parseTimeoutFactor value defaultDeadlinePolicy)
+    timeoutOf :: (String -> UsageError) -> (String -> DeadlinePolicy -> Maybe DeadlinePolicy) -> DeadlinePolicy -> Maybe String -> Either UsageError DeadlinePolicy
+    timeoutOf invalid parsed policy = maybe (Right policy) (\value -> maybe (Left (invalid value)) Right (parsed value policy))
 
     plugin :: Either UsageError (Maybe PluginLocation)
     plugin = case (valuesOf PluginPackageDb, valuesOf PluginUnitId) of
@@ -444,6 +456,8 @@ data UsageError
       InvalidMinimumScore String
     | -- | The deadline's factor isn't an unsigned decimal number of at least 1.
       InvalidTimeoutFactor String
+    | -- | The deadline's floor isn't an unsigned decimal number of seconds with at most six fractional digits.
+      InvalidTimeoutFloor String
     deriving stock (Eq, Show)
 
 {- | The usage error as one line that starts with @infector: @, names the error, and then names the offending argument after a colon.
@@ -456,6 +470,7 @@ renderUsageError failure = case failure of
     InvalidJobs value -> naming "expected a positive decimal integer for --jobs" value
     InvalidMinimumScore value -> naming "expected a decimal percentage from 0 to 100 for --min-score" value
     InvalidTimeoutFactor value -> naming "expected a decimal number of at least 1 for --timeout-factor" value
+    InvalidTimeoutFloor value -> naming "expected a decimal number of seconds with at most 6 fractional digits for --timeout-floor" value
     NoCommand -> "infector: no command"
     UnknownCommand argument -> naming "unknown command" argument
     UnknownOption argument -> naming "unknown option" argument

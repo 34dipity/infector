@@ -240,6 +240,7 @@ campaignScenarioTests =
             "failures"
             [ testCase "ends each usage error with the status 64 without a request" usageErrors
             , testCase "ends a malformed or a repeated --timeout-factor with the status 64 and its line, without a request" timeoutFactorErrors
+            , testCase "ends a malformed or a repeated --timeout-floor with the status 64 and its line, without a request" timeoutFloorErrors
             , testCase "ends each failure of the project's shape with the status 5 without a cabal request" projectShape
             , testCase "ends a failed build with 4, cabal that didn't start with 5, and a failure marker with 5 beside cabal's status 0" cabalFailures
             , testCase "ends a campaign without an explicit plugin under a toolchain that the bundled plugin doesn't serve with 4, naming both, before cabal starts" unservedToolchain
@@ -1573,6 +1574,18 @@ timeoutFactorErrors = do
     results @?= [(["infector: expected a decimal number of at least 1 for --timeout-factor: " <> shown], 64, []) | (_, shown) <- malformed]
     repeated <- refusedWith ["--timeout-factor=2", "--timeout-factor", "2"]
     repeated @?= (["infector: repeated option: --timeout-factor"], 64, [])
+
+{- | A floor that's no unsigned decimal number of seconds with at most six fractional digits ends the run before any request.
+A second floor does too, and the line names the value as inert text.
+-}
+timeoutFloorErrors :: Assertion
+timeoutFloorErrors = do
+    let malformed :: [(String, Text)]
+        malformed = [(value, Text.pack value) | value <- ["-5", "+5", "5.", ".5", "5s", "5.0000000", "0.0000001", "1.5.0", "5e0", "0x5", " 5", "5 ", "\xFF15", "Infinity", "--help"]] <> [("5\n", "5<U+000A>")]
+    results <- traverse (\(value, _) -> refusedWith ["--timeout-floor", value]) malformed
+    results @?= [(["infector: expected a decimal number of seconds with at most 6 fractional digits for --timeout-floor: " <> shown], 64, []) | (_, shown) <- malformed]
+    repeated <- refusedWith ["--timeout-floor=5", "--timeout-floor", "5"]
+    repeated @?= (["infector: repeated option: --timeout-floor"], 64, [])
 
 projectShape :: Assertion
 projectShape = do
