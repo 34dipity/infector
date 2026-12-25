@@ -32,7 +32,7 @@ import Harness (
  )
 import Infector.Policy.Gate (
     Check (RunTool),
-    Discovery (Absent),
+    Discovery (Absent, Present),
     Environment (Environment, repositoryRoot, toolSearchPath),
     Executable (Executable),
     Gate (gateChecks, gateDefaultTargets, gateName, gateRepairInvocations),
@@ -58,7 +58,7 @@ import SuiteListTests (suiteListTests)
 import SuiteRunTests (suiteRunTests)
 import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, removeFile)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
-import System.FilePath ((</>))
+import System.FilePath (takeExtension, (</>))
 import Test.Tasty (TestTree, localOption, mkTimeout, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
 
@@ -142,6 +142,20 @@ defaultTargetTests =
             repository <- assembleRepository environment scratch
             discoveries <- traverse (discover (Environment repository [])) (concatMap gateDefaultTargets gates)
             [target | Absent target <- discoveries] @?= []
+        , testCase "the gates of format, lint, and core purity hold every source and description of the packages outside the fixtures" . withScratch $ \scratch -> do
+            environment <- locateEnvironment
+            repository <- assembleRepository environment scratch
+            discoveries <- traverse (discover (Environment repository [])) [Target "infector", Target "policy"]
+            [ (gateNameText (gateName gate), file)
+              | (extension, checking) <- [(".hs", [formatHaskell, lint, corePurity]), (".cabal", [formatCabal])]
+              , Present _ files <- discoveries
+              , file <- files
+              , takeExtension file == extension
+              , not (any ((`holds` file) . Target) fixturesAndDocumentationLinks)
+              , gate <- checking
+              , not (any (`holds` file) (gateDefaultTargets gate))
+              ]
+                @?= []
         ]
   where
     publicModule :: FilePath
@@ -149,6 +163,9 @@ defaultTargetTests =
 
     scripts :: [FilePath]
     scripts = ["proof" </> "Check.hs", "docs" </> "haddock-links.hs", "docs" </> "haddock-driver.hs"]
+
+    fixturesAndDocumentationLinks :: [FilePath]
+    fixturesAndDocumentationLinks = ["infector" </> "fixtures", "infector" </> "plugin" </> "fixtures", "policy" </> "fixtures", "infector" </> "docs", "infector" </> "plugin" </> "docs"]
 
 publicModuleTests :: TestTree
 publicModuleTests =
