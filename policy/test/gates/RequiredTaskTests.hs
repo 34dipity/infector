@@ -6,16 +6,16 @@ module RequiredTaskTests (requiredTaskTests) where
 import Control.Monad (void)
 import Data.Bifunctor (bimap)
 import Data.ByteString qualified as ByteString
-import Data.Foldable (for_)
+import Data.Foldable (fold, for_)
 import Data.Kind (Type)
-import Data.List (isPrefixOf, nub, sort)
+import Data.List (isPrefixOf, nub, sort, (\\))
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Harness (assembleRepository, locateEnvironment, withScratch)
-import Infector.Policy.Gate (Check (RunTool), Environment (repositoryRoot), Executable (executableName), Gate (gateDefaultTargets), Invocation (invocationArguments, invocationExecutable), plan)
+import Infector.Policy.Gate (Check (RunTool), Environment (Environment, repositoryRoot), Executable (executableName), Gate (gateDefaultTargets), Invocation (invocationArguments, invocationExecutable), plan)
 import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, lint, workflowSecurity, workflowSyntax)
 import Infector.Policy.Run (discover)
-import System.Directory (createDirectory, emptyPermissions, setOwnerExecutable, setOwnerReadable, setPermissions)
+import System.Directory (canonicalizePath, createDirectory, emptyPermissions, setOwnerExecutable, setOwnerReadable, setPermissions)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((</>))
@@ -27,17 +27,21 @@ requiredTaskTests :: TestTree
 requiredTaskTests =
     testGroup
         "required task"
-        [ testCase "starts the tools that the six gates run" . withScratch $ \scratch -> do
+        [ testCase "starts each run that the six gates plan" . withScratch $ \scratch -> do
             environment <- locateEnvironment
-            expected <- either assertFailure pure =<< gateRuns environment
             script <- requiredScript environment
-            repository <- assembleRepository environment scratch
+            repository <- canonicalizePath =<< assembleRepository environment scratch
+            expected <- either assertFailure pure =<< gateRuns (Environment repository [])
             started <- taskRuns scratch repository script (toolsOf expected)
-            fmap toolsOf started @?= Right (toolsOf expected)
+            fmap (map commandOf) started @?= Right (map commandOf expected)
+            [(tool, take 5 (files \\ others), take 5 (others \\ files)) | ((tool, _, files), (_, _, others)) <- zip (fold started) expected, files /= others] @?= []
         ]
   where
     toolsOf :: [Run] -> [String]
     toolsOf runs = nub [tool | (tool, _, _) <- runs]
+
+    commandOf :: Run -> (String, [String])
+    commandOf (tool, arguments, _) = (tool, arguments)
 
 -- | One run of a tool: its name, its arguments before the separator @--@, and its files in ascending order.
 type Run :: Type
