@@ -6,9 +6,11 @@ module RequiredTaskTests (requiredTaskTests) where
 import Control.Monad (when)
 import Data.Bifunctor (bimap)
 import Data.ByteString qualified as ByteString
+import Data.Either (isRight)
 import Data.Foldable (fold, for_)
 import Data.Kind (Type)
 import Data.List (nub, sort, (\\))
+import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Traversable (for)
@@ -47,6 +49,17 @@ requiredTaskTests =
                 createDirectory (scratch </> failing)
                 taskRuns (scratch </> failing) repository script [(tool, fromEnum (tool == failing)) | tool <- tools]
             [failing | (failing, Right _) <- zip tools ended] @?= []
+        , testCase "reads the script of a required task that holds no other command, key, or quotation" $ do
+            environment <- locateEnvironment
+            configuration <- decodeUtf8Lenient <$> ByteString.readFile (repositoryRoot environment </> "mise.toml")
+            map
+                (\edit -> isRight (scriptOf (edit configuration)))
+                [ id
+                , Text.replace "''',\n" "''',\n  \"zizmor .github\",\n"
+                , Text.replace "run = [\n  '''" "shell = \"bash -c\"\nrun = [\n  '''"
+                , Text.replace "'''" "\"\"\""
+                ]
+                @?= [True, False, False, False]
         ]
   where
     toolsOf :: [Run] -> [String]
@@ -81,11 +94,24 @@ run :: [String] -> Run
 run commandLine = case break (== "--") (drop 1 commandLine) of
     (arguments, files) -> (concat (take 1 commandLine), arguments, sort (drop 1 files))
 
--- | The script of the required task, which is the first string of the task @check:ci@ in the @mise.toml@ of a checkout.
+-- | The script of the required task in the @mise.toml@ of a checkout.
 requiredScript :: Environment -> IO String
-requiredScript environment =
-    Text.unpack . fst . Text.breakOn "'''" . Text.drop 3 . snd . Text.breakOn "'''" . snd . Text.breakOn "[tasks.\"check:ci\"]" . decodeUtf8Lenient
-        <$> ByteString.readFile (repositoryRoot environment </> "mise.toml")
+requiredScript environment = either assertFailure pure . scriptOf . decodeUtf8Lenient =<< ByteString.readFile (repositoryRoot environment </> "mise.toml")
+
+{- | The script of the task @check:ci@ in the text of a @mise.toml@, or the table of a task in a form that the cases can't run.
+The form that they run holds a description and a list of one literal string before references to other tasks.
+A second command, another key, or another quotation would start runs that the comparison never reaches.
+-}
+scriptOf :: Text -> Either String String
+scriptOf configuration = case Text.splitOn "'''" table of
+    [before, script, after] | all known (Text.lines before <> Text.lines after) -> Right (Text.unpack script)
+    _ -> Left ("the task check:ci holds another command, another key, or no single literal script:\n" <> Text.unpack table)
+  where
+    table :: Text
+    table = Text.unlines . takeWhile (not . Text.isPrefixOf "[") . drop 1 . dropWhile (/= "[tasks.\"check:ci\"]") . Text.lines $ configuration
+
+    known :: Text -> Bool
+    known line = Text.strip line `elem` ["", "run = [", ",", "]"] || any (`Text.isPrefixOf` Text.strip line) ["description = ", "{ task = "]
 
 {- | The runs that a script starts in a repository, in ascending order, or its status and its standard error when it fails.
 Git tracks every file of the repository, and a stand-in replaces each of these tools, records its command line, and ends with its given status.
