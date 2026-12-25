@@ -14,6 +14,7 @@ Its suite stand-ins get synthetic environments, never the suite's own.
 -}
 module Main (main) where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, try)
 import Control.Monad (filterM, when)
 import Data.ByteString qualified as ByteString
@@ -46,6 +47,7 @@ import InterpreterInterruptionContract (interpreterInterruptionTests)
 import InterpreterProgramContract (interpreterProgramTests)
 import InterpreterRunContract (interpreterRunTests)
 import InterruptedRunContract (interruptedRunTests)
+import StandInPipes (awaitedFor)
 import System.Directory (
     canonicalizePath,
     createDirectory,
@@ -65,7 +67,7 @@ import System.Exit (ExitCode (ExitFailure, ExitSuccess), die)
 import System.FilePath (searchPathSeparator, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, defaultMain, testGroup)
-import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, testCaseInfo, (@?=))
+import Test.Tasty.HUnit (Assertion, HUnitFailure (HUnitFailure), assertBool, assertFailure, testCase, testCaseInfo, (@?=))
 import WholeRunContract (wholeRunTests)
 
 {- | Sets the suite's own encodings to UTF-8 with round trips, so a lone surrogate in a string reaches a process as the byte it stands for.
@@ -92,7 +94,20 @@ main = do
             , testGroup "campaign interpreter" [interpreterFileTests, interpreterRunTests, interpreterProgramTests, interfaceUsageTests, interpreterInterruptionTests]
             , wholeRunTests infector
             , interruptedRunTests infector
+            , waitTests
             ]
+
+{- | The wait that the cases share, on an event that never comes.
+The bound is a millisecond here, and the bound of the cases differs from it in its length alone.
+-}
+waitTests :: TestTree
+waitTests =
+    testGroup
+        "waits of the suite"
+        [ testCase "fails a wait whose event never comes and names the event" $ do
+            ended <- try (awaitedFor 1000 "the start line of a stand-in" (threadDelay 60000000))
+            either (\(HUnitFailure _ reason) -> reason) (const "the wait ended") ended @?= "expected the start line of a stand-in, but the wait passed its bound"
+        ]
 
 modeTests :: FilePath -> TestTree
 modeTests infector =

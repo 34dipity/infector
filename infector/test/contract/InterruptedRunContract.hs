@@ -13,7 +13,7 @@ Between two runs of mutants, the test fills infector's standard error while the 
 Infector then waits to write the run's line, and the record is on disk before the signal, so the run counts.
 The next run's stand-in waits as well, since infector may start that run once the test drains its standard error and before its handler records the signal.
 The record then ends that run, so the next mutant stays pending.
-No event announces the record, so the wait for it polls the journal until the record arrives or ten seconds pass.
+No event announces the record, so the wait for it polls the journal until the record arrives or the wait's bound passes.
 
 Each interrupted run must end by its signal with the core's lines for the interruption at the end of its standard error.
 The journal must hold the records of exactly the runs that ended before the signal.
@@ -55,7 +55,7 @@ import Infector.Protocol.Manifest (MutantRecord, mutantRecordId)
 import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (runInfector, runInfectorInterruptible)
 import InterpreterTree (expectedBytes)
-import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, holdingLines, notedWithin, quoted, startChildren, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesReleased), awaited, blockingLines, endedWithin, holdingLines, notedWithin, quoted, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (doesFileExist, doesPathExist, getPermissions, renameFile, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath ((</>))
@@ -163,10 +163,10 @@ send target signal started = case target of
     Group -> signalProcessGroup (platformSignal signal) (interruptibleProcess started)
 
 {- | Infector's standard error up to its end, which arrives once no process holds the socket pair's writing end.
-The case fails when the end doesn't arrive within ten seconds, since a process that outlived infector still holds it then.
+The case fails when the end doesn't arrive before the wait's bound passes, since a process that outlived infector still holds it then.
 -}
 drained :: Interruptible -> IO ByteString
-drained started = within (interruptibleDrain started) >>= maybe (assertFailure "expected infector's standard error to end within ten seconds") pure
+drained = awaited "infector's standard error to end" . interruptibleDrain
 
 -- | The standard scenario's mutants with their statuses and verdicts, and the digits of the two measured mutants in the order of their runs.
 type Measured :: Type
@@ -262,11 +262,11 @@ journalRecords project = do
 journalPath :: Project -> FilePath
 journalPath project = projectDirectory project </> "dist-infector/infector/journal.jsonl"
 
-{- | Waits until the journal holds this many complete records, and fails the case after ten seconds.
+{- | Waits until the journal holds this many complete records, and fails the case once the wait's bound passed.
 No event announces a record, so the wait polls the journal, a tenth of a millisecond apart at first and ten milliseconds apart at most.
 -}
 awaitRecords :: Project -> Int -> IO ()
-awaitRecords project count = within (go 100) >>= maybe (assertFailure ("expected " <> show count <> " records in the journal within ten seconds")) pure
+awaitRecords project count = awaited (show count <> " records in the journal") (go 100)
   where
     go :: Int -> IO ()
     go pause = do
@@ -497,6 +497,7 @@ withOutlivingCabal infector action = withProject $ \project -> do
 
 {- | The first signal while cabal builds, whose group outlives @SIGTERM@.
 The marker shows that the group got @SIGTERM@ first, and the group ends no sooner than two seconds after the signal, once it got @SIGKILL@.
+It also ends before ten seconds passed after the marker's line, which the case measures on the wall clock, since infector counts the grace on its own clock.
 The run then ends as any interruption before the mutants' runs does.
 -}
 cabalAfterGrace :: FilePath -> Assertion
@@ -506,9 +507,12 @@ cabalAfterGrace infector = do
         sent <- getMonotonicTime
         send Alone Interrupt started
         notedWithin marker >>= (@?= Just ["term"])
+        noted <- getMonotonicTime
         endedWithin pipes >>= assertBool "expected cabal's group to end"
         ended <- getMonotonicTime
-        assertBool ("expected cabal's group to end no sooner than two seconds after the signal, but it ended after " <> show (ended - sent) <> " s") (ended - sent >= 2)
+        assertBool
+            ("expected cabal's group to end no sooner than two seconds after the signal and before ten seconds after the marker's line, but it ended " <> show (ended - sent) <> " s after the signal and " <> show (ended - noted) <> " s after the line")
+            (ended - sent >= 2 && ended - noted < 10)
         drained started
     interruptedWith Interrupt BeforeMutantRuns run
 

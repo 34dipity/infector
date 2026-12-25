@@ -99,7 +99,7 @@ import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (deepEnough, runInfector, runInfectorInterruptible, runInfectorReadingError, runInfectorWithBrokenError)
 import InterpreterTree (expectedBytes)
 import PackageInfo_infector (version)
-import StandInPipes (StandInPipes (pipesAlive, pipesReleased), endedWithin, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesAlive, pipesReleased), awaited, endedWithin, startedWithin, withStandInPipes)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, getPermissions, listDirectory, pathIsSymbolicLink, renameFile, setOwnerExecutable, setPermissions)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath (takeDirectory, (</>))
@@ -1205,7 +1205,7 @@ stopCampaignAt infector project scenario arguments key pipes = do
                 startedWithin pipes >>= (@?= Just key)
                 signalProcess sigKILL (interruptibleProcess started)
                 endedWithin pipes >>= assertBool "expected the held group to end after infector alone got SIGKILL"
-                within (interruptibleDrain started) >>= maybe (assertFailure "expected infector's standard error to end within ten seconds") pure
+                awaited "infector's standard error to end" (interruptibleDrain started)
             )
             infector
             (projectRoot project)
@@ -1310,18 +1310,18 @@ heldCampaign infector project scenario arguments keys action = holding keys Map.
     watch :: Map.Map String StandInPipes -> IORef [ByteString] -> Interruptible -> IO ByteString
     watch pipes seen started = do
         action (Held started pipes seen) `onException` (signalProcess sigKILL (interruptibleProcess started) >> traverse_ endedWithin pipes)
-        rest <- within (interruptibleDrain started) >>= maybe (assertFailure "expected infector's standard error to end within ten seconds") pure
+        rest <- awaited "infector's standard error to end" (interruptibleDrain started)
         (<> rest) . Char8.unlines . reverse <$> readIORef seen
 
 -- | The pipes of a held key.
 pipesOf :: Held -> String -> IO StandInPipes
 pipesOf held key = maybe (assertFailure ("expected pipes for " <> key)) pure (Map.lookup key (heldPipes held))
 
--- | Expects the run of this key to start within ten seconds.
+-- | Expects the run of this key to start before the wait's bound passes.
 startsWithin :: Held -> String -> Assertion
 startsWithin held key = do
     line <- startedWithin =<< pipesOf held key
-    unless (line == Just key) (assertFailure ("expected the run of " <> key <> " to start within ten seconds, but its start line is " <> show line))
+    unless (line == Just key) (assertFailure ("expected the run of " <> key <> " to start, but its start line is " <> show line))
 
 -- | A nonblocking read would block while a process still holds the liveness pipe for writing.
 stillHeld :: Held -> String -> IO Bool
@@ -1339,7 +1339,7 @@ finishes held key = do
     pipesReleased pipes
     endedWithin pipes >>= assertBool ("expected the run of " <> key <> " to end once released")
     position <- (+ 1) . length . filter measured <$> readIORef (heldSeen held)
-    line <- within next >>= maybe (assertFailure ("expected the line of " <> key <> " within ten seconds")) pure
+    line <- awaited ("the line of " <> key) next
     assertBool ("expected the line of " <> key <> " at position " <> show position <> ", but read " <> show line) (Char8.pack ("infector: [" <> show position <> "/") `ByteString.isPrefixOf` line && Char8.pack key `ByteString.isInfixOf` line)
   where
     measured :: ByteString -> Bool
@@ -1354,7 +1354,7 @@ finishes held key = do
 {- | The opening of a campaign with @--jobs 2@ on 'parallelScenario', where the runs of these three mutants wait for the test.
 The first two start together, in the order of a serial campaign.
 The second finishes while the first still waits, its record is then in the journal, and the third starts in its place.
-A serial campaign starts the second only once the first's deadline ended it, so the case fails within ten seconds.
+A serial campaign starts the second only once the first's deadline ended it, and the first then waits no more, so the case fails.
 -}
 openParallel :: Project -> Held -> String -> String -> String -> Assertion
 openParallel project held first second third = do
@@ -1411,6 +1411,7 @@ parallelRuns infector = withProject $ \project -> do
         openParallel project held first second third
         finishes held third
         startsWithin held fourth
+        stillHeld held first >>= assertBool ("expected the run of " <> first <> " to still wait when the run of " <> fourth <> " started")
         finishes held first
         finishes held fourth
     completesWithReport (ExitFailure 1) run
