@@ -9,7 +9,7 @@ date: 2026-12-23
 
 The [local verification decision](run-full-verification-locally.md) reconsiders its split when a defect depends on hosted Linux, and no check observes one.
 GHC 9.10 and 9.12 run only through `mise run check:local`.
-A cold [hosted run](https://github.com/P4suta/infector/actions/runs/47745673262) spent 65 minutes in `check`, `e2e`, and `test:compatibility`.
+A cold [hosted run](https://github.com/34dipity/infector/actions/runs/47745673262) spent 65 minutes in `check`, `e2e`, and `test:compatibility`.
 
 ## Decision
 

@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     name: Build the source archives and their bills
-    if: github.repository == 'P4suta/infector'
+    if: github.repository_id == '1485869090'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -74,7 +74,7 @@ jobs:
   attest:
     name: Attest the archives and their bills
     needs: build
-    if: github.repository == 'P4suta/infector' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+    if: github.repository_id == '1485869090' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -124,7 +124,7 @@ jobs:
   publish:
     name: Attach the attested assets to the draft release
     needs: [build, attest]
-    if: github.repository == 'P4suta/infector' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+    if: github.repository_id == '1485869090' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release-assets
