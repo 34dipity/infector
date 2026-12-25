@@ -12,6 +12,7 @@ import Infector.Adapter.CampaignInterpreter (interpretProjectWithin)
 import Infector.Adapter.CaptureWrapper (captureSuite)
 import Infector.Adapter.Supervisor (commandGuard, endWith, installInterruptHandlers, newGuardedSupervisor, resetChildSignal)
 import Infector.Core.CaptureWrapper (captureDirectoryOf)
+import Infector.Core.CommandLine (requestsVersion, versionLine)
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.Pipeline (RunOutcome (HelpRequested), interpretedExit, outcomeAfterProjectLock, outputBytes, unexpectedFailureExit)
 import Infector.Core.RunCampaign (runCampaign)
@@ -27,7 +28,8 @@ A guard's private arguments with a control socket as standard input make the pro
 That check comes first, since a guard of cabal's test runs gets @INFECTOR_CAPTURE_DIR@ in its environment.
 Otherwise the environment, read once, decides the mode through 'captureDirectoryOf' before any argument counts.
 
-Outside the wrapper's mode, @SIGCHLD@ gets its default action, and the handlers of the interrupting signals record the first signal in a supervisor.
+Outside the wrapper's mode, @--version@ alone prints the core's version line on standard output and ends with the status 0.
+For any other arguments, @SIGCHLD@ gets its default action, and the handlers of the interrupting signals record the first signal in a supervisor.
 That supervisor starts each command through a guard of this process's own executable.
 @runCampaign@ takes the arguments with the platform's search-path separator, and @interpretProjectWithin@ runs its program under that supervisor.
 @outcomeAfterProjectLock@, @interpretedExit@, and @outputBytes@ give the status and the UTF-8 output.
@@ -46,6 +48,7 @@ main = do
     case (guarding, captureDirectoryOf environment) of
         (Just guarded, _) -> guarded
         (Nothing, Just directory) -> captureSuite directory environment >>= exitWith
+        (Nothing, Nothing) | requestsVersion arguments -> deliver stdout (outputBytes [versionLine])
         (Nothing, Nothing) -> do
             resetChildSignal
             supervisor <- newGuardedSupervisor getExecutablePath

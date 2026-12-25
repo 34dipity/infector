@@ -113,7 +113,7 @@ import Infector.Core.Pipeline (
     usableManifest,
     writtenFile,
  )
-import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportWithReasons)
+import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportWithReasons)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotReached, Pending, Survived), RunEnding (Passed), RunObservation (runEnding), observationStatus, summarize)
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineMicroseconds, mutantRun, observeRunEnding, runEndingOf)
 import Infector.Core.Workspace (
@@ -135,6 +135,7 @@ import Infector.Core.Workspace (
     encodeJournalRecord,
     gitignoreContent,
     gitignorePath,
+    inBuildDirectory,
     isManifestFile,
     journalPath,
     journalReuse,
@@ -163,7 +164,7 @@ import Infector.Protocol.SourceText (sourceText)
 
 {- | The campaign of these arguments, given the platform's search-path separator.
 
-Help and usage errors finish before any project request.
+Help and the usage errors of the command line finish before any project request.
 @outcomeExit@ translates the outcome into output lines and an exit status.
 The session covers mutable sources in local Cabal components built for the tests.
 A project with multiple packages uses Cabal's dry run to resolve the local dependency graph.
@@ -171,6 +172,7 @@ It takes the environment's snapshot, 16 random bytes for the salt, and the path 
 It then makes the workspace's directories, lists the runs directory, removes a temporary file of the journal, and reads the journal, or empties the journal with @--fresh@.
 It cuts off the journal's incomplete last line, removes the earlier runs that no record names, and makes the run's new directory.
 It writes the @.gitignore@ and the session file.
+A campaign that names no plugin registration writes the line of the bundled plugin's provision before it asks for that provision.
 It makes the capture directory just before it runs cabal once with the capture's environment.
 It then reads the capture directory, the markers' lines, and the build's outcome.
 It reads the plan and the captures and decodes the captures.
@@ -191,7 +193,16 @@ A signal that interrupts a run of a mutant ends the phase, and the journal and t
 The program then writes each requested format, where the runs, the journal's records, the proofs, and the reach decide the statuses, and every other selected mutant is @pending@.
 It ends with the signal, the counts of the statuses, and the number of mutants to measure.
 The program resolves relative report paths from the project root.
+It asks for the canonical path of each report destination before any other step of the campaign.
+A destination whose directory doesn't exist thus ends the run before the workspace, the plugin, and Cabal.
+It asks first for each destination that 'inBuildDirectory' places outside the build directory, so a run that such a destination ends makes nothing.
+It then makes the build directory when a destination lies directly in it, and asks for those destinations.
+That choice goes by the spelling of a destination, and it resolves no @..@ and no symbolic link.
+A destination that reaches the build directory by another spelling thus needs that directory to exist.
+A run that ends after that step and before Cabal or the campaign puts anything into the build directory leaves it empty.
 When both formats resolve to the same output file, it reports a usage error before running Cabal.
+Two destinations outside the build directory decide that usage error before the program makes the directory.
+The usage error leaves the build directory empty when one of the two destinations lies directly in it.
 A campaign failure at any step ends the program with that failure.
 The program writes to every target, also after a write that failed, so each target that can take the report gets it.
 A target that the interpreter couldn't write then ends a completed campaign with the failure of an unwritable file.
@@ -224,8 +235,15 @@ runWithOptions settings wrapper separator options = do
         native = [path | JsonReport path <- outputs]
         stryker = [path | StrykerReport path <- outputs]
         destinations = fmap Set.fromList . traverse (\path -> request (ResolveReportDestination path id))
-    conflict <- if null native || null stryker then pure Nothing else Set.lookupMin <$> (Set.intersection <$> destinations native <*> destinations stryker)
-    case conflict of
+        ofBothFormats kept = (,) <$> destinations (filter kept native) <*> destinations (filter kept stryker)
+    elsewhere <- ofBothFormats (not . inBuildDirectory root)
+    inBuild <-
+        if Set.null (uncurry Set.intersection elsewhere)
+            then do
+                when (any (inBuildDirectory root) (native <> stryker)) (request (MakeDirectories [buildDirectory root] ()))
+                ofBothFormats (inBuildDirectory root)
+            else pure mempty
+    case Set.lookupMin (uncurry Set.intersection (elsewhere <> inBuild)) of
         Just path -> pure (UsageFailed (ConflictingReportDestination path), Map.empty)
         Nothing -> do
             result <- campaignProgram (campaign settings root outputs wrapper separator options)
@@ -346,6 +364,7 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
         Just location -> pure location
         Nothing -> do
             abi <- decided (bundledPluginAbi projectCompiler)
+            progress [ProvisioningPlugin]
             decided . either (Left . PluginProvisionFailed) Right =<< await (ProvisionPlugin compiler abi id)
     library <- decided . either (Left . PluginProvisionFailed) Right =<< await (RegisteredPluginLibrary root compiler plugin id)
     let (buildArgs, testArgs) = cabalTestCommands (Just library) (cabalRequest plugin root digest executable)

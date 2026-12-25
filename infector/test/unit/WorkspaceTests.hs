@@ -38,6 +38,7 @@ import Infector.Core.Workspace (
     gitignoreContent,
     gitignorePath,
     holdsUnder,
+    inBuildDirectory,
     isManifestFile,
     journalPath,
     journalReuse,
@@ -66,6 +67,9 @@ workspaceTests =
         [ testCase "places the build directory, its .gitignore, the plan, and the manifests' directory below the root" $
             (buildDirectory root, gitignorePath root, planPath root, manifestDirectory root)
                 @?= ("/work/layout/dist-infector", "/work/layout/dist-infector/.gitignore", "/work/layout/dist-infector/cache/plan.json", "/work/layout/dist-infector/build")
+        , testCase "counts a file directly in the build directory, also through an empty part and a full stop, and no file deeper, elsewhere, or spelled through two full stops" $
+            map (inBuildDirectory root) ["/work/layout/dist-infector/report.json", "/work/layout/./dist-infector//report.json", "/work/layout/dist-infector", "/work/layout/dist-infector/infector/report.json", "/work/layout/report.json", "/work/dist-infector/report.json", "/work/layout/src/../dist-infector/report.json"]
+                @?= [True, True, False, False, False, False, False]
         , testCase "writes * and a line feed into the .gitignore" $
             gitignoreContent @?= "*\n"
         , testCase "takes a file whose name ends in .infector.json as a manifest" $

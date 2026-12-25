@@ -19,7 +19,7 @@ concurrency:
 jobs:
   prepare:
     name: Prepare the release proposal
-    if: github.repository == 'P4suta/infector' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.repository_id == '1485869090' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release-please

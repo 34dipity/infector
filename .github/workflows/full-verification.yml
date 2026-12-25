@@ -16,7 +16,7 @@ concurrency:
 jobs:
   verify:
     name: full verification
-    if: github.event_name != 'schedule' || github.repository == 'P4suta/infector'
+    if: github.event_name != 'schedule' || github.repository_id == '1485869090'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     permissions:

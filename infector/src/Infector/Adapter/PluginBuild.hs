@@ -16,7 +16,7 @@ import Distribution.Pretty (prettyShow)
 import Distribution.Types.UnitId (unUnitId)
 import Distribution.Types.Version (Version)
 import GHC.IO.Handle.Lock (LockMode (ExclusiveLock), hTryLock)
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, capturedText, retryUntil)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, diagnosedText, retryUntil)
 import Infector.BundledPlugin (bundledPluginBuild, pluginSources)
 import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan)
 import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
@@ -34,10 +34,12 @@ import System.Posix.Temp (mkdtemp)
 import System.Process (CreateProcess (cwd, new_session), proc)
 import Text.Read (readMaybe)
 
--- | Locate the shared object of the exact registered unit, expanding any package database variables.
+{- | Locate the shared object of the exact registered unit, expanding any package database variables.
+The end of the standard error of a compiler or a @ghc-pkg@ that failed reaches the user, as 'diagnosedText' says.
+-}
 registeredPluginLibrary :: Supervisor -> FilePath -> FilePath -> PluginLocation -> IO (Either Text FilePath)
 registeredPluginLibrary supervisor root compiler (PluginLocation database (UnitId unit)) = do
-    (status, output) <- capturedText supervisor KilledAtOnce (proc compiler ["--info"]){cwd = Just root}
+    (status, output) <- diagnosedText supervisor KilledAtOnce (proc compiler ["--info"]){cwd = Just root}
     case (status, readMaybe @[(String, String)] output) of
         (ExitSuccess, Just settings)
             | Just libDir <- lookup "LibDir" settings
@@ -51,7 +53,7 @@ registeredPluginLibrary supervisor root compiler (PluginLocation database (UnitI
         let packageTool = case tools of
                 tool : _ -> tool
                 [] -> "ghc-pkg"
-        (status, output) <- capturedText supervisor KilledAtOnce (proc packageTool ["--no-user-package-db", "--package-db=" <> database, "--ipid", "--expand-pkgroot", "describe", Text.unpack unit]){cwd = Just root}
+        (status, output) <- diagnosedText supervisor KilledAtOnce (proc packageTool ["--no-user-package-db", "--package-db=" <> database, "--ipid", "--expand-pkgroot", "describe", Text.unpack unit]){cwd = Just root}
         case (status, parseInstalledPackageInfo (encodeUtf8 (Text.pack output))) of
             (ExitSuccess, Right (_, info)) | unUnitId (installedUnitId info) == Text.unpack unit -> do
                 let extension :: String
@@ -65,10 +67,11 @@ registeredPluginLibrary supervisor root compiler (PluginLocation database (UnitI
 
 {- | Read the compiler once for plugin loading and interface verification.
 Cabal runs in a session of its own and ends as a building child does, as every cabal that infector starts.
+The end of a failed command's standard error reaches the user, as 'diagnosedText' says.
 -}
 readProjectCompiler :: Supervisor -> FilePath -> IO (Maybe ProjectCompiler)
 readProjectCompiler supervisor root = do
-    result <- tryJust (guard . isDoesNotExistError) $ capturedText supervisor TerminatedFirst (proc "cabal" ["path", "--compiler-info", "--output-format=json", "--builddir=" <> buildDirectory root, "--project-dir=."]){cwd = Just root, new_session = True}
+    result <- tryJust (guard . isDoesNotExistError) $ diagnosedText supervisor TerminatedFirst (proc "cabal" ["path", "--compiler-info", "--output-format=json", "--builddir=" <> buildDirectory root, "--project-dir=."]){cwd = Just root, new_session = True}
     case result of
         Left () -> pure Nothing
         Right (ExitSuccess, output) -> either fail (pure . Just) (eitherDecodeStrict (encodeUtf8 (Text.pack output)) >>= parseEither compilerInfo)
@@ -110,7 +113,9 @@ compilerInfo = withObject "cabal path" $ \info -> do
     toolchain <- Toolchain <$> compiler .: "id" <*> info .: "cabal-version"
     ProjectCompiler <$> compiler .: "path" <*> pure toolchain <*> compiler .:? "abi-tag"
 
--- | Builds the bundled plugin offline into the directory with cabal, which runs in a session of its own and ends as a building child does.
+{- | Builds the bundled plugin offline into the directory with cabal, which runs in a session of its own and ends as a building child does.
+The end of a failed build's standard error reaches the user, as 'diagnosedText' says.
+-}
 buildPlugin :: Supervisor -> FilePath -> FilePath -> IO (Either Text PluginLocation)
 buildPlugin supervisor compiler directory = do
     forM_ pluginSources $ \(path, bytes) -> do
@@ -121,7 +126,7 @@ buildPlugin supervisor compiler directory = do
         dist = directory </> "dist"
     ByteString.writeFile config "active-repositories: :none\n"
     ByteString.writeFile project "packages: .\nactive-repositories: :none\n"
-    (status, _) <- capturedText supervisor TerminatedFirst ((proc "cabal" ["--config-file=" <> config, "build", "lib:infector-plugin", "--offline", "--project-file=" <> project, "--builddir=" <> dist, "--with-compiler=" <> compiler]){cwd = Just directory, new_session = True})
+    (status, _) <- diagnosedText supervisor TerminatedFirst ((proc "cabal" ["--config-file=" <> config, "build", "lib:infector-plugin", "--offline", "--project-file=" <> project, "--builddir=" <> dist, "--with-compiler=" <> compiler]){cwd = Just directory, new_session = True})
     case status of
         ExitSuccess -> registration dist
         _ -> pure (Left "the offline build of lib:infector-plugin failed")
