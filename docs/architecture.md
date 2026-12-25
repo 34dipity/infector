@@ -943,6 +943,9 @@ Conditionals on the compiler's version in the package description select the dir
 No module uses conditional compilation.
 The one variant module, `Infector.Ghc.Syntax`, differs in each series, so `ghc-api/ghc-9.10`, `ghc-api/ghc-9.12`, and `ghc-api/ghc-9.14` each hold a copy.
 It reads GHC's expressions and statements into the forms of `Infector.Ghc.ExpressionForm`, which the traversal in `Infector.Ghc.Ast` matches.
+A form names what a node is and holds its children, and no variant states what the traversal does with a node.
+The declaration `treatment` of `Infector.Ghc.ExpressionForm` gives each shape one treatment for all three series.
+The traversal enters the node, passes over it, or lists it as a skipped region with a reason.
 Each variant names every constructor of GHC's expression and statement types, and the traversal names every form, so a constructor that a later GHC adds stops the compilation.
 Under GHC 9.10, the extension constructor of a typechecked statement has a strict field without values.
 GHC 9.10 reports an alternative for that constructor as redundant, so the variant for GHC 9.10 leaves the constructor out.
