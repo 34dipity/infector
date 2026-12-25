@@ -26,7 +26,7 @@ Automation compiles before it runs, which slows the first gate run on a clean ma
 
 ## Confirmation
 
-`repository-gates`, built from `policy/` with the pinned GHC, runs the ten gates and the test suites, and every `mise` task but `check:ci` runs only that command.
+`repository-gates`, built from `policy/` with the pinned GHC, runs the ten gates and the test suites, and each gate's `mise` task but [`check:ci`](compare-the-runs-of-the-required-task-with-the-gates.md) calls it.
 `mise run test` shows every gate but `warnings` deciding its fixtures, except those of suppression, a redundant bracket, and a parse error, which the end-to-end suite runs.
 `mise run e2e` runs the end-to-end policy suite, which shows the same for `warnings`.
 It also shows that the compiled command accepts an unmodified copy of the repository's gate inputs.
