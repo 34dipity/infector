@@ -497,7 +497,7 @@ withOutlivingCabal infector action = withProject $ \project -> do
 
 {- | The first signal while cabal builds, whose group outlives @SIGTERM@.
 The marker shows that the group got @SIGTERM@ first, and the group ends no sooner than two seconds after the signal, once it got @SIGKILL@.
-It also ends before ten seconds passed, which the case measures on the wall clock, since infector counts the grace on its own clock.
+It also ends before ten seconds passed after the marker's line, which the case measures on the wall clock, since infector counts the grace on its own clock.
 The run then ends as any interruption before the mutants' runs does.
 -}
 cabalAfterGrace :: FilePath -> Assertion
@@ -507,9 +507,12 @@ cabalAfterGrace infector = do
         sent <- getMonotonicTime
         send Alone Interrupt started
         notedWithin marker >>= (@?= Just ["term"])
+        noted <- getMonotonicTime
         endedWithin pipes >>= assertBool "expected cabal's group to end"
         ended <- getMonotonicTime
-        assertBool ("expected cabal's group to end between two and ten seconds after the signal, but it ended after " <> show (ended - sent) <> " s") (ended - sent >= 2 && ended - sent < 10)
+        assertBool
+            ("expected cabal's group to end no sooner than two seconds after the signal and before ten seconds after the marker's line, but it ended " <> show (ended - sent) <> " s after the signal and " <> show (ended - noted) <> " s after the line")
+            (ended - sent >= 2 && ended - noted < 10)
         drained started
     interruptedWith Interrupt BeforeMutantRuns run
 

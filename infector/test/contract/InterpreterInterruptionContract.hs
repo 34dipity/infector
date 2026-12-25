@@ -58,7 +58,7 @@ interpreterInterruptionTests =
         , testCase "can end children while a guard has yet to acknowledge the start" guardStarting
         , testCase "ends a suite whose group ignores SIGTERM, though the clock of a building child's grace stands still" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
-        , testCase "ends a building child's group that outlives SIGTERM with SIGKILL once its clock reaches the grace, and not a nanosecond sooner" buildingAfterGrace
+        , testCase "gives a building child's group that outlives SIGTERM one SIGTERM, and SIGKILL once its clock reaches the grace and not a nanosecond sooner" buildingAfterGrace
         , testCase "ends a building child's group that outlives SIGTERM for a second signal, though the clock of its grace stands still" buildingSecondSignal
         , testCase "ends the reads of a failed command's standard error a second on its clock after their start, while a process outside the command's group keeps the pipe filled, and relays what they took" filledError
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
@@ -88,9 +88,11 @@ A run that a defect leaves alone thus gives no answer, and its case fails at the
 unreachedDeadline :: Int
 unreachedDeadline = 30 * patience
 
--- | A supervisor whose clock stands still, so the grace of a building child never passes.
+{- | A supervisor whose clock stands still, so the grace of a building child never passes.
+The grace is an hour, so it passes on no other clock either before a wait of the suite ends.
+-}
 newSupervisorOnStillClock :: IO Supervisor
-newSupervisorOnStillClock = newSupervisorWith 60000000 (pure (MonotonicTime 0))
+newSupervisorOnStillClock = newSupervisorWith unreachedDeadline (pure (MonotonicTime 0))
 
 -- | The run of the suite at this path in this directory, as 'RunSuite' starts it.
 suiteStep :: FilePath -> FilePath -> AnyStep
@@ -197,9 +199,10 @@ buildingTerminated = withBase $ \base -> withStandInPipes base "builder" $ \pipe
     (line, answer, ended, noted) @?= (Just "builder", Right (Just Interrupt), True, Just ["terminated"])
 
 {- | A building stand-in whose group outlives @SIGTERM@, under a grace of three tenths of a second on a clock that the case sets.
-The marker shows that @SIGTERM@ came first.
+The marker shows that @SIGTERM@ came first, and its one line after the group's end shows that the grace sent no further @SIGTERM@.
 The supervisor goes on reading its clock while the clock stands a nanosecond before the grace, and the wait answers once the clock reaches the grace.
-A supervisor that ended the group sooner would read its clock no more, and the case would fail at the wait for those readings.
+A supervisor that ends the group reads its clock at most four more times: once for the start of the grace, once as its wait ends, and twice as the wait's exception ends the child again.
+A supervisor that ended the group sooner would thus never give a fifth reading, and the case would fail at the wait for those readings.
 -}
 buildingAfterGrace :: Assertion
 buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
@@ -208,22 +211,23 @@ buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipe
     standIn executable (outlivingLines marker "builder" pipes)
     clock <- newIORef (0, 0 :: Int)
     supervisor <- newSupervisorWith 300000 (atomicModifyIORef' clock (\(reading, readings) -> ((reading, readings + 1), MonotonicTime reading)))
-    let readTwiceMore :: IO ()
-        readTwiceMore = do
+    let readFiveTimesMore :: IO ()
+        readFiveTimesMore = do
             (_, before) <- readIORef clock
             let poll :: IO ()
-                poll = readIORef clock >>= \(_, readings) -> unless (readings >= before + 2) (threadDelay 1000 >> poll)
-            awaited "two more readings of the supervisor's clock" poll
+                poll = readIORef clock >>= \(_, readings) -> unless (readings >= before + 5) (threadDelay 1000 >> poll)
+            awaited "five more readings of the supervisor's clock" poll
         standAt :: Word64 -> IO ()
         standAt reading = atomicModifyIORef' clock (\(_, readings) -> ((reading, readings), ()))
     result <- blockedWait (buildingWait supervisor executable) pipes $ do
         _ <- recordSignal supervisor Hangup
         notedWithin marker >>= (@?= Just ["term"])
-        readTwiceMore
+        readFiveTimesMore
         standAt 299999999
-        readTwiceMore
+        readFiveTimesMore
         standAt 300000000
-    result @?= (Just "builder", Right (Just Hangup), True)
+    noted <- notedWithin marker
+    (result, noted) @?= ((Just "builder", Right (Just Hangup), True), Just ["term"])
 
 {- | A building stand-in whose group outlives @SIGTERM@, under a supervisor whose clock stands still.
 Once the marker shows the first signal's @SIGTERM@, ending every child's group as a second signal does ends the group, since no grace passes on that clock.
