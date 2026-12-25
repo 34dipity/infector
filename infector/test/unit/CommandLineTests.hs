@@ -46,6 +46,7 @@ import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
+import UserGuide (assertGuideBlocks)
 
 commandLineTests :: TestTree
 commandLineTests =
@@ -56,6 +57,8 @@ commandLineTests =
             assertBool "help lists the supported commands" (not ("infector prove" `Text.isInfixOf` usageText))
         , testCase "lists the version flag in the usage text" $
             filter (`Text.isInfixOf` usageText) versionUsage @?= versionUsage
+        , testCase "gives the user guide its fenced block of the usage text byte for byte" $
+            assertGuideBlocks "## Look up an option" [usageText]
         , testGroup
             "run"
             [ parses
