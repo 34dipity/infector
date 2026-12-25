@@ -2,8 +2,8 @@
 
 module BooleanProofTests (booleanProofTests) where
 
-import BooleanTermModel (Term (And, Input, Not, Or), agree, genPair, notation)
-import Control.Monad (forM)
+import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, boundariesApart, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, literalsOf, notation, otherDirection, pathNotation, quantity, scalarNotation, tokens)
+import Control.Monad (forM, when)
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
@@ -19,6 +19,7 @@ import GHC.Types.SrcLoc (GenLocated (L), generatedSrcSpan, mkGeneralSrcSpan)
 import GHC.Types.Var (varName)
 import Harness.Workspace (Workspace (workspaceRoot), withWorkspace)
 import Hedgehog (Property, cover, forAll, property, withTests, (===))
+import Hedgehog.Gen qualified as Gen
 import Infector.Ghc.BooleanRegion (booleanRegion, regionInputs)
 import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
 import Infector.Protocol.MutantIdentity (parseMutantId)
@@ -39,7 +40,152 @@ The test of the proof check reads the repository's proof sources, which a copy o
 booleanProofTests :: IO TestTree
 booleanProofTests = do
     audited <- doesFileExist (proofSources </> "Check.hs")
-    pure (testGroup "Boolean proofs" (jointTest : referenceTest : [auditTest | audited] <> (testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : map directTest ["-O0", "-O1"])))
+    pure (testGroup "Boolean proofs" (jointTest : referenceTest : [auditTest | audited] <> (testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : numericDecisions <> map directTest ["-O0", "-O1"])))
+
+-- | The tests of the checker on the numeric notations: for each notation its examples, then its property.
+numericDecisions :: [TestTree]
+numericDecisions =
+    [ scalarReferenceTest
+    , testProperty "certifies two scalar terms exactly when the reference evaluator equates them" scalarDecision
+    , integerReferenceTest
+    , directionReferenceTest
+    , testProperty "certifies no two integer terms that the reference evaluator separates" integerDecision
+    , pathReferenceTest
+    , addressReferenceTest
+    , relationReferenceTest
+    , testProperty "certifies no two guard paths that the reference evaluator separates" pathDecision
+    , classifierReferenceTest
+    ]
+
+-- | The classifiers of the properties on notations whose class a reader sees.
+classifierReferenceTest :: TestTree
+classifierReferenceTest = testCase "classes two notations by their boundaries and a notation by its literals" $ do
+    [boundariesApart "#<x[1]" after | after <- ["#lx[1]", "#<x[1]", "#>x[1]", "#lx[2]"]] @?= [True, False, False, False]
+    [boundariesApart "%?g01?<01uuu" after | after <- ["%?>01?l01uuu", "%?g01?=01uuu"]] @?= [True, False]
+    map literalsOf ["#<+x[-2][10]", "%Cc01uuu"] @?= [[-2, 10], []]
+
+-- | Each relation of a guard path beside the condition that defines it through other relations.
+relationReferenceTest :: TestTree
+relationReferenceTest = testCase "equates each relation of a guard path with its definition through the others" $ do
+    let relate relation = Relate relation (Slot 0) (Slot 1)
+        definitions = [Complement (relate AtLeast), OneOf (relate Less) (relate Equal), Complement (relate AtMost), OneOf (relate Greater) (relate Equal), Both (relate AtMost) (relate AtLeast), OneOf (relate Less) (relate Greater)]
+        relations = map (pathNotation . Tested . relate) [minBound .. maxBound]
+        defined = map (pathNotation . Tested) definitions
+    relations @?= ["%P<01", "%Pl01", "%P>01", "%Pg01", "%P=01", "%P/01"]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | before <- relations, after <- defined] @?= [row == column | row <- [0 :: Int .. 5], column <- [0 .. 5]]
+
+{- | The checker on the guard path notation and the reference evaluator, which gives each slot a failure and the integers from -3 to 3.
+The checker certifies no two paths that the evaluator separates.
+It decides two paths whose conditions all relate the first slot to the second as the evaluator does, since those slots take every order.
+The evaluator separates two paths that reach ends of one mark at different places, so a pair of that kind shows a checker that merges two addresses.
+-}
+pathDecision :: Property
+pathDecision = withTests 400 . property $ do
+    single <- forAll Gen.bool
+    (left, right) <- forAll (Gen.resize 7 (genPathPair single))
+    let terms = map pathNotation [left, right]
+        inside = all ((<= 64) . tokens) terms
+        equated = inside && agreeOn [-3 .. 3] [0 .. 2] (destination left) (destination right)
+        marked = agreeOn [-3 .. 3] [0 .. 2] (fmap snd . destination left) (fmap snd . destination right)
+        edged = or (zipWith boundariesApart terms (drop 1 terms))
+        certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
+    cover 10 "different paths that the checker certifies" (certified && left /= right)
+    cover 5 "paths over one pair of slots that the evaluator separates" (single && not equated)
+    cover 3 "paths that differ in boundaries alone, which the evaluator separates" (inside && not equated && edged)
+    cover 3 "paths that differ in boundaries alone, which the evaluator equates" (equated && edged)
+    cover 3 "paths that the evaluator separates by the address of an end alone" (inside && not equated && marked)
+    cover 15 "paths with a negative literal" (any (any (< 0) . literalsOf) terms)
+    when (certified || single) (certified === equated)
+
+-- | A change of a boundary below the branch of an order that decides it, and the same change at the root.
+pathReferenceTest :: TestTree
+pathReferenceTest = testCase "equates a boundary of a guard path under the order that decides it and separates it at the root" $ do
+    let relate relation = Branch (Relate relation (Slot 0) (Slot 1)) Kept Changed
+        under inner = Ordered (Slot 0) (Slot 1) inner Kept Kept
+        pairs = [(under (relate AtMost), under (relate Less)), (relate AtMost, relate Less)]
+        notations = [(pathNotation before, pathNotation after) | (before, after) <- pairs]
+    notations @?= [("%Cc01?l01uvuu", "%Cc01?<01uvuu"), ("%?l01uv", "%?<01uv")]
+    [agreeOn [0, 1] [0, 1] (destination before) (destination after) | (before, after) <- pairs] @?= [True, False]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False]
+
+-- | Two pairs of paths whose every end is a kept expression: a boundary above a second condition, and an order beside a branch.
+addressReferenceTest :: TestTree
+addressReferenceTest = testCase "separates two guard paths that reach ends of one mark at different addresses" $ do
+    let branch relation = Branch (Relate relation (Slot 0) (Slot 1))
+        nested relation = branch relation (branch Greater Kept Kept) Kept
+        pairs = [(nested Less, nested AtMost), (Ordered (Slot 0) (Slot 1) Kept Kept Kept, branch Less Kept Kept)]
+        notations = [(pathNotation before, pathNotation after) | (before, after) <- pairs]
+    notations @?= [("%?<01?>01uuu", "%?l01?>01uuu"), ("%Cc01uuu", "%?<01uu")]
+    [agreeOn [0, 1] [0, 1] (fmap snd . destination before) (fmap snd . destination after) | (before, after) <- pairs] @?= [True, True]
+    [agreeOn [0, 1] [0, 1] (destination before) (destination after) | (before, after) <- pairs] @?= [False, False]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [False, False]
+
+-- | A change of the boundary of a comparison, which moves the result only where an argument makes both sides equal.
+integerReferenceTest :: TestTree
+integerReferenceTest = testCase "equates a strict integer comparison with its inclusive form unless both sides can be equal" $ do
+    let twice = Plus (Slot 0) (Slot 0)
+        bounds = [(twice, Literal 1), (Slot 0, Literal 1), (Plus twice (Slot 0), Plus (Literal 2) (Literal (-5)))]
+        pairs = [(Compare Less operand bound, Compare AtMost operand bound) | (operand, bound) <- bounds]
+        notations = [(integerNotation before, integerNotation after) | (before, after) <- pairs]
+    notations @?= [("#<+xx[1]", "#l+xx[1]"), ("#<x[1]", "#lx[1]"), ("#<++xxx+[2][-5]", "#l++xxx+[2][-5]")]
+    [agreeOn [-2 .. 2] [0] (calculated before) (calculated after) | (before, after) <- pairs] @?= [True, False, False]
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= [True, False, False]
+
+{- | Comparisons of opposite directions over operands of equal value, which have the same result at every argument when both are strict or both inclusive.
+A strict one differs from an inclusive one at every argument, so each row with the strict relation of a direction fails for a checker that reads that relation as the inclusive one.
+-}
+directionReferenceTest :: TestTree
+directionReferenceTest = testCase "equates integer comparisons of opposite directions over equal operands when both are strict or both inclusive" $ do
+    let operands = [(Slot 0, Slot 0), (Plus (Slot 0) (Literal 1), Plus (Literal 1) (Slot 0))]
+        pairs = [(Compare lower left right, Compare upper left right) | (left, right) <- operands, lower <- [Less, AtMost], upper <- [Greater, AtLeast]]
+        notations = [(integerNotation before, integerNotation after) | (before, after) <- pairs]
+        expected = concat (replicate 2 [True, False, False, True])
+    take 5 notations @?= [("#<xx", "#>xx"), ("#<xx", "#gxx"), ("#lxx", "#>xx"), ("#lxx", "#gxx"), ("#<+x[1]+[1]x", "#>+x[1]+[1]x")]
+    [agreeOn [-2 .. 2] [0] (calculated before) (calculated after) | (before, after) <- pairs] @?= expected
+    [certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after)] | (before, after) <- notations] @?= expected
+
+{- | The checker on the integer notation and the reference evaluator.
+The evaluator gives the argument a failure and every integer up to the sum of the literals, beyond which no comparison of two linear terms changes.
+The checker decides two numbers, and two comparisons of the same operands, exactly as the evaluator does.
+Two comparisons of opposite directions over operands of equal value show a checker that takes the strict relation of one direction for its inclusive one.
+The generator gives such a pair in about 9 cases of 100, and in about 7 a pair with the same results that differs in the boundary alone.
+-}
+integerDecision :: Property
+integerDecision = withTests 400 . property $ do
+    (left, right) <- forAll (Gen.resize 8 genCalculationPair)
+    let terms = map integerNotation [left, right]
+        reach = literalBound * toInteger (sum (map tokens terms))
+        equated = all ((<= 64) . tokens) terms && agreeOn [negate reach .. reach] [0] (calculated left) (calculated right)
+        numbers = case (left, right) of
+            (Quantity _, Quantity _) -> True
+            _ -> False
+        compared = case (left, right) of
+            (Compare _ a b, Compare _ c d) -> (a, b) == (c, d)
+            _ -> False
+        opposed = case (left, right) of
+            (Compare one a b, Compare other _ _) -> compared && other `elem` otherDirection one && agreeOn [0, 1] [0] (`quantity` a) (`quantity` b)
+            _ -> False
+        certified = certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]]
+    cover 10 "different calculations that the checker certifies" (certified && left /= right)
+    cover 5 "comparisons of the same operands that the evaluator separates" (compared && not equated)
+    cover 3 "comparisons of opposite directions over operands of equal value" opposed
+    cover 2 "comparisons that differ in the boundary alone, which the evaluator equates" (equated && or (zipWith boundariesApart terms (drop 1 terms)))
+    cover 40 "calculations with a negative literal" (any (any (< 0) . literalsOf) terms)
+    when (certified || numbers || compared) (certified === equated)
+
+{- | The evaluator of numbers on two pairs: a law that keeps the form and the order of the demands, and a swap of operands that changes which failure comes first.
+The swap separates the sum of every two of the eight slots, which the generated terms of the properties don't reach.
+-}
+scalarReferenceTest :: TestTree
+scalarReferenceTest = testCase "equates a scalar sum with a form that cancels and separates it from its swapped form" $ do
+    let total = Plus (Slot 0) (Slot 1)
+        others = [Minus (Plus total total) total, Plus (Slot 1) (Slot 0)]
+    map (agreeOn [0, 1] [0, 1] (`quantity` total) . flip quantity) others @?= [True, False]
+    map scalarNotation (total : others) @?= ["~+01", "~-++01+01+01", "~+10"]
+    map (\after -> certifies 1 [LocatedProof [1] "~+01" (Text.pack (scalarNotation after))]) others @?= [True, False]
+    let swaps = [(Plus (Slot one) (Slot other), Plus (Slot other) (Slot one), [one, other]) | one <- [0 .. 7], other <- [0 .. 7], one /= other]
+        proves before after = certifies 1 [LocatedProof [1] (Text.pack (scalarNotation before)) (Text.pack (scalarNotation after))]
+    [(agreeOn [0, 1] slots (`quantity` before) (`quantity` after), proves before after, proves before before) | (before, after, slots) <- swaps] @?= replicate 56 (False, False, True)
 
 -- | The repository's proof sources, which stand beside the packages.
 proofSources :: FilePath
@@ -97,6 +243,18 @@ kernelDecision = withTests 400 . property $ do
     cover 1 "a term outside the notation" (any ((> 64) . length . notation) [left, right])
     certifies 1 [ProofInput 1 before after] === expected
     certifies 1 [LocatedProof [1] before after] === expected
+
+{- | The checker on the scalar notation and the reference evaluator, which gives each slot the values 0 and 1 and a failure.
+Two linear terms with the same results there have the same form and the same order of first demands.
+-}
+scalarDecision :: Property
+scalarDecision = withTests 400 . property $ do
+    (left, right) <- forAll (genNumberPair 3)
+    let terms = map scalarNotation [left, right]
+        expected = all ((<= 64) . tokens) terms && agreeOn [0, 1] [0 .. 2] (`quantity` left) (`quantity` right)
+    cover 15 "numbers that the reference evaluator equates" expected
+    cover 15 "numbers that the reference evaluator separates" (not expected)
+    certifies 1 [LocatedProof [1] (Text.pack before) (Text.pack after) | [before, after] <- [terms]] === expected
 
 jointTest :: TestTree
 jointTest = testCase "specializes two switches with one identity simultaneously" $ do

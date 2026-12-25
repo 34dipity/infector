@@ -160,6 +160,8 @@ data InspectionFailure
       TypecheckerErrors [String]
     | -- | Core Lint reported these rendered errors for the Core that the plugin built for the binding with this name.
       IllTypedBinding String String
+    | -- | The Core that the plugin built for the binding with this name has the first rendered type, and the binder has the second.
+      MistypedBinding String String String
     | -- | Inspecting or rewriting the module raised this exception.
       UnexpectedException SomeException
     deriving stock (Show)
@@ -177,6 +179,7 @@ renderInspectionFailure failure = Text.pack $ case failure of
         "the span of a candidate in " <> Text.unpack file <> " from " <> position startLine startColumn <> " to " <> position endLine endColumn <> " is no source span: " <> show rejection
     TypecheckerErrors errors -> "the type checker reported errors while the plugin inspected the module: " <> intercalate "; " errors
     IllTypedBinding binder errors -> "Core Lint rejected the Core that the plugin built for the binding " <> binder <> ": " <> errors
+    MistypedBinding binder built declared -> "the Core that the plugin built for the binding " <> binder <> " has the type " <> built <> ", and the binder has the type " <> declared
     UnexpectedException exception -> "inspecting the module raised an exception: " <> displayException exception
   where
     rendered :: AbsolutePath -> String
