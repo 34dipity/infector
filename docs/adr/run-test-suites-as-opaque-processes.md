@@ -30,5 +30,5 @@ Experiment 4's replayed capture passed a data-file test that needs `<pkg>_datadi
 The contract suite pins arguments, directory, environment, input, output files, statuses, signals, descriptors, and broken-pipe disposition.
 The verifier's real-cabal gate under `env -i` left no inherited value in infector's files.
 Its cabal set two variables, changed no search path, and removed nothing.
-Real-cabal composed and removed channels and Linux under a non-UTF-8 locale stay open under the [roadmap](../roadmap.md).
+Real-cabal composed and removed channels, subdirectory and multi-package spellings, Linux, process groups, and grandchild termination stay open under the [roadmap](../roadmap.md#verification).
 Reconsider if suite duration dominates real campaigns.

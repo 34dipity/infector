@@ -90,6 +90,8 @@ The search for the unit that owns a file reads no Windows spelling of a path.
 
 The composed and removed channels with the real cabal stay with the zero-configuration unit, since that cabal changed no search path and removed nothing in the verifier's gate.
 Testing on native Linux under a non-UTF-8 locale remains part of the platform work.
+The [record on opaque processes](adr/run-test-suites-as-opaque-processes.md) names three more checks with the real cabal that have no confirmation yet.
+They cover the spellings of a subdirectory and of a project with more than one package, the process groups, and the end of a grandchild.
 A check of the dependency closure in cabal's plan would close what `ghc-free-components` leaves open, a dependency on `ghc` through another package.
 The `warnings` gate misses a diagnostic header that the output of another job splits across lines, which a later change of the decision may close.
 It also misses a header whose file touches text with a colon and no space between.
