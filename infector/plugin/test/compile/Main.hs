@@ -18,6 +18,7 @@ import ManifestTests (manifestTests)
 import ModuleIdentityTests (moduleIdentityTests)
 import NonCandidateTests (nonCandidateTests)
 import ObservationTests (observationTests)
+import OperatorGuideTests (operatorGuideTests)
 import PluginIdentityTests (pluginIdentityTests)
 import PositionTests (positionTests)
 import RecompilationTests (recompilationTests)
@@ -51,6 +52,7 @@ main = do
             , fatalFailureTests harness
             , recompilationTests harness
             , pluginIdentityTests
+            , operatorGuideTests
             , traversalTests harness
             , separateFormTests harness
             , activationTests harness
