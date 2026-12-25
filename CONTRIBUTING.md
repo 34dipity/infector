@@ -27,6 +27,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 GitHub runs `mise run check:ci` on pull requests.
 It checks Haskell and Cabal formatting, lints Haskell and workflows, validates the report schema, and builds both source archives.
+The task restates six gates as a shell script, and `mise run test:gates` fails when the script and the gates start different runs.
+After a change to that script or to one of those gates, change the other side to match.
 For changes to package descriptions, project files, or the policy package, run `mise run check:packages` and `mise run advisories` locally before pushing.
 GitHub runs both checks on pull requests and merge groups that change their inputs.
 It then runs `mise run test:gates`, the fast suite of the gates themselves.

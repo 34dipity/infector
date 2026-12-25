@@ -88,9 +88,12 @@ copyTreeWithout excluded source destination = do
             entries <- listDirectory source
             for_ (filter (`notElem` excluded) entries) $ \entry ->
                 copyTreeWithout excluded (source </> entry) (destination </> entry)
-        else copyFile source destination
+        else createDirectoryIfMissing True (takeDirectory destination) *> copyFile source destination
 
--- | Copies what the gates read from this checkout, without build output, into a scratch repository and returns its root.
+{- | Copies what the gates read from this checkout, without build output, into a scratch repository and returns its root.
+The copy also holds @mise.toml@, whose required task restates six of the gates.
+It holds the proof sources beside @proof/Check.hs@, since the plugin's compile suite tests the proof check wherever that script stands.
+-}
 assembleRepository :: Environment -> FilePath -> IO FilePath
 assembleRepository environment scratch = do
     let root = scratch </> "repository"
@@ -101,7 +104,8 @@ assembleRepository environment scratch = do
   where
     gateInputs :: [FilePath]
     gateInputs =
-        ["cabal.project", "cabal.project.freeze", "cabal", "fourmolu.yaml", ".hlint.yaml", ".github" </> "workflows", "policy", "infector"]
+        ["cabal.project", "cabal.project.freeze", "cabal", "fourmolu.yaml", ".hlint.yaml", "mise.toml", ".github" </> "workflows", "policy", "infector"]
+            <> ["proof", "docs" </> "haddock-links.hs", "docs" </> "haddock-driver.hs"]
 
 -- | Whether a scratch project imports the repository's warning configuration.
 type WarningConfiguration :: Type

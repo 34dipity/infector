@@ -9,7 +9,7 @@ import CompilerDiagnosticsTests (compilerDiagnosticsTests)
 import Data.Char (isAlphaNum, isUpper)
 import Data.Foldable (for_)
 import Data.Kind (Type)
-import Data.List (find, inits, tails)
+import Data.List (find, inits, sort, tails)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Maybe (isJust)
@@ -23,6 +23,7 @@ import Harness (
     FixtureKind (AcceptedFixture, RejectedFixture),
     WarningConfiguration (RepositoryWarnings),
     assembleProject,
+    assembleRepository,
     assertFindings,
     copyTree,
     fixture,
@@ -31,7 +32,8 @@ import Harness (
  )
 import Infector.Policy.Gate (
     Check (RunTool),
-    Environment (repositoryRoot, toolSearchPath),
+    Discovery (Absent, Present),
+    Environment (Environment, repositoryRoot, toolSearchPath),
     Executable (Executable),
     Gate (gateChecks, gateDefaultTargets, gateName, gateRepairInvocations),
     GateName (gateNameText),
@@ -45,17 +47,18 @@ import Infector.Policy.Gate (
     judge,
  )
 import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, ghcFreeComponents, guardedIgnores, lint, listedTestSuites, outsidePackageRule, warnings, workflowSecurity, workflowSyntax)
-import Infector.Policy.Run (runGate)
+import Infector.Policy.Run (discover, runGate)
 import ReleaseAssetsTests (releaseAssetsTests)
 import ReportTests (reportTests)
+import RequiredTaskTests (requiredTaskTests)
 import Selection (refusesOwnEmptySelection, runSelectedTests)
 import SelectionTests (selectionTests)
 import StagedPlanTests (stagedPlanTests)
 import SuiteListTests (suiteListTests)
 import SuiteRunTests (suiteRunTests)
-import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, removeFile)
+import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, listDirectory, removeFile)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
-import System.FilePath ((</>))
+import System.FilePath (takeExtension, (</>))
 import Test.Tasty (TestTree, localOption, mkTimeout, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
 
@@ -92,6 +95,7 @@ main =
             , refusesOwnEmptySelection
             , repairTests
             , restrictionRunTests
+            , requiredTaskTests
             , defaultTargetTests
             , publicModuleTests
             ]
@@ -130,10 +134,44 @@ defaultTargetTests =
         [ testCase "the format, lint, and core-purity gates hold the module of the public library" $
             [gateNameText (gateName gate) | gate <- [formatHaskell, lint, corePurity], not (any (`holds` publicModule) (gateDefaultTargets gate))]
                 @?= []
+        , testCase "the format and lint gates hold the three scripts outside the packages" $
+            [(gateNameText (gateName gate), script) | gate <- [formatHaskell, lint], script <- scripts, not (any (`holds` script) (gateDefaultTargets gate))]
+                @?= []
+        , testCase "a scratch copy of the repository holds every default target of every gate" . withScratch $ \scratch -> do
+            environment <- locateEnvironment
+            repository <- assembleRepository environment scratch
+            discoveries <- traverse (discover (Environment repository [])) (concatMap gateDefaultTargets gates)
+            [target | Absent target <- discoveries] @?= []
+        , testCase "a scratch copy of the repository holds every proof source beside the proof check" . withScratch $ \scratch -> do
+            environment <- locateEnvironment
+            repository <- assembleRepository environment scratch
+            copied <- listDirectory (repository </> "proof")
+            shipped <- listDirectory (repositoryRoot environment </> "proof")
+            sort copied @?= sort shipped
+        , testCase "the gates of format, lint, and core purity hold every source and description of the packages outside the fixtures" . withScratch $ \scratch -> do
+            environment <- locateEnvironment
+            repository <- assembleRepository environment scratch
+            discoveries <- traverse (discover (Environment repository [])) [Target "infector", Target "policy"]
+            [ (gateNameText (gateName gate), file)
+              | (extension, checking) <- [(".hs", [formatHaskell, lint, corePurity]), (".cabal", [formatCabal])]
+              , Present _ files <- discoveries
+              , file <- files
+              , takeExtension file == extension
+              , not (any ((`holds` file) . Target) fixturesAndDocumentationLinks)
+              , gate <- checking
+              , not (any (`holds` file) (gateDefaultTargets gate))
+              ]
+                @?= []
         ]
   where
     publicModule :: FilePath
     publicModule = "infector" </> "public" </> "Infector.hs"
+
+    scripts :: [FilePath]
+    scripts = ["proof" </> "Check.hs", "docs" </> "haddock-links.hs", "docs" </> "haddock-driver.hs"]
+
+    fixturesAndDocumentationLinks :: [FilePath]
+    fixturesAndDocumentationLinks = ["infector" </> "fixtures", "infector" </> "plugin" </> "fixtures", "policy" </> "fixtures", "infector" </> "docs", "infector" </> "plugin" </> "docs"]
 
 publicModuleTests :: TestTree
 publicModuleTests =

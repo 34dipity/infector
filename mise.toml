@@ -51,26 +51,29 @@ run = [
   inputs=$(mktemp -d)
   trap 'rm -rf "$inputs"' EXIT
   haskell_files() {
-    git ls-files -z -- "$@" \
-      ':(exclude)infector/fixtures' ':(exclude)infector/plugin/fixtures' ':(exclude)policy/fixtures' \
-      ':(exclude)infector/docs' ':(exclude)infector/plugin/docs'
+    for directory in policy/app policy/src policy/test \
+      infector/app infector/public infector/src infector/test \
+      infector/plugin/src infector/plugin/ghc-api infector/plugin/protocol infector/plugin/test; do
+      git ls-files -z -- ":(glob)$directory/$1"
+    done
   }
   lint_sources() {
     if [ -s "$2" ]; then
-      xargs -0 hlint --hint="$1" -- < "$2"
-      xargs -0 hlint --hint="$1" --show --only='Avoid restricted function' --only='Avoid restricted module' -- < "$2"
+      xargs -0 hlint --hint="$PWD/$1" -- < "$2"
+      xargs -0 hlint --hint="$PWD/$1" --show --only='Avoid restricted function' --only='Avoid restricted module' -- < "$2"
     fi
   }
-  haskell_files ':(glob)infector/**/*.hs' ':(glob)policy/**/*.hs' > "$inputs/haskell"
-  haskell_files ':(glob)infector/**/Infector/Core/**/*.hs' ':(glob)policy/**/Infector/Core/**/*.hs' > "$inputs/core"
-  xargs -0 fourmolu --mode check --config fourmolu.yaml -- < "$inputs/haskell"
+  haskell_files '**/*.hs' > "$inputs/haskell"
+  git ls-files -z -- proof/Check.hs docs/haddock-links.hs docs/haddock-driver.hs >> "$inputs/haskell"
+  haskell_files '**/Infector/Core/**/*.hs' > "$inputs/core"
+  xargs -0 fourmolu --mode check --config "$PWD/fourmolu.yaml" -- < "$inputs/haskell"
   lint_sources .hlint.yaml "$inputs/haskell"
   lint_sources policy/core-purity.yaml "$inputs/core"
-  git ls-files -z -- '*.cabal' ':(exclude,glob)**/fixtures/**' > "$inputs/cabal"
-  xargs -0 cabal-gild --mode check -- < "$inputs/cabal"
+  git ls-files -z -- policy/infector-policy.cabal infector/infector.cabal infector/plugin/infector-plugin.cabal > "$inputs/cabal"
+  xargs -0 -n 1 -t cabal-gild --mode=check -- < "$inputs/cabal"
   git ls-files -z -- '.github/workflows/*.yml' '.github/workflows/*.yaml' > "$inputs/workflows"
-  xargs -0 actionlint -shellcheck= -pyflakes= -- < "$inputs/workflows"
-  xargs -0 zizmor --offline --strict-collection --config=policy/workflow-security.yaml -- < "$inputs/workflows"
+  xargs -0 actionlint -no-color -shellcheck= -pyflakes= -- < "$inputs/workflows"
+  xargs -0 zizmor --offline --config="$PWD/policy/workflow-security.yaml" --strict-collection --no-progress --color=never --render-links=never --show-audit-urls=always -- < "$inputs/workflows"
   ''',
   { task = "test:report-schema" },
   { task = "test:source-archives" },
