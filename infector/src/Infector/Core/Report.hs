@@ -26,6 +26,7 @@ module Infector.Core.Report (
     terminalReportWithRuns,
     terminalReportForRun,
     terminalReportWithReasons,
+    terminalReportUnder,
     summaryLine,
     CampaignProgress (..),
     progressLine,
@@ -39,7 +40,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Infector.Core.CommandLine (RunOptions (RunOptions, optionMutant), replayCommand)
+import Infector.Core.CommandLine (DeadlinePolicy, RunOptions (RunOptions, optionMutant), defaultDeadlinePolicy, replayCommandUnder)
 import Infector.Core.EnvironmentChange (
     VariableChange (ComposedOf, Removed, SetTo),
     compositionJson,
@@ -106,7 +107,11 @@ terminalReportForRun = terminalReportWithReasons Map.empty
 
 -- | Give the reason of a requested ignored mutant instead of its reach.
 terminalReportWithReasons :: Map MutantId Text -> RunOptions -> SuiteExecutions -> Map SourcePath SourceText -> Map MutantId (Map Text suite) -> Report -> [Text]
-terminalReportWithReasons reasons options executions sources reach report =
+terminalReportWithReasons = terminalReportUnder defaultDeadlinePolicy
+
+-- | Repeat in each replay command the timeout options that the campaign's deadline policy got from the command line.
+terminalReportUnder :: DeadlinePolicy -> Map MutantId Text -> RunOptions -> SuiteExecutions -> Map SourcePath SourceText -> Map MutantId (Map Text suite) -> Report -> [Text]
+terminalReportUnder policy reasons options executions sources reach report =
     concat
         [ details path record status
         | (path, mutants) <- Map.toAscList (reportFiles report)
@@ -131,7 +136,7 @@ terminalReportWithReasons reasons options executions sources reach report =
                 , observationStatus observation == status
                 ]
             <> concat [exampleLines swap | status == Survived, Just swap <- [swapForPatch (renderOperatorId (mutantOperator record)) (mutantVariant record) original replacement]]
-            <> [replayCommand options mutant]
+            <> [replayCommandUnder policy options mutant]
       where
         pathText = inertText EscapeLineFeeds
         site = mutantSpan record

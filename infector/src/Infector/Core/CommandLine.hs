@@ -28,6 +28,7 @@ module Infector.Core.CommandLine (
     ReportRequest (..),
     parseCommandLine,
     replayCommand,
+    replayCommandUnder,
     UsageError (..),
     renderUsageError,
     usageText,
@@ -130,42 +131,45 @@ unsignedDecimal value = case break (== '.') value of
         | not (null whole) && all isDigit (whole <> fraction) = Just (foldl' (\total digit -> 10 * total + toInteger (ord digit - ord '0')) 0 (whole <> fraction), length fraction)
         | otherwise = Nothing
 
-{- | The factor and the floor in microseconds that give each suite's deadline.
+{- | The factor and the floor in microseconds that give each suite's deadline, each with the spelling of the option that named it.
 'parseTimeoutFactor' alone changes the factor, so it's at least 1, and 'parseTimeoutFloor' alone changes the floor, so it isn't negative.
+A bound without a spelling is the default's, and 'replayCommandUnder' repeats each spelling as the command line gave it.
 -}
 type DeadlinePolicy :: Type
-data DeadlinePolicy = DeadlinePolicy Rational Integer
+data DeadlinePolicy = DeadlinePolicy (Rational, Maybe String) (Integer, Maybe String)
     deriving stock (Eq, Show)
 
 -- | The policy of a campaign without a timeout option: a factor of 3 and a floor of five seconds.
 defaultDeadlinePolicy :: DeadlinePolicy
-defaultDeadlinePolicy = DeadlinePolicy 3 5000000
+defaultDeadlinePolicy = DeadlinePolicy (3, Nothing) (5000000, Nothing)
 
 -- | The factor that a suite's baseline duration takes, which is at least 1.
 deadlineFactor :: DeadlinePolicy -> Rational
-deadlineFactor (DeadlinePolicy factor _) = factor
+deadlineFactor (DeadlinePolicy (factor, _) _) = factor
 
 -- | The floor of a deadline in microseconds, which isn't negative.
 deadlineFloor :: DeadlinePolicy -> Integer
-deadlineFloor (DeadlinePolicy _ floorMicroseconds) = floorMicroseconds
+deadlineFloor (DeadlinePolicy _ (floorMicroseconds, _)) = floorMicroseconds
 
 {- | The policy with the factor that this value spells: an unsigned decimal number of at least 1, which 'unsignedDecimal' reads.
 A factor below 1 would end a run that takes as long as its baseline.
+The policy keeps the value as the factor's spelling.
 -}
 parseTimeoutFactor :: String -> DeadlinePolicy -> Maybe DeadlinePolicy
-parseTimeoutFactor value (DeadlinePolicy _ floorMicroseconds) = do
+parseTimeoutFactor value (DeadlinePolicy _ floored) = do
     (digits, places) <- unsignedDecimal value
     let factor :: Rational
         factor = digits % 10 ^ places
-    if factor >= 1 then Just (DeadlinePolicy factor floorMicroseconds) else Nothing
+    if factor >= 1 then Just (DeadlinePolicy (factor, Just value) floored) else Nothing
 
 {- | The policy with the floor that this value spells: an unsigned decimal number of seconds, which 'unsignedDecimal' reads.
 At most six fractional digits may follow the period, so the floor is a whole number of microseconds.
+The policy keeps the value as the floor's spelling.
 -}
 parseTimeoutFloor :: String -> DeadlinePolicy -> Maybe DeadlinePolicy
-parseTimeoutFloor value (DeadlinePolicy factor _) = do
+parseTimeoutFloor value (DeadlinePolicy factored _) = do
     (digits, places) <- unsignedDecimal value
-    if places <= 6 then Just (DeadlinePolicy factor (digits * 10 ^ (6 - places))) else Nothing
+    if places <= 6 then Just (DeadlinePolicy factored (digits * 10 ^ (6 - places), Just value)) else Nothing
 
 -- | The exact spelling of the threshold.
 renderMinimumScore :: MinimumScore -> Text
@@ -297,9 +301,16 @@ runOptionNames = [(optionName option, option) | option <- [minBound .. maxBound]
 valuelessOptions :: [RunOption]
 valuelessOptions = [Group, Fresh]
 
--- | Replay one reported mutant with the campaign's local package and plugin.
+-- | Replay one reported mutant with the campaign's local package and plugin, under the default deadlines.
 replayCommand :: RunOptions -> MutantId -> Text
-replayCommand options identifier = case catMaybes bindings of
+replayCommand = replayCommandUnder defaultDeadlinePolicy
+
+{- | Replay one reported mutant with the campaign's local package and plugin, under the deadlines of the campaign's policy.
+Both timeout options change a mutant's verdict, so the command repeats each one that the policy got from the command line.
+It gives the option its spelling there, and the factor comes before the floor.
+-}
+replayCommandUnder :: DeadlinePolicy -> RunOptions -> MutantId -> Text
+replayCommandUnder (DeadlinePolicy (_, factor) (_, floorSeconds)) options identifier = case catMaybes bindings of
     [] -> command
     setup ->
         let script = Text.intercalate " && " (setup <> ["exec " <> command <> " \"$@\""])
@@ -307,7 +318,8 @@ replayCommand options identifier = case catMaybes bindings of
   where
     command = Text.unwords (["infector", "run"] <> arguments)
     (bindings, arguments) = unzip (map flag flags)
-    flags = package <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options)
+    flags = package <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options) <> timeouts
+    timeouts = [(option, spelling) | (option, Just spelling) <- [(TimeoutFactor, factor), (TimeoutFloor, floorSeconds)]]
     package = [(MutatePackage, Text.unpack name) | name <- maybeToList (optionMutatePackage options)]
     plugin (PluginLocation database (UnitId unit)) = [(PluginPackageDb, database), (PluginUnitId, Text.unpack unit)]
     flag (option, value)

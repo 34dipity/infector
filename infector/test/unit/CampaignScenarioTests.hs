@@ -162,6 +162,7 @@ campaignScenarioTests =
             , testCase "jobs journals a confirmed timeout before a later detection and replays both without running the mutant" timeoutBeforeKill
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
             , testCase "bounds each run by the larger of the floor and the factor times the longer baseline, which default to five seconds and 3" optionDeadlines
+            , testCase "repeats each named timeout option with its spelling in a replay command, and neither for a campaign without them" replayedTimeouts
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
             , testCase "reports a mutant whose run floods its output as output-limit, with the status 2 and one such result in the report's summary" floodedMutant
@@ -733,6 +734,28 @@ optionDeadlines = do
             ]
     results <- traverse (\(options, _, _) -> (,) options <$> bounded options) cases
     results @?= [(options, (["infector: baseline layout:test:layout-test 4.0 s, deadline " <> shown], replicate 3 microseconds)) | (options, shown, microseconds) <- cases]
+
+{- | The replay command of the survived mutant under each choice of the two timeout options.
+A replay under other deadlines could give another status than the campaign did, so the command repeats each option that the campaign named.
+It keeps the option's spelling, puts the factor before the floor, and leaves out an option that the campaign didn't name.
+-}
+replayedTimeouts :: Assertion
+replayedTimeouts = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let replayed :: [String] -> IO [Text]
+        replayed options = do
+            (outcome, _) <- campaign (layoutWorld values) (arguments <> options <> ["--mutant", digits survived])
+            pure (filter ("infector run " `Text.isPrefixOf`) (fst (outcomeExit outcome)))
+        cases :: [([String], Text)]
+        cases =
+            [ ([], "")
+            , (["--timeout-floor=07.500", "--timeout-factor", "001.50"], " --timeout-factor 001.50 --timeout-floor 07.500")
+            , (["--timeout-factor", "3"], " --timeout-factor 3")
+            , (["--timeout-floor", "5"], " --timeout-floor 5")
+            ]
+    commands <- traverse (replayed . fst) cases
+    commands @?= [["infector run --mutant " <> renderMutantId survived <> " --plugin-package-db /work/db --plugin-unit-id infector-plugin-0-inplace" <> named] | (_, named) <- cases]
 
 allKilled :: Assertion
 allKilled = do

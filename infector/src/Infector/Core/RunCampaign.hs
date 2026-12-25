@@ -113,7 +113,7 @@ import Infector.Core.Pipeline (
     usableManifest,
     writtenFile,
  )
-import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportWithReasons)
+import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportUnder)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotReached, Pending, Survived), RunEnding (Passed), RunObservation (runEnding), observationStatus, summarize)
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineUnder, mutantRun, observeRunEnding, runEndingOf)
 import Infector.Core.Workspace (
@@ -545,7 +545,7 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
     reported <- decided (reportedFiles selected statuses)
     let finished = campaignReport setups reported
         verdicts = fmap (fmap (\(SuiteExecution observation _) -> observationStatus observation)) executions
-        terminal = terminalReportWithReasons reasons options executions sources reach finished
+        terminal = terminalReportUnder (runDeadlinePolicy settings) reasons options executions sources reach finished
         -- An interruption takes precedence over the partial score.
         gate = (`scoredExitStatus` summarize statuses) <$> runMinimumScore settings
     writeReports duplicates reasons baselineStatus (maybe gate (Just . Interrupted . fst) cut) verdicts finished
