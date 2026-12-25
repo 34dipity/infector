@@ -10,6 +10,7 @@ module SkippedFormTests (skippedFormTests) where
 import Control.Monad (filterM)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
+import Data.Char (isAlphaNum)
 import Data.Foldable (for_, toList)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text (Text)
@@ -98,7 +99,25 @@ skippedFormTests harness =
             declaring @?= ["ghc-api/shared/Infector/Ghc/ExpressionForm.hs"]
         , testCase "decides for each shape whether the traversal enters it, passes over it, or skips it" $
             [(shape, treatment shape) | shape <- [minBound .. maxBound]] @?= shapeTreatments
+        , testCase "names no treatment and no reason of a skip in the reading of GHC 9.14" (namesNoTreatment "ghc-9.14")
         ]
+
+{- | The reading of a series names neither a treatment nor a reason of a skip, so a change of a treatment edits 'treatment' alone.
+A word of the module is a run of letters, digits, and underscores.
+-}
+namesNoTreatment :: FilePath -> Assertion
+namesNoTreatment series = do
+    source <- ByteString.readFile ("ghc-api" </> series </> "Infector/Ghc/Syntax.hs")
+    let written = Char8.words (Char8.map (\character -> if isAlphaNum character || character == '_' then character else ' ') source)
+    filter (`elem` written) treatmentNames @?= []
+
+-- | The names that state a treatment: the declaration, both types, and each of their constructors.
+treatmentNames :: [ByteString.ByteString]
+treatmentNames =
+    map Char8.pack $
+        ["treatment", "Treatment", "SkipReason"]
+            <> map (takeWhile (/= ' ') . show) [Enter, PassOver, Skip minBound]
+            <> map show [minBound .. maxBound :: SkipReason]
 
 -- | Each shape with the treatment that the shared declaration gives it, in the order of the shapes.
 shapeTreatments :: [(Shape, Treatment)]

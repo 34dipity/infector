@@ -155,6 +155,10 @@ data TypedForm
       Enclosing (LHsExpr GhcTc) (LHsExpr GhcTc -> HsExpr GhcTc)
     | -- | A written notation that the traversal doesn't enter, with the reason that the manifest gives for its region.
       Unentered SkipReason
+    | -- | A form by its shape alone, which holds no expression for the traversal.
+      Named Shape
+    | -- | A form of this shape around one expression, with the form around a replacement of that expression.
+      Around Shape (LHsExpr GhcTc) (LHsExpr GhcTc -> HsExpr GhcTc)
 
 -- | A renamed infix form with its operator and operands, or any other renamed expression, since the traversal enters only the expansions of infix forms.
 type RenamedForm :: Type
@@ -169,6 +173,8 @@ type StatementForm :: Type
 data StatementForm
     = -- | A statement that the traversal never enters, such as a recursive one.
       OpaqueStatement
+    | -- | A statement by its shape alone, which holds no part for the traversal.
+      NamedStatement Shape
     | LastStatement (XLastStmt GhcTc GhcTc (LHsExpr GhcTc)) (LHsExpr GhcTc) (Maybe Bool) (SyntaxExpr GhcTc)
     | BindStatement (XBindStmt GhcTc GhcTc (LHsExpr GhcTc)) (LPat GhcTc) (LHsExpr GhcTc)
     | BodyStatement (XBodyStmt GhcTc GhcTc (LHsExpr GhcTc)) (LHsExpr GhcTc) (SyntaxExpr GhcTc) (SyntaxExpr GhcTc)

@@ -123,8 +123,11 @@ import GHC.Types.SrcLoc (BufSpan, GenLocated (L), RealSrcSpan, SrcSpan (RealSrcS
 import GHC.Types.Var (Id, varName)
 import Infector.Ghc.ExpressionForm (
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
-    StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, OpaqueStatement, ParallelStatement, TransformStatement),
-    TypedForm (Application, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Unentered, Variable, Wrapped),
+    Shape,
+    StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, NamedStatement, OpaqueStatement, ParallelStatement, TransformStatement),
+    Treatment (Enter, PassOver, Skip),
+    TypedForm (Application, Around, Case, Conditional, ConstructorUse, Do, Enclosing, Expansion, Inert, Lambda, Let, List, MultiWayIf, Named, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Unentered, Variable, Wrapped),
+    treatment,
  )
 import Infector.Ghc.MethodDeclarations (MethodDeclarations, methodParent)
 import Infector.Ghc.Syntax (mkFixity, multiWayIf, parallelStatement, renamedForm, rewriteGuardedAlternatives, statementForm, typedForm, wrapExpression, writtenName)
@@ -276,22 +279,26 @@ guardedAlternatives visit context alternatives = fromMaybe id (visitAlternatives
 
 guardedRightHandSide :: Visitor -> Context -> Bool -> GRHS GhcTc (LHsExpr GhcTc) -> TcM (GRHS GhcTc (LHsExpr GhcTc))
 guardedRightHandSide visit context later (GRHS extension guards body) = do
-    let guarded (BodyStmt ext predicate sequencing guarding) = do
+    let guarded _ (BodyStmt ext predicate sequencing guarding) = do
             rewritten <- expression visit guardContext predicate
             switched <- visitCondition visit (contextDeclarations context) (contextPatternInput context || not later) Predicate predicate rewritten
             pure (BodyStmt ext switched sequencing guarding)
-        guarded other = statement visit False guardContext other
+        guarded site other = statement visit False guardContext site other
         guardContext = context{contextPatternInput = True}
-    rewrittenGuards <- traverse (located guarded) guards
+    rewrittenGuards <- traverse (statementAt guarded) guards
     rewrittenBody <- expression visit context body
     pure $! GRHS extension rewrittenGuards rewrittenBody
 
 statements :: Visitor -> Bool -> Context -> [ExprLStmt GhcTc] -> TcM [ExprLStmt GhcTc]
-statements visit filters context = traverse (located (statement visit filters context))
+statements visit filters context = traverse (statementAt (statement visit filters context))
 
--- | Visit the written expressions in a guard or comprehension statement.
-statement :: Visitor -> Bool -> Context -> StmtLR GhcTc GhcTc (LHsExpr GhcTc) -> TcM (StmtLR GhcTc GhcTc (LHsExpr GhcTc))
-statement visit filters context original = case statementForm original of
+-- | Rewrites a statement, given its span, and keeps its location.
+statementAt :: (SrcSpan -> StmtLR GhcTc GhcTc (LHsExpr GhcTc) -> TcM (StmtLR GhcTc GhcTc (LHsExpr GhcTc))) -> ExprLStmt GhcTc -> TcM (ExprLStmt GhcTc)
+statementAt rewrite node = located (rewrite (getLocA node)) node
+
+-- | Visit the written expressions in a guard or comprehension statement at this span.
+statement :: Visitor -> Bool -> Context -> SrcSpan -> StmtLR GhcTc GhcTc (LHsExpr GhcTc) -> TcM (StmtLR GhcTc GhcTc (LHsExpr GhcTc))
+statement visit filters context site original = case statementForm original of
     BodyStatement extension condition sequencing guarding -> (\rewritten -> BodyStmt extension rewritten sequencing guarding) <$!> (if filters then conditionExpression else expression) visit context condition
     LastStatement extension result stripped ret -> (\rewritten -> LastStmt extension rewritten stripped ret) <$!> expression visit context result
     BindStatement extension pattern_ value -> BindStmt extension pattern_ <$!> expression visit context value
@@ -303,6 +310,7 @@ statement visit filters context original = case statementForm original of
         rewrittenKey <- traverse (expression visit context) key
         pure $! rebuild rewrittenQualifiers rewrittenUsing rewrittenKey
     OpaqueStatement -> pure original
+    NamedStatement shape -> treated visit site shape original (pure original)
   where
     parallelBlock :: ParStmtBlock GhcTc GhcTc -> TcM (ParStmtBlock GhcTc GhcTc)
     parallelBlock (ParStmtBlock extension qualifiers binders ret) = (\rewritten -> ParStmtBlock extension rewritten binders ret) <$!> statements visit filters context qualifiers
@@ -391,6 +399,8 @@ expressionBody visit context node@(L location body) = case typedForm body of
     ConstructorUse{} -> visitIdentifierOr skip
     Enclosing inner enclose -> rebuilt (enclose <$!> expression visit context inner)
     Unentered reason -> node <$ visitSkipped visit reason (getLocA node)
+    Named shape -> treated visit (getLocA node) shape node skip
+    Around shape inner enclose -> treated visit (getLocA node) shape node (rebuilt (enclose <$!> expression visit context inner))
   where
     skip :: TcM (LHsExpr GhcTc)
     skip = pure node
@@ -450,6 +460,13 @@ expressionBody visit context node@(L location body) = case typedForm body of
                     , occurrenceBooleanFixityConflict = site `elem` contextBooleanFixityConflicts context
                     , occurrenceRightSectionOperator = contextSectionOperator context == Just site
                     }
+
+-- | The node as the treatment of its shape leaves it, where the action enters the node and the span gives its region.
+treated :: Visitor -> SrcSpan -> Shape -> node -> TcM node -> TcM node
+treated visit site shape node enter = case treatment shape of
+    Enter -> enter
+    PassOver -> pure node
+    Skip reason -> node <$ visitSkipped visit reason site
 
 -- | Visit only identifiers present at the same position in the written expression.
 writtenUses :: (Data source) => source -> Visitor -> Visitor
@@ -617,6 +634,8 @@ usedIdentifier node@(L location body) = case typedForm body of
     Sequence{} -> Nothing
     Enclosing{} -> Nothing
     Unentered{} -> Nothing
+    Named{} -> Nothing
+    Around{} -> Nothing
   where
     applied outer inner = do
         (site, nested, identifier) <- usedIdentifier inner
