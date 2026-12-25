@@ -27,10 +27,11 @@ import Infector.Adapter.CampaignInterpreter (perform)
 import Infector.Core.CampaignProgram (Step (RunSuite, RunWithDeadline))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
-import Infector.Core.Result (RunEnding (TimedOut))
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, TimedOut))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
 import InterpreterTree (answer, answered, expectedBytes, namesIn, withBase)
 import ProcessLock (exclusively)
+import StandInPipes (endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
 import System.IO (IOMode (ReadWriteMode), hPutStrLn, withFile)
@@ -55,6 +56,7 @@ interpreterRunTests =
         , testCase "answers that a suite didn't start for each failure before the process exists, and no process ran" notStarted
         , testCase "ends the suite's process when an exception interrupts the wait, and passes the exception on" interruptedWait
         , testCase "a deadline ends the suite and its child" deadlineEndsChild
+        , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
         , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
 
@@ -141,6 +143,34 @@ deadlineEndsChild = withBase $ \base -> do
             childStarted <- doesFileExist started
             closed <- timeout 1000000 (waitForClose descriptor)
             (ending, childStarted, closed) @?= (Just (RunEndedAs TimedOut), True, Just True)
+
+{- | The cap in bytes on the two output files of one run together, as its decision record states it.
+The case restates the value, so a change of the cap fails here until this line follows it.
+-}
+outputCap :: Int
+outputCap = 67108864
+
+{- | The stand-in starts two children that hold its liveness pipe, and it waits for them after its writes.
+It writes half of the cap to its standard output and one byte more than the other half to its standard error.
+Neither file alone passes the cap, and the deadline is an hour, so the cap on both files together ends the run.
+A run that the cap leaves alone gives no answer before the wait's bound, and the case then compares nothing with the expected ending.
+The stand-in writes a bounded amount, since an endless write would fill the disk of a host whose interpreter has no cap.
+-}
+outputCapEndsGroup :: Assertion
+outputCapEndsGroup = withBase $ \base -> withStandInPipes base "flood" $ \pipes -> exclusively $ do
+    let suite = base </> "flooding-suite"
+        half = outputCap `div` 2
+        run = RunWithDeadline (30 * patience) (plainRun base suite []) (base </> "stdout") (base </> "stderr") id
+    standIn suite $
+        startChildren "flood" pipes
+            <> [ "/usr/bin/yes standard-output-line | /usr/bin/head -c " <> show half
+               , "/usr/bin/yes standard-error-line | /usr/bin/head -c " <> show (outputCap - half + 1) <> " 1>&2"
+               , "wait \"$!\""
+               ]
+    ending <- within (answered =<< answer run)
+    started <- startedWithin pipes
+    ended <- endedWithin pipes
+    (ending, started, ended) @?= (Just (Just (RunEndedAs ExceededOutputLimit)), Just "flood", True)
 
 -- | A minimal run of this stand-in with these arguments in the base directory.
 plainRun :: FilePath -> FilePath -> [String] -> SuiteRun

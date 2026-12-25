@@ -260,7 +260,8 @@ data Step next
     | -- | Inclusive working tree line intervals for each source compared with the resolved commit.
       ReadChangedLines FilePath GitCommit [SourcePath] (Waited (Map SourcePath [(Int, Int)]) -> next)
     | MonotonicNanoseconds (Integer -> next)
-    | {- | Start a suite in a process group and bound its runtime in microseconds, where the deadline and an interruption both end the group.
+    | {- | Start a suite in a process group, and bound its runtime in microseconds and its two output files together by @outputLimitBytes@.
+      The deadline, the cap, and an interruption each end the group.
       The answer names the interrupting signal that ended the suite's process, if one did, as 'deadlineRunEnding' takes it from the process's ending.
       -}
       RunWithDeadline Int SuiteRun FilePath FilePath (Waited (Maybe DeadlineRunEnding) -> next)

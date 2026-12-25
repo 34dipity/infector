@@ -16,6 +16,8 @@ module Infector.Core.SuiteRun (
     DeadlineRunEnding (..),
     deadlineRunEnding,
     runEndingOf,
+    outputLimitBytes,
+    polledEnding,
     deadlineMicroseconds,
 ) where
 
@@ -30,7 +32,7 @@ import Infector.Core.CaptureProtocol (isInfectorName)
 import Infector.Core.EnvironmentChange (VariableChange)
 import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), interruptingSignalOf)
-import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
 import Infector.Core.Workspace (suiteCoverageFile, suiteTemporaryDirectory)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
 
@@ -137,6 +139,22 @@ runEndingOf :: DeadlineRunEnding -> RunEnding
 runEndingOf ending = case ending of
     RunEndedAs runEnding -> runEnding
     RunEndedBySignal _ -> Failed
+
+{- | The cap in bytes on the two output files of one run with a deadline, taken together: 64 mebibytes.
+The tool's own code fixes it, so the journal's @tool@ input covers it.
+-}
+outputLimitBytes :: Integer
+outputLimitBytes = 67108864
+
+{- | What a poll decides for a running suite from its deadline in microseconds, the nanoseconds since its start, and the bytes of both output files.
+A run at or past its deadline timed out, whatever it wrote, since @timeout@ outranks @output-limit@ among the verdicts.
+Any other run beyond the cap exceeded the output limit, and every other run goes on.
+-}
+polledEnding :: Int -> Integer -> Integer -> Maybe RunEnding
+polledEnding deadline elapsed captured
+    | elapsed >= 1000 * toInteger deadline = Just TimedOut
+    | captured > outputLimitBytes = Just ExceededOutputLimit
+    | otherwise = Nothing
 
 -- | Allow three times the slower baseline, with a five-second minimum.
 deadlineMicroseconds :: Integer -> Int
