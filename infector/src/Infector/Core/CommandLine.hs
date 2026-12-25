@@ -480,7 +480,7 @@ renderUsageError failure = case failure of
     InvalidJobs value -> naming "expected a positive decimal integer for --jobs" value
     InvalidMinimumScore value -> naming "expected a decimal percentage from 0 to 100 for --min-score" value
     InvalidTimeoutFactor value -> naming "expected a decimal number of at least 1 for --timeout-factor" value
-    InvalidTimeoutFloor value -> naming "expected a decimal number of seconds with at most 6 fractional digits for --timeout-floor" value
+    InvalidTimeoutFloor value -> naming "expected an unsigned decimal number of seconds with at most 6 fractional digits for --timeout-floor" value
     NoCommand -> "infector: no command"
     UnknownCommand argument -> naming "unknown command" argument
     UnknownOption argument -> naming "unknown option" argument
