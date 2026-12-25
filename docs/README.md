@@ -101,7 +101,8 @@ eligible age minimumAge = age >= minimumAge
 `ignore-next` covers edits that start on the next line of code.
 Place it after any type signature.
 The filter leaves other operators on the line active, including the replacement of `>=` with `<`.
-List `operator` IDs from the native report in brackets, for example `[comparison-boundary, comparison-negation]`.
+List operator IDs in brackets, for example `[comparison-boundary, comparison-negation]`.
+[Look up an operator](#look-up-an-operator) lists the IDs that a directive accepts.
 Omit the list to cover every operator.
 
 Use `-- infector:ignore-binding The order of ties can vary.` before a binding or its single-name type signature to cover all its equations and local definitions.
@@ -116,6 +117,76 @@ An ignored mutation contributes nothing to the score.
 The CLI flags a directive as stale when it matches no eligible edit in the file.
 Selection by ID or changed lines has no effect on the check.
 Remove stale directives to avoid excluding a future edit by accident.
+
+## Look up an operator
+
+Each mutation belongs to one operator, and both report formats name that operator for each mutant.
+An ignore directive accepts the eleven IDs of the following list.
+
+```text
+condition-negation
+enumeration-constructor
+arithmetic-operator
+comparison-boundary
+comparison-negation
+boolean-connective
+fold-monoid
+list-slice
+integral-division
+boolean-constant
+extremum
+```
+
+`condition-negation` applies `not` to the condition of an `if`, a Boolean guard, a filter of a list comprehension, or an operand of `&&` or `||`.
+`enumeration-constructor` replaces each constructor of a two-constructor type with the other one, in an expression of the module that declares the type.
+The type takes no parameter, and neither constructor takes a field or has an operator name.
+Each of the nine other operators replaces one Prelude name with another.
+Each row of the following list gives the operator's ID, the original name, the replacement, and a GHCi expression.
+The expression pairs the result of the original name with the result of the replacement, so its two components differ.
+
+```text
+arithmetic-operator  +          -          ((2 :: Int) + 1, (2 :: Int) - 1)
+arithmetic-operator  -          +          ((2 :: Int) - 1, (2 :: Int) + 1)
+comparison-boundary  <          <=         ((18 :: Int) < 18, (18 :: Int) <= 18)
+comparison-boundary  <=         <          ((18 :: Int) <= 18, (18 :: Int) < 18)
+comparison-boundary  >          >=         ((18 :: Int) > 18, (18 :: Int) >= 18)
+comparison-boundary  >=         >          ((18 :: Int) >= 18, (18 :: Int) > 18)
+comparison-negation  <          >=         ((18 :: Int) < 18, (18 :: Int) >= 18)
+comparison-negation  >=         <          ((18 :: Int) >= 18, (18 :: Int) < 18)
+comparison-negation  >          <=         ((18 :: Int) > 18, (18 :: Int) <= 18)
+comparison-negation  <=         >          ((18 :: Int) <= 18, (18 :: Int) > 18)
+comparison-negation  ==         /=         ((18 :: Int) == 18, (18 :: Int) /= 18)
+comparison-negation  /=         ==         ((18 :: Int) /= 18, (18 :: Int) == 18)
+boolean-connective   &&         ||         (False && True, False || True)
+boolean-connective   ||         &&         (False || True, False && True)
+fold-monoid          all        any        (all id ([] :: [Bool]), any id ([] :: [Bool]))
+fold-monoid          any        all        (any id ([] :: [Bool]), all id ([] :: [Bool]))
+fold-monoid          and        or         (and [], or [])
+fold-monoid          or         and        (or [], and [])
+fold-monoid          sum        product    (sum ([] :: [Int]), product ([] :: [Int]))
+fold-monoid          product    sum        (product ([] :: [Int]), sum ([] :: [Int]))
+list-slice           take       drop       (take 1 [1,2,3 :: Int], drop 1 [1,2,3 :: Int])
+list-slice           drop       take       (drop 1 [1,2,3 :: Int], take 1 [1,2,3 :: Int])
+list-slice           takeWhile  dropWhile  (takeWhile even [2,4,3,6 :: Int], dropWhile even [2,4,3,6 :: Int])
+list-slice           dropWhile  takeWhile  (dropWhile even [2,4,3,6 :: Int], takeWhile even [2,4,3,6 :: Int])
+integral-division    div        mod        (div (-7 :: Int) 3, mod (-7 :: Int) 3)
+integral-division    mod        div        (mod (-7 :: Int) 3, div (-7 :: Int) 3)
+integral-division    quot       rem        (quot (-7 :: Int) 3, rem (-7 :: Int) 3)
+integral-division    rem        quot       (rem (-7 :: Int) 3, quot (-7 :: Int) 3)
+boolean-constant     True       False      (True, False)
+boolean-constant     False      True       (False, True)
+extremum             min        max        (min (2 :: Int) 7, max (2 :: Int) 7)
+extremum             max        min        (max (2 :: Int) 7, min (2 :: Int) 7)
+extremum             minimum    maximum    (minimum [2,-4,7 :: Int], maximum [2,-4,7 :: Int])
+extremum             maximum    minimum    (maximum [2,-4,7 :: Int], minimum [2,-4,7 :: Int])
+extremum             minBound   maxBound   (minBound :: Ordering, maxBound :: Ordering)
+extremum             maxBound   minBound   (maxBound :: Ordering, minBound :: Ordering)
+```
+
+The plugin refuses a replacement that it can't embed, such as a name out of scope at the occurrence.
+A refused replacement is no mutant, so no test runs for it and the score leaves it out.
+The native report lists each refused replacement under `rejected` of its file with a reason code in `reason`, such as `replacement-not-in-scope`.
+When an entry carries an `id`, `infector run --mutant` with that ID exits with status 64 and prints the reason code.
 
 ## Skip tests for equivalent mutations
 
