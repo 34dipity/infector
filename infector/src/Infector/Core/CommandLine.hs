@@ -10,6 +10,10 @@ module Infector.Core.CommandLine (
     runJournal,
     runJobs,
     runMinimumScore,
+    runDeadlinePolicy,
+    DeadlinePolicy,
+    defaultDeadlinePolicy,
+    parseTimeoutFactor,
     MinimumScore,
     parseMinimumScore,
     renderMinimumScore,
@@ -34,6 +38,7 @@ import Data.Char (isAlphaNum, isAscii, isDigit, ord)
 import Data.Kind (Type)
 import Data.List (isPrefixOf)
 import Data.Maybe (catMaybes, maybeToList)
+import Data.Ratio ((%))
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
@@ -78,14 +83,16 @@ data RunSettings = GatedRunSettings
     -- ^ The positive limit on simultaneous suite runs.
     , runMinimumScore :: Maybe MinimumScore
     -- ^ The threshold from @--min-score@, or 'Nothing' for the default gate.
+    , runDeadlinePolicy :: DeadlinePolicy
+    -- ^ The factor and the floor of each suite's deadline, where @--timeout-factor@ gives the factor.
     }
     deriving stock (Eq, Show)
 
--- | Match any settings or construct settings with the default gate.
+-- | Match any settings or construct settings with the default gate and the default deadlines.
 pattern RunSettings :: Grouping -> JournalUse -> Int -> RunSettings
-pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _
+pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _ _
   where
-    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing
+    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing defaultDeadlinePolicy
 
 {-# COMPLETE RunSettings #-}
 
@@ -94,30 +101,52 @@ type MinimumScore :: Type
 data MinimumScore = MinimumScore Text Integer Integer
     deriving stock (Eq, Show)
 
-{- | Parse an unsigned decimal percentage from 0 to 100 inclusive.
-The integer part needs at least one ASCII digit.
-A period requires at least one fractional digit.
+{- | Parse an unsigned decimal percentage from 0 to 100 inclusive, which 'unsignedDecimal' reads.
 The parser preserves leading and trailing zeros.
 -}
 parseMinimumScore :: String -> Maybe MinimumScore
-parseMinimumScore value = case break (== '.') value of
-    (whole, []) -> percentage whole ""
-    (whole, _ : fraction@(_ : _)) -> percentage whole fraction
+parseMinimumScore value = do
+    (numerator, places) <- unsignedDecimal value
+    let scale :: Integer
+        scale = 10 ^ places
+    if numerator <= 100 * scale then Just (MinimumScore (Text.pack value) numerator scale) else Nothing
+
+{- | The digits of an unsigned decimal number as one integer, and the count of its fractional digits.
+The integer part needs at least one ASCII digit.
+A period requires at least one fractional digit.
+-}
+unsignedDecimal :: String -> Maybe (Integer, Int)
+unsignedDecimal value = case break (== '.') value of
+    (whole, []) -> digitsOf whole ""
+    (whole, _ : fraction@(_ : _)) -> digitsOf whole fraction
     _ -> Nothing
   where
-    percentage :: String -> String -> Maybe MinimumScore
-    percentage whole fraction
+    digitsOf :: String -> String -> Maybe (Integer, Int)
+    digitsOf whole fraction
         -- 'isDigit' accepts the ASCII digits alone.
-        | not (null whole) && all isDigit digits && numerator <= 100 * scale = Just (MinimumScore (Text.pack value) numerator scale)
+        | not (null whole) && all isDigit (whole <> fraction) = Just (foldl' (\total digit -> 10 * total + toInteger (ord digit - ord '0')) 0 (whole <> fraction), length fraction)
         | otherwise = Nothing
-      where
-        digits = whole <> fraction
 
-        numerator :: Integer
-        numerator = foldl' (\total digit -> 10 * total + toInteger (ord digit - ord '0')) 0 digits
+{- | The factor and the floor in microseconds that give each suite's deadline.
+'parseTimeoutFactor' alone changes the factor, so it's at least 1.
+-}
+type DeadlinePolicy :: Type
+data DeadlinePolicy = DeadlinePolicy Rational Int
+    deriving stock (Eq, Show)
 
-        scale :: Integer
-        scale = 10 ^ length fraction
+-- | The policy of a campaign without a timeout option: a factor of 3 and a floor of five seconds.
+defaultDeadlinePolicy :: DeadlinePolicy
+defaultDeadlinePolicy = DeadlinePolicy 3 5000000
+
+{- | The policy with the factor that this value spells: an unsigned decimal number of at least 1, which 'unsignedDecimal' reads.
+A factor below 1 would end a run that takes as long as its baseline.
+-}
+parseTimeoutFactor :: String -> DeadlinePolicy -> Maybe DeadlinePolicy
+parseTimeoutFactor value (DeadlinePolicy _ floorMicroseconds) = do
+    (digits, places) <- unsignedDecimal value
+    let factor :: Rational
+        factor = digits % 10 ^ places
+    if factor >= 1 then Just (DeadlinePolicy factor floorMicroseconds) else Nothing
 
 -- | The exact spelling of the threshold.
 renderMinimumScore :: MinimumScore -> Text
@@ -181,6 +210,7 @@ The two plugin options may be supplied together to override the bundled plugin.
 @--group-duplicates@ and @--fresh@ take no value, and each may appear once.
 @--jobs@ takes a positive decimal value that fits in an 'Int' and defaults to one.
 @--min-score@ takes a percentage that 'parseMinimumScore' accepts, and it may appear once.
+@--timeout-factor@ takes an unsigned decimal number of at least 1, which may have a fraction, and it may appear once.
 An empty value fails with 'EmptyValue' before any other rule for that value, and an unknown option fails with 'UnknownOption' whether a value follows it or not.
 A bare @--@ is an unknown option too, since @run@ takes no argument that isn't an option.
 A value of @--plugin-unit-id@ with a lone surrogate, which GHC gives for bytes that aren't UTF-8, fails with 'UnitIdNotUnicode'.
@@ -220,7 +250,7 @@ hasHelpFlag (argument : rest)
 
 -- | An option of @run@.
 type RunOption :: Type
-data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore
+data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore | TimeoutFactor
     deriving stock (Bounded, Enum, Eq)
 
 -- | The name of an option on the command line.
@@ -236,6 +266,7 @@ optionName option = case option of
     Fresh -> "--fresh"
     Jobs -> "--jobs"
     MinScore -> "--min-score"
+    TimeoutFactor -> "--timeout-factor"
 
 -- | Each option of @run@ that takes a value by its name on the command line.
 runOptionNames :: [(String, RunOption)]
@@ -320,10 +351,14 @@ runCommand values = do
     grouping <- flagOf Group MeasureIndividually GroupDuplicates values
     jobs <- maybe (Right 1) jobCount =<< optionalValue Jobs
     minimumScore <- traverse minimumScoreOf =<< optionalValue MinScore
-    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore) options)
+    policy <- maybe (Right defaultDeadlinePolicy) timeoutFactorOf =<< optionalValue TimeoutFactor
+    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore policy) options)
   where
     minimumScoreOf :: String -> Either UsageError MinimumScore
     minimumScoreOf value = maybe (Left (InvalidMinimumScore value)) Right (parseMinimumScore value)
+
+    timeoutFactorOf :: String -> Either UsageError DeadlinePolicy
+    timeoutFactorOf value = maybe (Left (InvalidTimeoutFactor value)) Right (parseTimeoutFactor value defaultDeadlinePolicy)
 
     plugin :: Either UsageError (Maybe PluginLocation)
     plugin = case (valuesOf PluginPackageDb, valuesOf PluginUnitId) of
@@ -407,6 +442,8 @@ data UsageError
       InvalidJobs String
     | -- | The score threshold isn't an unsigned decimal percentage from 0 to 100.
       InvalidMinimumScore String
+    | -- | The deadline's factor isn't an unsigned decimal number of at least 1.
+      InvalidTimeoutFactor String
     deriving stock (Eq, Show)
 
 {- | The usage error as one line that starts with @infector: @, names the error, and then names the offending argument after a colon.
@@ -418,6 +455,7 @@ renderUsageError failure = case failure of
     InvalidMutantId value -> naming "expected a mutant ID of 16 lowercase hexadecimal digits" value
     InvalidJobs value -> naming "expected a positive decimal integer for --jobs" value
     InvalidMinimumScore value -> naming "expected a decimal percentage from 0 to 100 for --min-score" value
+    InvalidTimeoutFactor value -> naming "expected a decimal number of at least 1 for --timeout-factor" value
     NoCommand -> "infector: no command"
     UnknownCommand argument -> naming "unknown command" argument
     UnknownOption argument -> naming "unknown option" argument

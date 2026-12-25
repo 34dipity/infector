@@ -239,6 +239,7 @@ campaignScenarioTests =
         , testGroup
             "failures"
             [ testCase "ends each usage error with the status 64 without a request" usageErrors
+            , testCase "ends a malformed or a repeated --timeout-factor with the status 64 and its line, without a request" timeoutFactorErrors
             , testCase "ends each failure of the project's shape with the status 5 without a cabal request" projectShape
             , testCase "ends a failed build with 4, cabal that didn't start with 5, and a failure marker with 5 beside cabal's status 0" cabalFailures
             , testCase "ends a campaign without an explicit plugin under a toolchain that the bundled plugin doesn't serve with 4, naming both, before cabal starts" unservedToolchain
@@ -1553,6 +1554,25 @@ usageErrors = do
         , (complete <> ["extra"], UnexpectedArgument "extra")
         , (["run", "--plugin-package-db", "/work/db", "--plugin-unit-id", "x\xDCFF"], UnitIdNotUnicode)
         ]
+
+-- | The first line, the status's number, and the requests of a campaign of the default project with these further options.
+refusedWith :: [String] -> IO ([Text], Int, [Event])
+refusedWith options = do
+    values <- either assertFailure pure fixture
+    (outcome, world) <- campaign (layoutWorld values) (arguments <> options)
+    pure (take 1 (fst (outcomeExit outcome)), exitStatusCode (snd (outcomeExit outcome)), worldLog world)
+
+{- | A factor that's no unsigned decimal number of at least 1 ends the run before any request, and so does a second factor.
+The line names the value as inert text.
+-}
+timeoutFactorErrors :: Assertion
+timeoutFactorErrors = do
+    let malformed :: [(String, Text)]
+        malformed = [(value, Text.pack value) | value <- ["0", "0.999999", "00.9", "-3", "+3", "3.", ".5", "1.5.0", "3e0", "0x3", " 3", "3 ", "\xFF13", "NaN", "--help"]] <> [("3\n", "3<U+000A>")]
+    results <- traverse (\(value, _) -> refusedWith ["--timeout-factor", value]) malformed
+    results @?= [(["infector: expected a decimal number of at least 1 for --timeout-factor: " <> shown], 64, []) | (_, shown) <- malformed]
+    repeated <- refusedWith ["--timeout-factor=2", "--timeout-factor", "2"]
+    repeated @?= (["infector: repeated option: --timeout-factor"], 64, [])
 
 projectShape :: Assertion
 projectShape = do
