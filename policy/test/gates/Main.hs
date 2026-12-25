@@ -23,6 +23,7 @@ import Harness (
     FixtureKind (AcceptedFixture, RejectedFixture),
     WarningConfiguration (RepositoryWarnings),
     assembleProject,
+    assembleRepository,
     assertFindings,
     copyTree,
     fixture,
@@ -31,7 +32,8 @@ import Harness (
  )
 import Infector.Policy.Gate (
     Check (RunTool),
-    Environment (repositoryRoot, toolSearchPath),
+    Discovery (Absent),
+    Environment (Environment, repositoryRoot, toolSearchPath),
     Executable (Executable),
     Gate (gateChecks, gateDefaultTargets, gateName, gateRepairInvocations),
     GateName (gateNameText),
@@ -45,7 +47,7 @@ import Infector.Policy.Gate (
     judge,
  )
 import Infector.Policy.Gates (corePurity, formatCabal, formatHaskell, gates, ghcFreeComponents, guardedIgnores, lint, listedTestSuites, outsidePackageRule, warnings, workflowSecurity, workflowSyntax)
-import Infector.Policy.Run (runGate)
+import Infector.Policy.Run (discover, runGate)
 import ReleaseAssetsTests (releaseAssetsTests)
 import ReportTests (reportTests)
 import RequiredTaskTests (requiredTaskTests)
@@ -135,6 +137,11 @@ defaultTargetTests =
         , testCase "the format and lint gates hold the three scripts outside the packages" $
             [(gateNameText (gateName gate), script) | gate <- [formatHaskell, lint], script <- scripts, not (any (`holds` script) (gateDefaultTargets gate))]
                 @?= []
+        , testCase "a scratch copy of the repository holds every default target of every gate" . withScratch $ \scratch -> do
+            environment <- locateEnvironment
+            repository <- assembleRepository environment scratch
+            discoveries <- traverse (discover (Environment repository [])) (concatMap gateDefaultTargets gates)
+            [target | Absent target <- discoveries] @?= []
         ]
   where
     publicModule :: FilePath
