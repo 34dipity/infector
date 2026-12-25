@@ -102,6 +102,76 @@ On failure, the checker prints the path to the temporary workspace and keeps the
 Use the commands below to replay a single change in the corresponding repository.
 For a failing QuickCheck property, inspect its counterexample in the reported output before starting another campaign.
 
+### Replay the containers tests
+
+At the root of haskell/containers at 953428ad, run all suites on the selected library.
+
+`set-properties` detects the changed rank in `lookupIndex`.
+
+```sh
+infector run --mutate-package containers --mutant e5d9e7a1ce0d0fb8
+```
+
+`intset-properties` detects the change in `isProperSubsetOf` on two empty sets.
+
+```sh
+infector run --mutate-package containers --mutant c00e12371d7dc3e6
+```
+
+`seq-properties` detects a lost element when `chunksOf` splits a singleton sequence into chunks of size 2.
+
+```sh
+infector run --mutate-package containers --mutant d361c8b7cdfaabf2
+```
+
+Changing the unsigned bound in `splitAt` splits `[1,2]` at index 2 into `[1]` and `[2]`.
+
+```sh
+infector run --mutate-package containers --mutant acaa852ddd1fcc3f
+```
+
+Changing `takeWhile` to `dropWhile` in `Data.Tree.levels` makes `tree-properties` time out.
+
+```sh
+infector run --mutate-package containers --mutant e36e5d1645d2d0a1
+```
+
+Reading up to four levels gives `[[1],[2,3],[4]]` in the original and `[[],[],[],[]]` in the mutant.
+
+```sh
+ghc -ignore-dot-ghci -e 'import Data.Tree' -e 'take 4 (levels (Node (1 :: Int) [Node 2 [], Node 3 [Node 4 []]]))'
+```
+
+Changing the second term of the bit queue's display range removes its high word.
+
+```sh
+infector run --mutate-package containers --mutant 1d4ccec3b765d736
+```
+
+The public `prop_bcc` property detects a change from `min` to `max` in `Data.Graph.bcc`.
+The triangle test supplies the edges `[(1,2),(2,1),(2,3),(3,2),(3,1),(1,3)]`.
+Its sorted components change from `[[1,2,3]]` to `[[1,3],[2,3]]`.
+
+```sh
+TASTY_QUICKCHECK_REPLAY=42 infector run --mutate-package containers --mutant 702af28e0fcdce24
+```
+
+No public suite reaches the addition in `Data.Graph.indegree`.
+
+```sh
+infector run --mutate-package containers --mutant 26ee2fcdf952ff6d
+```
+
+Infector checks incoming edge counts `[0,2,1,0]` for edges `[(0,1),(0,1),(1,2)]` on vertices 0 through 3.
+
+`graph-properties` still finds the right vertex after changing the binary search midpoint.
+
+```sh
+infector run --mutate-package containers --mutant 42e88709453bf3ac
+```
+
+Looking up the last of 1,023 keys takes 10 comparisons with `div` and 512 with `mod`.
+
 ## Prepare a GitHub release
 
 Release Please opens or updates one pull request for the CLI and the bundled plugin when release-worthy Conventional Commits reach `main`.
