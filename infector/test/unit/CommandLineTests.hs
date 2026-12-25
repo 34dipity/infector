@@ -54,6 +54,8 @@ commandLineTests =
         [ testCase "offers automatic proof checking through run" $ do
             mapM_ (\args -> parseCommandLine args @?= Left (UnknownCommand "prove")) [["prove"], ["help", "prove"]]
             assertBool "help lists the supported commands" (not ("infector prove" `Text.isInfixOf` usageText))
+        , testCase "lists the version flag in the usage text" $
+            filter (`Text.isInfixOf` usageText) versionUsage @?= versionUsage
         , testGroup
             "run"
             [ parses
@@ -218,6 +220,9 @@ commandLineTests =
             ]
         ]
   where
+    versionUsage :: [Text]
+    versionUsage = ["\n       infector --version\n", "\n  --version                show the version of infector\n"]
+
     renderings :: [(UsageError, Text)]
     renderings =
         [ (NoCommand, "infector: no command")

@@ -5,16 +5,18 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes)
 import Data.Text qualified as Text
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce), Supervisor, capturedText)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce), Supervisor, diagnosedText)
 import Infector.Core.CampaignProgram (GitCommit (GitCommit))
 import Infector.Protocol.MutantIdentity (SourcePath, renderSourcePath)
 import System.Exit (ExitCode (ExitSuccess))
 import System.Process (CreateProcess (cwd), proc)
 import Text.Read (readMaybe)
 
--- | Runs @git@ with literal pathspecs in the root as a supervised child, and gives its exit code and its standard output.
+{- | Runs @git@ with literal pathspecs in the root as a supervised child, and gives its exit code and its standard output.
+The end of a failed command's standard error reaches the user, as 'diagnosedText' says.
+-}
 gitAt :: Supervisor -> FilePath -> [String] -> IO (ExitCode, String)
-gitAt supervisor root arguments = capturedText supervisor KilledAtOnce ((proc "git" ("--literal-pathspecs" : arguments)){cwd = Just root})
+gitAt supervisor root arguments = diagnosedText supervisor KilledAtOnce ((proc "git" ("--literal-pathspecs" : arguments)){cwd = Just root})
 
 resolveCommit :: Supervisor -> FilePath -> String -> IO (Maybe GitCommit)
 resolveCommit supervisor root reference = do

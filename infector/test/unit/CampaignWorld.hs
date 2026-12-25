@@ -284,7 +284,9 @@ answer world step = case step of
     ExistingRegularFiles directory candidates continue -> do
         requireDirectory world "check the files below" directory
         pure (continue (Set.fromList [candidate | candidate <- candidates, isRegular world (directory </> candidate)]), logged (CheckedExisting directory candidates) world)
-    ResolveReportDestination path continue -> pure (continue (resolved world path), world)
+    ResolveReportDestination path continue -> do
+        requireDirectory world "resolve a report destination in" (parentOf path)
+        pure (continue (resolved world path), world)
     CanonicalPath path continue
         | Map.member (resolved world path) (worldEntries world) -> pure (continue (resolved world path), logged (ResolvedPath path) world)
         | otherwise -> Left ("the program resolved " <> path <> ", which doesn't exist")

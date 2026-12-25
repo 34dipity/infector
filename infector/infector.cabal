@@ -150,7 +150,9 @@ library internal
     Infector.Protocol.Netstring
     Infector.Protocol.OperatorCatalog
     Infector.Protocol.SourceTree
+    PackageInfo_infector
 
+  autogen-modules: PackageInfo_infector
   build-depends:
     aeson ^>=2.3.3,
     bytestring ^>=0.12.1,
@@ -264,10 +266,12 @@ test-suite infector-contract-test
     InterpreterRunContract
     InterpreterTree
     InterruptedRunContract
+    PackageInfo_infector
     ProcessLock
     StandInPipes
     WholeRunContract
 
+  autogen-modules: PackageInfo_infector
   -- The threaded runtime lets a deadline interrupt the wait for a suite stand-in.
   ghc-options: -threaded
   build-depends:
