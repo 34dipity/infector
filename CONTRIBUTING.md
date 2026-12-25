@@ -2,7 +2,7 @@
 
 ## Report a bug
 
-Open a [bug report](https://github.com/P4suta/infector/issues/new?template=bug_report.md) with a small Cabal project or a test that reproduces the problem.
+Open a [bug report](https://github.com/34dipity/infector/issues/new?template=bug_report.md) with a small Cabal project or a test that reproduces the problem.
 For an unexpected mutation result, include the mutant ID or source location and the status you expected.
 For a security concern, follow the [private reporting instructions](SECURITY.md).
 
@@ -107,8 +107,8 @@ Each bill records the time of its run, so only the archives match byte for byte.
 
 ```sh
 for archive in "$assets"/*.tar.gz; do
-  gh attestation verify "$archive" --repo P4suta/infector \
-    --signer-workflow P4suta/infector/.github/workflows/attest-source-archives.yml --source-ref "refs/tags/v$version"
+  gh attestation verify "$archive" --repo 34dipity/infector \
+    --signer-workflow 34dipity/infector/.github/workflows/attest-source-archives.yml --source-ref "refs/tags/v$version"
 done
 ```
 
@@ -153,10 +153,11 @@ Set `version` to the release's version, for example with `version=$(cat version.
 The first command checks that an asset came from the attestation workflow at the release tag.
 The second checks that the same workflow attested a bill of materials for the archive.
 Run both for each archive, and the first for each bill.
+The attestations of `v0.1.0` record the repository as `P4suta/infector`, the name it had at signing, so pass that name in both options for that release.
 
 ```sh
-gh attestation verify "infector-$version.tar.gz" --repo P4suta/infector \
-  --signer-workflow P4suta/infector/.github/workflows/attest-source-archives.yml --source-ref "refs/tags/v$version"
-gh attestation verify "infector-$version.tar.gz" --repo P4suta/infector --predicate-type https://cyclonedx.org/bom \
-  --signer-workflow P4suta/infector/.github/workflows/attest-source-archives.yml --source-ref "refs/tags/v$version"
+gh attestation verify "infector-$version.tar.gz" --repo 34dipity/infector \
+  --signer-workflow 34dipity/infector/.github/workflows/attest-source-archives.yml --source-ref "refs/tags/v$version"
+gh attestation verify "infector-$version.tar.gz" --repo 34dipity/infector --predicate-type https://cyclonedx.org/bom \
+  --signer-workflow 34dipity/infector/.github/workflows/attest-source-archives.yml --source-ref "refs/tags/v$version"
 ```
