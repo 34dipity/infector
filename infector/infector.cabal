@@ -1,7 +1,7 @@
 cabal-version: 3.12
 name: infector
 -- x-release-please-start-version
-version: 0.1.0
+version: 0.2.0
 -- x-release-please-end
 synopsis: Find source changes that a Cabal project's tests miss
 description:
@@ -64,7 +64,7 @@ source-repository this
   type: git
   location: https://github.com/34dipity/infector.git
   -- x-release-please-start-version
-  tag: v0.1.0
+  tag: v0.2.0
   -- x-release-please-end
   subdir: infector
 
@@ -312,7 +312,7 @@ test-suite infector-e2e
     StrykerCampaign
 
   -- x-release-please-start-version
-  build-depends: infector-plugin ^>=0.1.0
+  build-depends: infector-plugin ^>=0.2.0
   -- x-release-please-end
   build-depends:
     aeson ^>=2.3.3,
