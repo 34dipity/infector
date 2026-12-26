@@ -57,6 +57,7 @@ import Infector.Core.CampaignProgram (
         AwaitRun,
         CanonicalPath,
         CanonicalWorkingDirectory,
+        CapturedBytes,
         DirectoriesIn,
         DirectoryEntries,
         EnvironmentEntries,
@@ -386,7 +387,15 @@ answer world step = case step of
         pure (continue (Nanoseconds start) (Nanoseconds (start + worldElapsed after - worldElapsed world)) ending, after)
     WriteProgress written next -> pure (next, logged (WroteProgress written) world)
     RunSuite run outputs continue -> waitFor "RunSuite" continue (runSuite world run outputs)
+    CapturedBytes outputs continue -> do
+        sizes <- traverse sizeOf [suiteStandardOutput outputs, suiteStandardError outputs]
+        pure (continue (sum sizes), world)
   where
+    sizeOf :: FilePath -> Either String Integer
+    sizeOf path = case Map.lookup path (worldEntries world) of
+        Just (RegularFile bytes) -> Right (toInteger (ByteString.length bytes))
+        _ -> Left ("the program asked for the size of " <> path <> ", which no suite run wrote")
+
     {- The answer of a request that waits, given the name of its constructor and its own answer with the world after its work.
     The world's interruption replaces the answer from its request that waits on, and the work stays only when it happened before the signal.
     -}

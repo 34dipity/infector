@@ -68,6 +68,7 @@ interpreterFileTests =
             , testCase "walks every depth, a named link to a directory through its target, follows no link below, lists an unreadable file, and gives nothing for a path that leads nowhere or to a regular file" regularFilesBelow
             , testCase "walks only selected output directories through real directories below the build root" selectedOutputs
             , testCase "gives the bytes of a run's two output files together, where a missing file and a dangling link count none" bytesOfOutputs
+            , testCase "gives the bytes of an output file without read permission, since it takes the size alone" bytesOfUnreadableOutput
             ]
         , testGroup
             "changes"
@@ -140,6 +141,14 @@ bytesOfOutputs = withBase $ \base -> do
     let bytesOf (output, errors) = interpret (capturedBytes SuiteOutputPaths{suiteStandardOutput = base </> output, suiteStandardError = base </> errors})
     counts <- traverse bytesOf [("stdout", "stderr"), ("stdout", "missing"), ("dangling", "stderr"), ("missing", "missing")]
     counts @?= map Right [1024, 1000, 24, 0]
+
+-- | A read would hold a whole output file in memory, however large the suite made it.
+bytesOfUnreadableOutput :: Assertion
+bytesOfUnreadableOutput = withBase $ \base -> do
+    ByteString.writeFile (base </> "stdout") (ByteString.replicate 1000 10)
+    ByteString.writeFile (base </> "stderr") (ByteString.replicate 24 10)
+    count <- withMode (base </> "stdout") 0o200 (interpret (capturedBytes SuiteOutputPaths{suiteStandardOutput = base </> "stdout", suiteStandardError = base </> "stderr"}))
+    count @?= Right 1024
 
 existingRegularFiles :: Assertion
 existingRegularFiles = withBase $ \base -> do
