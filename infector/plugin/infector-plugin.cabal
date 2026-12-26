@@ -89,12 +89,12 @@ library ghc-api
   exposed-modules:
     Infector.Ghc.BooleanRegion
     Infector.Ghc.Catalog
+    Infector.Ghc.ExpressionForm
     Infector.Ghc.Plugin
 
   other-modules:
     Infector.Ghc.Ast
     Infector.Ghc.CandidateDecision
-    Infector.Ghc.ExpressionForm
     Infector.Ghc.IgnoreDirectives
     Infector.Ghc.MethodDeclarations
     Infector.Ghc.ModuleAction
@@ -223,6 +223,7 @@ test-suite infector-plugin-compile-test
     ModuleIdentityTests
     NonCandidateTests
     ObservationTests
+    OperatorGuideTests
     Outcomes
     PluginIdentityTests
     PluginSessions
@@ -241,6 +242,7 @@ test-suite infector-plugin-compile-test
     TraceTests
     TraversalTests
     UncoveredTests
+    UserGuide
     ValidationExceptionTests
 
   ghc-options: -threaded

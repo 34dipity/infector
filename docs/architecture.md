@@ -7,7 +7,7 @@ The native JSON report records each mutant's result and the campaign exit code.
 The CLI can also write a Stryker report from the same campaign.
 A journal of completed runs lets a later campaign take each run whose inputs still match instead of running it again.
 The CLI can [run independent mutants in parallel](adr/run-independent-mutants-in-parallel.md).
-The design also proposes GitHub reports.
+The [roadmap](roadmap.md) lists the unbuilt work that this document once described, such as GitHub reports.
 The design draws on the GHC 9.14.1 and cabal-install 3.16 sources and their official documentation.
 
 Ten throwaway experiments outside the repository then tested that reading on 2026-11-30, on macOS arm64 with GHC 9.14.1 and cabal-install 3.16.1.0.
@@ -43,7 +43,7 @@ infector combines a permissive license, independence from test frameworks, an un
 The soundness contract has three parts.
 Neutrality means that the instrumented binary with no active mutant shows the same values, exceptions, and termination as the plain binary.
 Fidelity means that the binary with mutant `k` active behaves like the source with exactly that mutant's textual patch applied and compiled normally.
-The compile suite checks both on its fixture programs with the sweeps that the section on planned product verification describes.
+The compile suite checks both on its fixture programs with the sweeps that the section on product verification describes.
 Validity means that a candidate that doesn't type-check never reaches the build.
 The plugin drops such a candidate inside the compiler with a recorded reason, so a candidate never breaks the user's build.
 
@@ -140,6 +140,7 @@ An atomic write first removes the temporary file that an earlier write left, und
 It then creates that file with a plain file's permissions and without following a link there, renames it over the target, and removes it after a failed step.
 Random bytes come from `/dev/urandom`.
 A suite's standard input is `/dev/null`, and every failure before its process exists answers that the suite didn't start.
+The interpreter depends on the package `unix` and on those two devices, so infector runs on POSIX systems alone.
 The core also decides the end of a run, so the executable's `main` decides nothing.
 `interpretedExit` takes the interpreter's result and gives a request's fixed line alone with the status 5, or an outcome's lines and status through `outcomeExit`.
 `outputBytes` encodes each line in UTF-8 with one trailing line feed.
@@ -173,7 +174,7 @@ With `--jobs 2`, two independent mutants can run together, each with a separate 
 ## Instrumentation
 
 The package `infector-plugin` is a GHC compiler plugin, and GHC 9.14.1 is its first supported compiler.
-The plugin embeds every validated mutant of every operator, and the CLI applies the operator selection at run time.
+The plugin embeds every validated mutant of every operator that the section [Operators](#operators) lists.
 
 ### Stage in the compiler
 
@@ -217,21 +218,17 @@ Both runs reached the same source boxes.
 A module that turns on the `Strict` extension also built and switched correctly.
 
 Only the swap of `+` to `-` ran as a switch in the experiments.
-The following fragment shows the planned forms for a condition negation, a statement deletion, and two mutants at one site in source notation.
+`switchCondition` of `Infector.Ghc.Switch` builds the form for a condition negation, and `switchOccurrence` nests the guards of two mutants at one site.
+The following fragment shows both forms in source notation.
 
 ```haskell
 -- the condition c of an if expression or a guard
 (if g then not else id) c
 
--- s >> rest, a non-final statement of an expanded do block
-(if g then const id else (>>)) s rest
-
 -- two mutants f1 and f2 of the same function f
 if g1 then f1 else if g2 then f2 else f
 ```
 
-Operand selection uses `const` and `id` at the head in the same way as statement deletion.
-A literal switches as a leaf, so `0` becomes `if g then 1 else 0`.
 Each operand appears exactly once, so evaluation order, sharing, and laziness stay as the source wrote them.
 In experiment 2, an unused `undefined` operand stayed unevaluated with no active mutant, and a mutant that forced it crashed, which shows that the site was live.
 The record [switch at the function head](adr/switch-at-the-function-head.md) explains why the whole-expression form loses.
@@ -371,7 +368,7 @@ The [Boolean replacement decision](adr/accept-boolean-replacements-that-preserve
 ### Exclusions
 
 The plugin skips compiler-generated code, with one exception for match groups that `do` expansion generates, because those contain user code.
-The generated `>>` occurrences of an expanded `do` block are a second exception, because `statement-deletion` switches them and takes each statement's span from the original statement.
+The generated `>>` occurrences of an expanded `do` block stay unswitched, because the renamed source holds no use with their name and span.
 The plugin skips Template Haskell quotes and all code that splices and quasi-quotes produce.
 The typechecked tree carries no marker for splice output, and GHC gives every node of that output the span of the expression that the splice ran.
 The plugin records that span in `spliceRunAction`, which GHC calls once for each expression splice, declaration splice, and quasi-quote.
@@ -719,7 +716,7 @@ The projection of GHC's syntax onto terms lies outside the proofs, so property t
 One property generates pairs of Boolean terms and expects the checker to certify a pair exactly when the evaluator gives both terms the same outcome for every assignment.
 An assignment gives each input true, false, or a failure that names the input.
 Another property writes programs of Boolean functions from generated terms and compiles them with the plugin.
-It expects each projected term to be the term of a function or of a subterm.
+It expects each projected term in the Boolean notation to be the term of a function or of a subterm.
 It also expects each certified mutant to print the lines that the evaluator gives for the original terms.
 Three more properties generate pairs of scalar terms, of integer terms, and of guard paths, each with a reference evaluator over the integers.
 An assignment of those gives each input an integer or a failure that names the input.
@@ -729,15 +726,26 @@ They expect the evaluator's answer for two numbers, for two comparisons of the s
 Both properties require pairs with a negative literal and pairs that differ in the boundary of one relation alone.
 The guard path property also requires pairs that the evaluator separates by the place of an end alone, where both paths reach ends of the same mark.
 A further property writes programs of integer calculations, scalar numbers, and guard paths from generated terms and compiles them with the plugin.
-Ten functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
-Those ten hold a negation, guards that end at `otherwise`, a match on the truth values, and arguments of `Int`, `Word`, `Char`, and `Bool`.
+Eleven functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
+Those eleven hold a negation, a match on the truth values, guards that end at `otherwise` in a function and in a multi-way `if`, and arguments of `Int`, `Word`, and `Char`.
+One of them takes a `Bool` beside two arguments that both have type `Integer`, `Int`, `Word`, or `Char`.
 Four more functions come from the generators without such a promise: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 The property expects each projected term to be a reading of a part of one function, and each certified mutant to print the lines of the evaluators.
 The plugin proves a mutant of a path beyond 64 tokens in the branch notation, which the property passes over and a separate case pins.
 It also runs both mutants of each pair proof and expects the same lines from both.
+Fixed cases pin the forms that the projection refuses, and each case compares all certified terms with an exact list and holds a mutant that the plugin does certify.
+No proof reads a single guarded alternative, a pattern guard, a `let` guard, or a call of `id` that the source holds.
+None reads a negation over `Int` or `Word`, or a sum or a difference over `Int`, `Word`, or a `Char` with an instance of `Num` in the program.
+None reads a literal of `Int` or `Word` at 2 to the power 256, a term with nine names, or an integer term of 65 tokens.
+A proof also keeps the failure of a last guard apart from the result `False`.
+No written program gives a proof the literal node `HsInt`.
+GHC builds that node in derived code, in the bindings of type representations, in the witness of an overloaded literal, and as the length for `fromListN`.
+Derived code compares such a node with an `Int`, but the plugin passes over the bindings that GHC generates.
 A copy of the sources whose checker read the strict relation of a guard path as the inclusive one failed the guard path property.
 A copy that read `l` of an integer comparison as the strict relation failed the integer property.
 A copy whose projection wrote a tested end, or a changed end, as a kept end failed the program property.
+A copy that ignored a pattern guard certified a mutant that prints other lines, and it failed the case of that form.
+The same happened to a copy that read machine arithmetic as that of the integers and to one that gave a ninth name the slot of another.
 Tests compare the parallel schedule with the serial model across every completion order of small generated campaigns.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
 The [switch coverage decision](adr/check-every-switch-before-skipping-tests.md) extends the [Boolean equivalence decision](adr/prove-boolean-equivalence-before-running-a-mutant.md).
@@ -820,7 +828,7 @@ That reader accepts exactly the bytes that `encodeManifest` writes for some mani
 The collections keep the order of the bytes, which is the encoder's order.
 The reader checks other bytes in four steps and reports the first step that they fail.
 First, the bytes must be one JSON value in UTF-8.
-Second, the value must be an object whose `schema` member is 1 or 2.
+Second, the value must be an object whose `schema` member is 1, 2, 3, 4, or 5.
 A failure there keeps the number found, so a manifest of another format version gets a diagnostic of its own.
 Third, each member that the encoder writes for the manifest's status must be present, have its JSON type, and hold a value that `protocol` accepts.
 A failure there names the member by its path of keys and array indices.
@@ -866,7 +874,6 @@ A source file that isn't UTF-8 is such a failure as well.
 The module then compiles unchanged, and its manifest records the status `internal-error`.
 A probe compiled a module with the byte 0xFF in a line comment and one with the byte 0xFE in a block comment.
 GHC 9.14.1 accepted both without a diagnostic, also with `-Wall`.
-Later work could decode such a source line by line instead of failing the whole module, because the text check needs only the lines of the spans.
 
 Experiment 8 also found two cases where a position doesn't refer to the original file.
 After `{-# LINE 100 "other.hs" #-}`, a span named `other.hs` and line 101.
@@ -919,6 +926,8 @@ It depends only on GHC boot packages.
 The internal library `ghc-api` is the only library that depends on the `ghc` library, and it also depends on `ghc-boot` for the names of the language extensions.
 It holds the traversal in `Infector.Ghc.Ast`, the synthesis in `Infector.Ghc.Switch`, the decision in `Infector.Ghc.CandidateDecision`, and the catalog in `Infector.Ghc.Catalog`.
 A catalog names each operator and identifies the original and replacement names by defining module, spelling, and namespace.
+The closed type `OperatorFamily` of the library `protocol` holds every operator of the built-in catalog, and `familyName` gives the id of each one.
+The plugin looks for conditions to negate when a catalog holds an entry of the family `ConditionNegation`.
 The built-in catalog records the Prelude binding for each pair.
 The `extremum` operator resolves its three pairs through the `Ord`, `Foldable`, and `Bounded` classes.
 Each replacement keeps the type arguments and dictionaries of the original occurrence.
@@ -943,6 +952,10 @@ Conditionals on the compiler's version in the package description select the dir
 No module uses conditional compilation.
 The one variant module, `Infector.Ghc.Syntax`, differs in each series, so `ghc-api/ghc-9.10`, `ghc-api/ghc-9.12`, and `ghc-api/ghc-9.14` each hold a copy.
 It reads GHC's expressions and statements into the forms of `Infector.Ghc.ExpressionForm`, which the traversal in `Infector.Ghc.Ast` matches.
+A form names what a node is and holds the children that the traversal can enter, and no variant states what the traversal does with a node.
+Two declarations of `Infector.Ghc.ExpressionForm` decide that for all three series.
+For a shape around one expression, `treatment` enters the expression, passes over the node, or lists the node as a skipped region with a reason.
+For a shape without a child, `omission` passes over the node or lists it with a reason, and its type leaves no way to enter the node.
 Each variant names every constructor of GHC's expression and statement types, and the traversal names every form, so a constructor that a later GHC adds stops the compilation.
 Under GHC 9.10, the extension constructor of a typechecked statement has a strict field without values.
 GHC 9.10 reports an alternative for that constructor as redundant, so the variant for GHC 9.10 leaves the constructor out.
@@ -991,16 +1004,16 @@ The public library of `infector` [exposes the module `Infector` alone](adr/expos
 The CLI never depends on the package `infector-plugin`.
 The manifest reader lives in the CLI, because it uses a JSON library that the plugin can't depend on.
 Round-trip properties with the shared encoder and the golden manifest keep that reader compatible with the plugin.
-The planned locations of the central modules and fixtures appear in the following paths.
+The central modules and fixtures sit at the following paths.
 
 ```text
 infector/plugin/ghc-api/shared/Infector/Ghc/Ast.hs
 infector/plugin/ghc-api/shared/Infector/Ghc/Switch.hs
 infector/plugin/ghc-api/shared/Infector/Ghc/CandidateDecision.hs
 infector/plugin/ghc-api/ghc-9.14/Infector/Ghc/Syntax.hs
-infector/src/Infector/Core/Scheduler.hs
-infector/src/Infector/Adapter/Cabal.hs
-infector/src/Infector/Adapter/Process/Posix.hs
+infector/src/Infector/Core/ParallelPhase.hs
+infector/src/Infector/Adapter/CampaignInterpreter.hs
+infector/src/Infector/Adapter/Supervisor.hs
 infector/fixtures/e2e/plain/
 ```
 
@@ -1009,10 +1022,10 @@ Fixture projects live under the `fixtures` directory of their package and never 
 The record [support one compiler release behind a compatibility library](adr/support-one-compiler-release-behind-a-compatibility-library.md) explains the single-series start, and the record on [shared compiler-facing modules](adr/share-compiler-facing-modules-across-ghc-series.md) refines it for a second series.
 The CLI [resolves the plugin library with the project compiler](adr/resolve-the-plugin-library-with-the-project-compiler.md) so the CLI and project can use different supported patch releases.
 
-### Planned operator extensions
+### Operators
 
 Each operator has a stable kebab-case id that names the property it changes.
-The proposed default selection covers seventeen operators.
+`productCatalog` of `Infector.Ghc.Catalog` holds the eleven operators that the product's plugin embeds.
 `arithmetic-operator` swaps `+` and `-`, and `integral-division` swaps `div` with `mod` and `quot` with `rem`.
 `comparison-boundary` swaps `<` with `<=` and `>` with `>=`, and `comparison-negation` swaps `<` with `>=`, `>` with `<=`, and `==` with `/=`.
 `boolean-connective` swaps `&&` and `||`, and `boolean-constant` swaps `True` and `False`.
@@ -1030,22 +1043,15 @@ The [condition negation decision](adr/negate-conditions-at-the-function-head.md)
 `extremum` swaps `min` with `max`, `minimum` with `maximum`, and `minBound` with `maxBound`.
 `fold-monoid` swaps `sum` with `product`, `and` with `or`, and `all` with `any`.
 `list-slice` swaps `take` with `drop` and `takeWhile` with `dropWhile`.
-`rounding-direction` swaps `floor` and `ceiling`, `enum-step` swaps `succ` and `pred`, and `parity` swaps `even` and `odd`.
-`tuple-projection` swaps `fst` and `snd` when both components have the same type.
-`integer-literal` turns `0` into `1`, `1` into `0`, and any other `n` into `n+1`.
-`negation-removal` turns `-x` into `x` through a rule of its own on the `NegApp` node, because the `negate` that it removes sits in a syntax operator and not in an occurrence node.
-`statement-deletion` deletes a non-final body statement only in a `do` block that GHC expands.
-It never applies to a `do` block under `ApplicativeDo` or to a comprehension, because both keep their statements without `>>`.
+`enumeration-constructor` swaps the two named constructors of a monomorphic enumeration in its defining module.
 
-Five operators run only on request, because they tend to produce equivalent mutants or change type inference in the patched source.
-The opt-in set consists of `comparison-direction`, `condition-constant`, `string-literal`, `call-bypass`, and `operand-selection`.
 An identifier swap applies at any occurrence of a catalog name, including sections and point-free uses.
-It requires the two identifiers' types to be alpha-equivalent, and the Core check of candidate validation has the final word.
-Static filters drop replacements that change nothing, such as mutating `x + 0`, negating the condition of an `if` with identical branches, or deleting `pure ()`.
+[Candidate validation](#candidate-validation) compares the Core types of the original and the replacement and has the final word.
 
 ## Build integration
 
-The CLI package `infector` drives cabal-install 3.16.
+The CLI package `infector` drives cabal-install 3.16 from release 3.16.1.0 and every release of cabal-install 3.18.
+The definition `servedToolchains` of `Infector.Core.Toolchain` lists those releases beside the GHC series 9.10, 9.12, and 9.14.
 Statements here about Cabal's behavior come from the cabal-install 3.16 source and documentation, except where a sentence names an experiment.
 Experiments 3 and 4 ran cabal-install 3.16.1.0 on a project of three local packages.
 One package used the Custom build type, and another had C sources, data files, and a dependency from the store.
@@ -1083,7 +1089,7 @@ The adapter starts each process, checks its exit status, and tests which candida
 The one cabal request comes from the run options, the project root, the session digest, and the path of the infector executable.
 The workspace supplies the build directory and session file.
 The bundled plugin supplies the package database and unit ID by default, and the executable serves as the test wrapper.
-The request passes no extra argument.
+The request passes `--project-dir=.` as its one extra argument.
 The capture directory is fresh, and only wrappers write there.
 A capture's name is 16 lowercase hexadecimal digits and `.json`.
 A failure marker's name is the same digits and `.failure`, or the fixed name `missing-suite-executable.failure`.
@@ -1158,11 +1164,9 @@ cabal test all \
   --ghc-option=-fplugin-trustworthy \
   --test-wrapper=<path to infector> \
   --test-show-details=direct \
-  <each --cabal-arg value>
+  --project-dir=.
 ```
 
-Each `--cabal-arg` value joins the same invocation.
-The values follow the arguments of infector in their own order.
 The pure function `cabalTestArguments` in `Infector.Core.CabalInvocation` builds that argument vector from the build directory, the plugin's package database and unit id, the session file, the test wrapper, and the extra arguments.
 Each path stays one element of the vector, because no shell reads it.
 Without `-fplugin-trustworthy`, every plugin call marks the module unsafe for Safe Haskell inference.
@@ -1317,7 +1321,6 @@ A library's `dist-dir` is a prefix of its suite's `dist-dir`, so the longest pre
 The search for the owning unit keeps absolute and relative paths apart, and a path is absolute exactly when it starts with `/`.
 A relative path is never below an absolute `dist-dir`, and an absolute path is never below a relative one, even when their components agree.
 A final or a doubled `/` doesn't matter, and of two `dist-dir`s with the same components, the unit that comes first in the plan wins.
-Windows spellings of a path are later work.
 
 Whole-package units from Custom or Hooks builds carry a `components` object instead of a `component-name`.
 The decoder accepts both shapes, including a `setup` entry in that object and a `bin-file` inside a suite's entry, and it normalizes `pkg-src.path`.
@@ -1857,6 +1860,7 @@ On macOS, a `#!/bin/sh` hop in front of cabal strips the `DYLD_*` variables, so 
 The array holds names only and never the value of an inherited variable.
 Each changed variable has exactly one change, so a name appears in at most one of the three members.
 Suites follow their ids, and the names in each object and in `cabal-removed` follow their ascending order.
+The native report writes a path of the file system as text, character by character.
 
 The `summary` object counts each status and records the campaign's exit status in `exit-code`.
 The `score` object records kills as its numerator and killed, surviving, and unreached mutants as its denominator.
@@ -1897,8 +1901,6 @@ The three inconclusive results map to `RuntimeError` with the reason in `statusR
 A `pending` mutant of an interrupted campaign maps to `Pending`, and `mise run test:report-schema` validates an interrupted report beside a completed one.
 Stryker counts its own `Timeout` as detected, so this mapping keeps the schema-side score equal to the native score.
 The record [export the Stryker report schema](adr/export-the-stryker-report-schema.md) explains the mapping.
-
-The proposed GitHub report would write escaped GitHub Actions annotations with a limit on their number.
 
 ## Command-line surface
 
@@ -1991,25 +1993,6 @@ Keep the switches and accept their traces in baselines, but exclude ignored IDs 
 When two or more directives apply, list distinct reasons in source order separated by ` | `.
 The CLI reports a directive with no shared match as stale before running suites.
 The test for staleness precedes selection by ID and changed lines.
-
-### Proposed command extensions
-
-```text
-infector run [SCOPE...] [--suite NAME]... [--operators LIST] [--since REF]
-             [--timeout-factor X] [--timeout-floor DUR]
-             [--report json=PATH|stryker=PATH|github]...
-             [--fresh] [--builddir DIR] [--cabal-arg ARG]...
-             [--plugin-package-db DIR --plugin-unit-id ID]
-infector list [SCOPE...] ...
-infector show ID [--patch]
-```
-
-A scope is a file, a directory, a module, or a package.
-`--suite` narrows the suites, `--operators` chooses the operators, and `--since` narrows the selection to changes since a version-control reference.
-
-`infector list` builds the instrumented tree and lists the mutants without running any test.
-`infector show` prints a mutant's diff, status, reaching suites, captured output, and reproduce command.
-The output that `--patch` adds to the default diff remains an open design point.
 
 ## Verification strategy
 
@@ -2145,6 +2128,11 @@ The decision removes every terminal escape sequence first, since GHC with forced
 GHC's placeholders `<no location info>` and `on the commandline` count as locations too, and a header may follow the text of another job on the same line when a space separates the two.
 Each finding names the file, the line when the diagnostic has one, and the flags.
 Cabal's progress, its own `Warning:` and `Error:` lines, a line of the linker, and the diagnostics of a C compiler have no such header, so the gate lets them pass.
+The gate checks GHC diagnostics and misses C compiler diagnostics for the sources under `infector/cbits`.
+It also misses a diagnostic header that the output of another job splits across lines.
+It misses a header whose file touches text with a colon and no space between, such as `details):src/A.hs:3:5: error:`.
+The text of an operating system command without a terminator hides a header the same way.
+A message of GHC without such a header doesn't count either, and those four are what the rule misses after the colours and the preprocessors.
 `workflow-syntax` refuses any actionlint finding in a workflow file, with actionlint's shellcheck and pyflakes integrations turned off.
 `workflow-security` runs zizmor in offline mode with its default audits and refuses every finding it reports.
 `guarded-ignores` holds `.hlint.yaml` to the closed list of ignores in the module `Infector.Policy.GuardedIgnores`.
@@ -2212,7 +2200,6 @@ It starts with the word `fixup`, `squash`, or `amend`, an exclamation mark, and 
 Only those prefixes count, so a subject that merely starts with the word Merge gets no exemption.
 Git's default subject of a revert gets none either, so a revert takes the type `revert`.
 The hook checks only new commits, and the history before it holds six subjects longer than 72 code points.
-A check of a range of commits in the hosted gate is later work.
 
 Each gate has rejected and accepted fixtures under `policy/fixtures`, and the policy suites run them through the same gate value that the developer command runs.
 A gate must refuse each rejected fixture with a diagnostic that names the offending file, and it must accept each accepted fixture.
@@ -2408,11 +2395,10 @@ A search path composed from an added segment and the inherited value thus reache
 The acceptance test runs the real cabal on a fixture, and the verifier's gate ran a campaign with the real cabal and plugin under `env -i`.
 The acceptance test also searches its campaign's outputs for a marker variable and a marker segment of the search path, with a positive control.
 
-### Planned product verification
+### Product verification
 
 The rest of this section describes the verification of the plugin and of the `infector` executable.
-The plugin supports `+` and `-`, strict and inclusive comparison boundaries, `&&` and `||`, and `take` and `drop`.
-Its fold replacements swap `all` with `any`, `and` with `or`, and `sum` with `product`.
+The plugin embeds the operators that the section [Operators](#operators) lists.
 The compile suite compares the active mutations with independently compiled source changes at `-O0` and `-O1`.
 The gates already cover the sources of the product packages.
 `mise run check` already runs the fast suite `infector-plugin-test`, which tests the `protocol` library.
@@ -2442,8 +2428,6 @@ A report forces every character of its line before it prints, so a rendered text
 An error call whose message throws gives its type alone.
 Its lines thus hold no source position, and two plain builds in workspaces with other unit ids and source paths print the same lines.
 The fast plugin suite tests `patchSpan`, which puts a replacement text at a span of a source with the column rule of `spanText`.
-Later work adds the product's other unit tests, property tests, and contract tests to the same command.
-Further end-to-end tests are to copy other unmodified fixture Cabal projects to temporary directories and run the real pipeline with the real `cabal` and GHC.
 
 The fast suite `infector-test` of the package `infector` tests the manifest reader, and the `test` task runs it beside the other fast suites.
 The fast plugin suite holds the tests of the three parsers in `protocol` that the reader needs.
@@ -2808,7 +2792,7 @@ The first plugin tests check that a mutant id depends deterministically on every
 The manifest tests cover a module without candidates.
 The switch tests cover a switch in a top-level constant, neutrality, activation, and optimization levels.
 They also cover inlining across modules and polymorphic functions with dictionaries.
-Later tests add preserved laziness and rejection of out-of-scope or shadowed spellings.
+The compile suite also covers preserved laziness and rejection of out-of-scope or shadowed spellings.
 The inlining tests compile at `-O1` or higher, because at `-O0` the interface carries no unfolding.
 The coverage tests compare the source positions and labels in each module's mix file and check which boxes the program reached.
 They compare inactive switches with an ordinary build of the original source at `-O0` and `-O1`.
@@ -2826,7 +2810,7 @@ It times ordinary and instrumented `ghc -O1 -c -fforce-recomp` builds of the sam
 Every instrumented build must report one addition-to-subtraction mutation on each expected line.
 The benchmark fails if the manifest lists rejected candidates or skipped regions.
 After warming both builds, the benchmark alternates which runs first across three measured pairs.
-The median ratio of instrumented to ordinary elapsed time must be at most three.
+The median ratio of instrumented to ordinary elapsed time must be at most three for this module.
 On macOS arm64 with GHC 9.14.1, the median fell from 3.44 to 2.86 when guards shared the IO runner and id decoder.
 For primitive `Int` and `Word` arithmetic with a constant, an optimized build can select a signed offset before evaluating the operand.
 GHC emits one arithmetic operation for both alternatives, as described in [Select machine offsets after GHC simplifies arithmetic](adr/select-machine-offsets-after-ghc-simplifies-arithmetic.md).
@@ -2840,6 +2824,11 @@ The three ratios with GHC 9.14.2 were 2.475, 2.447, and 2.508.
 The caller allocated 5,080 bytes at both iteration counts with GHC 9.14.2.
 Experiment 2 measured such a module at 2.2 times the plain compile time at `-O1` and 4.5 times at `-O0`, with an object file about four times as large.
 The design accepts the cost at `-O0` as known and records it.
+
+After the ratio and the allocation passed their limits, the same benchmark measures a second module, which turns on `CPP` and holds 200 functions of the same form.
+The plugin replays the preprocessor over that module for each candidate.
+The checks of the manifests apply to the second module too, but its ratio has no budget.
+The last line of the output gives both median ratios, each with its count of candidates.
 
 Proof search timings compare the extracted checker at `2538a7a` with the reachable decision checker on macOS arm64 using GHC 9.14.1 at `-O1`.
 Elapsed times include process startup.
@@ -2864,9 +2853,6 @@ That last fixture expects `not activated` and exit status 2.
 The plain fixture uses only the libraries supplied by its compiler and disables package repositories.
 The suites share the store and the plugin cache.
 As an acceptance demonstration, infector runs on a small published package without modifying it.
-
-The release gate adds the other supported GHC versions, end-to-end runs on Linux and macOS, and a self-mutation campaign.
-In that campaign, infector mutates its own code and runs its own test suite inside a container with a private PID namespace.
 
 ## Unverified assumptions and fallbacks
 
@@ -2893,10 +2879,10 @@ The container experiment covered an exported checkout under a UTF-8 locale.
 The full suites and Cabal cache steps later passed in the [first public Ubuntu workflow](https://github.com/34dipity/infector/actions/runs/47745673262).
 The suites that load the plugin passed there, but no check looked at how GHC loaded the shared libraries of the plugin's internal libraries.
 
-Only the swaps between `+` and `-` ran as head switches, the swap of `+` to `-` in experiment 2 and both swaps in the plugin's switch tests.
-The condition switch, `const id` at the head of a statement deletion or an operand selection, the rule for `NegApp`, and literal leaves remain unbuilt.
+The sweeps of the compile suite run a switch of every operator in `productCatalog`, the condition switch among them.
+The forms that `productCatalog` leaves out remain unbuilt: `const id` at the head of a statement deletion or an operand selection, the rule for `NegApp`, and literal leaves.
 Experiment 1 measured the shapes that they rewrite, but no experiment ran them.
-The plugin tests check each of these forms with Core Lint at `-O0` and `-O1`, the neutrality and fidelity tests, and the coverage comparison.
+The work that builds such a form checks it with Core Lint at `-O0` and `-O1`, the neutrality and fidelity tests, and the coverage comparison.
 An operator whose form fails those tests produces no candidate until a form passes.
 
 Experiment 5 compiled a splice and showed that its output reaches the plugin with the splice's own span, so the exclusion is necessary.
@@ -2927,32 +2913,4 @@ If `waitid` with `WNOWAIT` doesn't behave as expected on macOS, the contract tes
 The product's future dependencies must support GHC 9.10.1, 9.12.1, and 9.14.1, and the work that introduces each dependency checks that support with `cabal build --dry-run`.
 A dependency without support gives way to an alternative with the same role.
 
-## Later work
-
-The plan includes the following work, which has no detailed design yet.
-Optional adapters for tasty and hspec would select individual test cases through each framework's existing command-line arguments, using per-test-case reach records.
-A suite without an adapter keeps suite-level runs.
-Reuse of journaled runs across source changes would key each record by the hash of its mutable file instead of the whole `sources` input.
-Support for stack projects, process supervision on Windows through job objects, and a static black-and-white HTML report follow.
-The library is POSIX-only today: the interpreter depends on `unix`, gives a suite `/dev/null` as its standard input, and reads random bytes from `/dev/urandom`.
-Windows support replaces those three with the platform's own means.
-The plugin could decode a source file with bytes that aren't UTF-8 in its comments line by line instead of failing the whole module.
-The native report writes a path of the file system as text character by character, and a path that isn't valid Unicode needs its own encoding.
 The plugin inside GHC still reads paths in GHC's locale, so a project path beyond ASCII under a locale that isn't UTF-8 stays unverified.
-On a platform whose variable names ignore case, such as Windows, a name that cabal spells differently would look added, and the Windows work decides how the capture compares names.
-Publication on Hackage waits for a separate decision after the release gate passes.
-Deadlines, the precedence of inconclusive results, and the exclusive confirmation of a timeout stay with the engine's unit as well.
-The composed and removed channels with the real cabal stay with the zero-configuration unit, since that cabal changed no search path and removed nothing in the verifier's gate.
-Cabal's spelling of a suite in a package below the project root, or in a project of more than one package, stays with that unit too.
-The second container run of commit `14f55dc` ran the contract suite and the acceptance test on `linux/amd64` under emulation and a UTF-8 locale, and both passed.
-Testing on native Linux under a non-UTF-8 locale remains part of the platform work.
-A check of the dependency closure in cabal's plan would close what `ghc-free-components` leaves open, a dependency on `ghc` through another package.
-The `warnings` gate checks GHC diagnostics and misses C compiler diagnostics for the sources under `infector/cbits`.
-It also misses a diagnostic header that the output of another job splits across lines, which a later change of the decision may close.
-It misses a header whose file touches text with a colon and no space between, such as `details):src/A.hs:3:5: error:` or the text of an operating system command without a terminator.
-Reading the location from the right end of the word would close that case.
-A message of GHC without such a header doesn't count either, and those four are what the rule misses after the colours and the preprocessors.
-
-The first campaign's unit leaves one limit of the process to the supervisor's unit, without tests.
-A process that starts with one of its three standard descriptors closed isn't handled yet, so a file that infector opens could receive that number.
-The supervisor's unit opens the null device at each closed standard descriptor at the start.

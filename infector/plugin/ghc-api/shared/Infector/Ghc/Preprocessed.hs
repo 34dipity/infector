@@ -169,10 +169,14 @@ confirmsReplacement (Preprocessed phases rows positions) env flags file source s
 confirmsReplacement Original _ _ _ _ _ _ _ = pure True
 confirmsReplacement Unmapped _ _ _ _ _ _ _ = pure False
 
+-- | The suffix of an edited copy, which GHC deletes, while it keeps a temporary file with the suffix of a Haskell source.
+editedCopy :: String
+editedCopy = "edited"
+
 preprocessEdit :: Preprocessing -> HscEnv -> DynFlags -> MarkerFile -> Text -> IO Bytes.ByteString
 preprocessEdit phases env flags name edited = case phases of
     CppOnly -> do
-        input <- temporary "hs"
+        input <- temporary editedCopy
         Bytes.writeFile input (encodeUtf8 ("#line 1 " <> quotedName name <> "\n" <> edited))
         let includes = includePaths flags
             directory = takeDirectory (Text.unpack (sourceName name))
@@ -185,7 +189,7 @@ preprocessEdit phases env flags name edited = case phases of
     temporary = newTempName logger temps (tmpDir flags) TFL_CurrentModule
 
     unlit = do
-        input <- temporary "lhs"
+        input <- temporary editedCopy
         output <- temporary "lpp"
         Bytes.writeFile input (encodeUtf8 edited)
         -- GHC passes the escaped source name to unlit without its enclosing quotes.

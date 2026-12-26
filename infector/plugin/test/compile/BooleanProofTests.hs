@@ -4,6 +4,7 @@ module BooleanProofTests (booleanProofTests) where
 
 import BooleanTermModel (Calculation (Compare, Quantity), Number (Literal, Minus, Plus, Slot), Path (Branch, Changed, Kept, Ordered, Tested), Predicate (Both, Complement, OneOf, Relate), Relation (AtLeast, AtMost, Equal, Greater, Less), Term (And, Input, Not, Or), agree, agreeOn, boundariesApart, calculated, destination, genCalculationPair, genNumberPair, genPair, genPathPair, integerNotation, literalBound, literalsOf, notation, otherDirection, pathNotation, quantity, scalarNotation, tokens)
 import Control.Monad (forM, when)
+import Data.ByteString.Char8 qualified as Char8
 import Data.Foldable (for_, traverse_)
 import Data.List (isSuffixOf)
 import Data.Map.Strict qualified as Map
@@ -17,6 +18,8 @@ import GHC.Hs (GhcTc, HsExpr (HsIf, HsVar, XExpr), LHsExpr, XXExprGhcTc (ConLike
 import GHC.Parser.Annotation (HasAnnotation, noAnnSrcSpan)
 import GHC.Types.SrcLoc (GenLocated (L), generatedSrcSpan, mkGeneralSrcSpan)
 import GHC.Types.Var (varName)
+import Harness.LibDir (compilerProcess, scriptProcess)
+import Harness.Observation (Observation (Finished, PassedDeadline), observeRuns, probeDeadline)
 import Harness.Workspace (Workspace (workspaceRoot), withWorkspace)
 import Hedgehog (Property, cover, forAll, property, withTests, (===))
 import Hedgehog.Gen qualified as Gen
@@ -28,10 +31,9 @@ import System.Directory (copyFile, createDirectoryIfMissing, doesFileExist, getP
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
-import System.Process (CreateProcess (cwd, env), callProcess, proc, readCreateProcessWithExitCode, readProcessWithExitCode)
-import System.Timeout (timeout)
+import System.Process (CreateProcess (cwd, env), readCreateProcess, readCreateProcessWithExitCode)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, assertEqual, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
 
 {- | The tests of the Boolean proofs.
@@ -40,7 +42,7 @@ The test of the proof check reads the repository's proof sources, which a copy o
 booleanProofTests :: IO TestTree
 booleanProofTests = do
     audited <- doesFileExist (proofSources </> "Check.hs")
-    pure (testGroup "Boolean proofs" (jointTest : referenceTest : [auditTest | audited] <> (testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : numericDecisions <> map directTest ["-O0", "-O1"])))
+    pure (testGroup "Boolean proofs" (jointTest : referenceTest : [auditTest | audited] <> (testProperty "certifies two Boolean terms exactly when the reference evaluator equates them" kernelDecision : numericDecisions <> directTests)))
 
 -- | The tests of the checker on the numeric notations: for each notation its examples, then its property.
 numericDecisions :: [TestTree]
@@ -197,7 +199,7 @@ The check accepts the shipped sources.
 It refuses a copy whose extraction file audits one theorem twice in place of another, leaves one theorem out, or audits one theorem twice.
 -}
 auditTest :: TestTree
-auditTest = testCase "refuses proof sources that swap, drop, or repeat an audited theorem" . withWorkspace $ \workspace -> do
+auditTest = testCase "refuses, under the compiler that built the suite, proof sources that swap, drop, or repeat an audited theorem" . withWorkspace $ \workspace -> do
     let root = workspaceRoot workspace
         tools = root </> "tools"
         extraction = root </> "proof" </> "Extract.v"
@@ -212,7 +214,8 @@ auditTest = testCase "refuses proof sources that swap, drop, or repeat an audite
     environment <- getEnvironment
     let path = tools <> ":" <> fromMaybe "" (lookup "PATH" environment)
         check = do
-            (code, _, _) <- readCreateProcessWithExitCode (proc "runghc" [script, "--write"]){cwd = Just root, env = Just (("PATH", path) : filter ((/= "PATH") . fst) environment)} ""
+            started <- scriptProcess script ["--write"]
+            (code, _, _) <- readCreateProcessWithExitCode started{cwd = Just root, env = Just (("PATH", path) : filter ((/= "PATH") . fst) environment)} ""
             pure code
     shipped <- TextIO.readFile extraction
     let auditing commands = Text.replace "Print Assumptions equivalent_sound.\n" commands shipped
@@ -279,26 +282,36 @@ jointTest = testCase "specializes two switches with one identity simultaneously"
     located :: (HasAnnotation l) => a -> GenLocated l a
     located = L (noAnnSrcSpan generatedSrcSpan)
 
-directTest :: String -> TestTree
-directTest level = testCase ("observes direct source edits at " <> level) . withWorkspace $ \workspace -> do
+directTests :: [TestTree]
+directTests =
+    [ testCase "observes direct source edits under the compiler that built the suite at -O0" (directEdits "-O0")
+    , testCase "observes direct source edits under the compiler that built the suite at -O1" (directEdits "-O1")
+    ]
+
+{- | Builds the fixture's program, the same program after every source edit, and the same program with one negated comparison, all without the plugin.
+The probes of the three programs run at the same time, so the probes that loop take one deadline together.
+-}
+directEdits :: String -> Assertion
+directEdits level = withWorkspace $ \workspace -> do
     source <- TextIO.readFile ("fixtures" </> "switch" </> "boolean-proof" </> "Main.hs")
     let edited = Text.replace "a < b" "a <= b" . Text.replace "a + a < b" "a + a <= b" . Text.replace "a + 1 < a" "a < a - 1" . Text.replace "not (a > 0)" "a <= 0" . Text.replace "x < 1" "x <= 1" . Text.replace "code > 0x10FFFF" "code <= 0x10FFFF" . Text.replace "p && p" "p || p" . Text.replace "False && (p" "False || (p" . Text.replace "p && q" "q && p" . Text.replace "n + 0" "n - 0" . Text.replace "n + n < 1" "n + n <= 1" . Text.replace "n + 1 else n" "n - 1 else n"
         probes :: [[String]]
         probes = [["repeat", value] | value <- ["true", "false", "io", "error", "loop"]] <> [["mask", "io"], ["mask", "loop"], ["io", "error"]] <> [["offset", value] | value <- ["huge", "io", "error", "loop"]] <> [["boundary", value] | value <- ["huge", "negative", "zero"]] <> [["hidden", value] | value <- ["true", "false", "io", "loop"]]
         guardedProbes :: [[String]]
         guardedProbes = [["guard-min"], ["guard-order"], ["case-word"], ["case-equal"], ["character"], ["equal-char"], ["parity", "huge", "negative"], ["parity", "negative", "huge"], ["parity", "io", "zero"], ["parity", "zero", "error"], ["parity", "io", "error"], ["parity", "error", "io"], ["parity", "loop", "zero"], ["wrap"], ["nan"], ["shadow"], ["escape"]]
-        observe :: String -> Text.Text -> [[String]] -> IO [Maybe String]
-        observe label program inputs = do
+        inputs = probes <> guardedProbes
+        build :: String -> Text.Text -> IO FilePath
+        build label program = do
             let root = workspaceRoot workspace
                 exe = root </> label
                 path = root </> "Main.hs"
             TextIO.writeFile path program
-            callProcess "ghc" ["-v0", level, "-fforce-recomp", "-outputdir", root, "-o", exe, path]
-            forM inputs $ \args -> do
-                result <- timeout 1000000 (readProcessWithExitCode exe args "")
-                case result of
-                    Nothing -> pure Nothing
-                    Just (code, out, err) -> assertEqual err ExitSuccess code >> pure (Just out)
+            compiler <- compilerProcess ["-v0", level, "-fforce-recomp", "-outputdir", root, "-o", exe, path]
+            exe <$ readCreateProcess compiler ""
+        printed :: Observation -> IO (Maybe String)
+        printed observation = case observation of
+            PassedDeadline -> pure Nothing
+            Finished code out err -> assertEqual (Char8.unpack err) ExitSuccess code >> pure (Just (Char8.unpack out))
         io, call :: Maybe String
         io = Just "IO user error (first payload)\n"
         call = Just "ErrorCall second payload\n"
@@ -308,7 +321,11 @@ directTest level = testCase ("observes direct source edits at " <> level) . with
         yes = Just "True\n"
         no = Just "False\n"
         guarded = [no, yes, yes, no, yes, no, no, yes, io, call, io, call, Nothing]
-    observe "original" source (probes <> guardedProbes) >>= (@?= shared <> [no, no, io] <> integerAndBranch <> guarded <> [yes, yes, no, no])
-    observe "edited" (edited source) (probes <> guardedProbes) >>= (@?= shared <> [io, Nothing, call] <> integerAndBranch <> guarded <> [no, no, yes, yes])
-    let negated = Text.replace "code > 0x10FFFF" "not (code > 0x10FFFF)" source
-    observe "negated" negated [["escape"]] >>= (@?= [yes])
+    before <- build "original" source
+    after <- build "edited" (edited source)
+    negated <- build "negated" (Text.replace "code > 0x10FFFF" "not (code > 0x10FFFF)" source)
+    observations <- observeRuns probeDeadline ([(exe, input) | exe <- [before, after], input <- inputs] <> [(negated, ["escape"])]) []
+    (ofBefore, (ofAfter, ofNegated)) <- fmap (splitAt (length inputs)) . splitAt (length inputs) <$> traverse printed observations
+    ofBefore @?= shared <> [no, no, io] <> integerAndBranch <> guarded <> [yes, yes, no, no]
+    ofAfter @?= shared <> [io, Nothing, call] <> integerAndBranch <> guarded <> [no, no, yes, yes]
+    ofNegated @?= [yes]

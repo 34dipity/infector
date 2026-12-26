@@ -277,10 +277,10 @@ run = 'cabal run infector-policy:exe:check-distribution -- -p "/Hackage/ || /ins
 
 [tasks."test:links"]
 description = "Check file, web and fragment links in the project documentation"
-run = "lychee --include-fragments --no-progress README.md 'docs/**/*.md'"
+run = "lychee --include-fragments --no-progress README.md CONTRIBUTING.md 'docs/**/*.md'"
 
 [tasks."bench:compile"]
-description = "Check optimized compile time for 5,000 mutation sites"
+description = "Check the optimized compile time ratio of 5,000 mutation sites against its budget, measure 200 sites under CPP without a budget, and print both ratios on the last line"
 run = [
   "cabal build -fmaintainer-tools infector-plugin:lib:infector-plugin infector:exe:compile-budget",
   'cabal exec -fmaintainer-tools -- "$(cabal list-bin -fmaintainer-tools infector:exe:compile-budget)"',

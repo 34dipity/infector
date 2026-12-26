@@ -9,14 +9,16 @@ import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as Text
 
--- | A group of built-in mutations that share an operator identifier.
+-- | Every operator of the catalog, in catalog order: a group of built-in mutations that share an operator identifier.
 type OperatorFamily :: Type
-data OperatorFamily = Arithmetic | ComparisonBoundary | ComparisonNegation | BooleanConnective | FoldMonoid | ListSlice | IntegralDivision | BooleanConstant | Extremum
-    deriving stock (Bounded, Enum)
+data OperatorFamily = ConditionNegation | EnumerationConstructor | Arithmetic | ComparisonBoundary | ComparisonNegation | BooleanConnective | FoldMonoid | ListSlice | IntegralDivision | BooleanConstant | Extremum
+    deriving stock (Bounded, Enum, Eq)
 
 -- | The operator identifier that manifests and reports use for the family.
 familyName :: OperatorFamily -> Text
 familyName family = case family of
+    ConditionNegation -> "condition-negation"
+    EnumerationConstructor -> "enumeration-constructor"
     Arithmetic -> "arithmetic-operator"
     ComparisonBoundary -> "comparison-boundary"
     ComparisonNegation -> "comparison-negation"
@@ -50,9 +52,13 @@ data OperatorSwap = OperatorSwap
     -- ^ A GHCi expression that pairs the original result with the replacement result.
     }
 
--- | Both directions of every replacement in the family.
+{- | Both directions of every replacement between Prelude bindings in the family.
+A family that takes its replacements from the inspected module has none.
+-}
 familySwaps :: OperatorFamily -> [OperatorSwap]
 familySwaps family = case family of
+    ConditionNegation -> []
+    EnumerationConstructor -> []
     Arithmetic -> swaps NumMethod ("plus", "+") ("minus", "-") (infixAt "(2 :: Int)" "1")
     ComparisonBoundary ->
         swaps OrdMethod ("less", "<") ("less-equal", "<=") boundary
