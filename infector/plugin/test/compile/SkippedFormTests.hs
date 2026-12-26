@@ -2,7 +2,7 @@
 
 {- | Written forms that the traversal enters below a negation or a pragma, and notations that it lists as skipped regions.
 The fixtures import the @template-haskell@ package, which a session exposes on request alone.
-The last cases pin the one declaration that decides the treatment of each shape, and each of its decisions.
+The last cases pin the one module that decides about each shape, and each of its decisions.
 Those that read the sources of the library @ghc-api@ find them in the package directory, where cabal runs the suite.
 -}
 module SkippedFormTests (skippedFormTests) where
@@ -16,8 +16,15 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text (Text)
 import Harness.Session (Harness, Optimisation (O0, O1), PluginUse (WithPlugin), compileWithPackages)
 import Harness.Workspace (withWorkspace)
-import Infector.Ghc.ExpressionForm (treatment)
-import Infector.Protocol.Manifest (SkipReason, SkippedRegion (SkippedRegion), parseSkipReason, renderSkipReason)
+import Infector.Ghc.ExpressionForm (
+    ChildlessShape (ApplicativeStatement, ArrowProcedure, Hole, Literal, MultiWayIfWithoutAlternatives, OverloadedLiteral, ParallelStatementWithoutBlocks, RecordSelector, RecursiveStatement, TypedSplice, UntypedQuote),
+    EnclosingShape (BinaryTick, Negation, Pragma, StaticPointer, Tick, TypedQuote, UnboxedSum),
+    Omission (PassOver, Skip),
+    Treatment (Enter, Omit),
+    omission,
+    treatment,
+ )
+import Infector.Protocol.Manifest (SkipReason (ArrowNotation, StaticForm, TemplateQuote), SkippedRegion (SkippedRegion), parseSkipReason, renderSkipReason)
 import Outcomes (assertCompiled)
 import PluginSessions (filesBelow, interfaceOf, manifestSuffix)
 import SwitchBuilds (activeEnvironment, instrumentedRequest, moduleManifestSkipping, plainRequest, printing, programSession, runProgram, siteId)
@@ -71,17 +78,20 @@ skippedFormTests harness =
             expected <- moduleManifestSkipping workspace session notations "Notations" "Notations.hs" [] [] regions
             written <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Notations"
             written @?= expected
-        , testCase "declares the treatment of the shapes in one module below ghc-api" $ do
-            declaring <- filterM declaresTreatment =<< filesBelow "ghc-api"
-            declaring @?= ["ghc-api/shared/Infector/Ghc/ExpressionForm.hs"]
+        , testCase "declares the decisions about both kinds of shape in one module below ghc-api" $ do
+            files <- filesBelow "ghc-api"
+            declaring <- traverse (\signature -> filterM (declares signature) files) ["omission ::", "treatment ::"]
+            declaring @?= replicate 2 ["ghc-api/shared/Infector/Ghc/ExpressionForm.hs"]
+        , testCase "decides for each shape without a child whether the traversal passes over it or skips it" $
+            [(shape, omission shape) | shape <- [minBound .. maxBound]] @?= shapeOmissions
         , testCase "decides for each shape around an expression whether the traversal enters it, passes over it, or skips it" $
-            [(show shape, show (treatment shape)) | shape <- [minBound .. maxBound]] @?= shapeTreatments
+            [(shape, treatment shape) | shape <- [minBound .. maxBound]] @?= shapeTreatments
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.14" (namesNoTreatment "ghc-9.14")
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.12" (namesNoTreatment "ghc-9.12")
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.10" (namesNoTreatment "ghc-9.10")
         ]
 
-{- | The reading of a series names neither a treatment nor a reason of a skip, so a change of a treatment edits 'treatment' alone.
+{- | The reading of a series names neither a treatment nor a reason of a skip, so a change of a decision edits 'omission' or 'treatment' alone.
 A word of the module is a run of letters, digits, and underscores.
 -}
 namesNoTreatment :: FilePath -> Assertion
@@ -90,28 +100,45 @@ namesNoTreatment series = do
     let written = Char8.words (Char8.map (\character -> if isAlphaNum character || character == '_' then character else ' ') source)
     filter (`elem` written) treatmentNames @?= []
 
--- | The names that state a treatment: the declaration, both types, and each of their constructors.
+-- | The names that state a treatment: both declarations, their result types, the reason of a skip, and each constructor of the three types.
 treatmentNames :: [ByteString.ByteString]
 treatmentNames =
     map Char8.pack $
-        ["treatment", "Treatment", "Enter", "PassOver", "Skip", "SkipReason"]
+        ["omission", "treatment", "Omission", "Treatment", "SkipReason"]
+            <> map (takeWhile (/= ' ')) (map show [Enter, Omit PassOver] <> map show [PassOver, Skip minBound])
             <> map show [minBound .. maxBound :: SkipReason]
 
--- | Each shape with the treatment that the shared declaration gives it, both by the names of their constructors, in the order of the shapes.
-shapeTreatments :: [(String, String)]
-shapeTreatments =
-    [ ("Tick", "Omit PassOver")
-    , ("BinaryTick", "Omit PassOver")
-    , ("UnboxedSum", "Omit PassOver")
-    , ("Negation", "Enter")
-    , ("Pragma", "Enter")
-    , ("TypedQuote", "Omit (Skip TemplateQuote)")
-    , ("StaticPointer", "Omit (Skip StaticForm)")
+-- | Each shape without a child with the omission that the shared declaration gives it, in the order of the shapes.
+shapeOmissions :: [(ChildlessShape, Omission)]
+shapeOmissions =
+    [ (OverloadedLiteral, PassOver)
+    , (Literal, PassOver)
+    , (Hole, PassOver)
+    , (RecordSelector, PassOver)
+    , (TypedSplice, PassOver)
+    , (MultiWayIfWithoutAlternatives, PassOver)
+    , (UntypedQuote, Skip TemplateQuote)
+    , (ArrowProcedure, Skip ArrowNotation)
+    , (RecursiveStatement, PassOver)
+    , (ApplicativeStatement, PassOver)
+    , (ParallelStatementWithoutBlocks, PassOver)
     ]
 
--- | Whether the file holds the signature of a top-level @treatment@.
-declaresTreatment :: FilePath -> IO Bool
-declaresTreatment path = any ("treatment ::" `ByteString.isPrefixOf`) . Char8.lines <$> ByteString.readFile path
+-- | Each shape around an expression with the treatment that the shared declaration gives it, in the order of the shapes.
+shapeTreatments :: [(EnclosingShape, Treatment)]
+shapeTreatments =
+    [ (Tick, Omit PassOver)
+    , (BinaryTick, Omit PassOver)
+    , (UnboxedSum, Omit PassOver)
+    , (Negation, Enter)
+    , (Pragma, Enter)
+    , (TypedQuote, Omit (Skip TemplateQuote))
+    , (StaticPointer, Omit (Skip StaticForm))
+    ]
+
+-- | Whether a line of the file starts with this start of a top-level signature.
+declares :: ByteString.ByteString -> FilePath -> IO Bool
+declares signature path = any (signature `ByteString.isPrefixOf`) . Char8.lines <$> ByteString.readFile path
 
 -- | Each plus sign below a negation or a pragma has a mutant, whose activation changes the line of that plus sign alone.
 switchesEnclosed :: Harness -> Optimisation -> Assertion
