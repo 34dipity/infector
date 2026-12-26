@@ -26,7 +26,7 @@ import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), CompilerSettings (CompilerSettings), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, changedRanges, compilerSettings, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, renderPluginLibraryFailure, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), CompilerSettings (CompilerSettings), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, candidateLibraries, captureEntries, changedRanges, compilerSettings, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, renderPluginLibraryFailure, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
@@ -140,6 +140,16 @@ pipelineTests =
                         , "cannot read the registration for unit infector-plugin-0-inplace"
                         , "no shared library for registered unit infector-plugin-0-inplace"
                         ]
+            , testCase "names the shared libraries of the registered unit for darwin and for linux" $
+                [candidatesOn system "infector-plugin-0-inplace" "\"/work/plugin db\" /opt/lib" | system <- ["darwin", "linux"]]
+                    @?= [ Right [directory <> "/lib" <> library <> "-ghc9.14.2" <> extension | directory <- ["/work/plugin db", "/opt/lib"], library <- ["HSinfector-plugin", "HSextra"]]
+                        | extension <- [".dylib", ".so"]
+                        ]
+            , testCase "adds no second slash to a directory of the registration, and names no library without a directory" $
+                map (candidatesOn "linux" "infector-plugin-0-inplace") ["/work/db/", ""] @?= [Right ["/work/db/libHSinfector-plugin-ghc9.14.2.so", "/work/db/libHSextra-ghc9.14.2.so"], Right []]
+            , testCase "refuses the registration of another unit, an empty directory, and a text that is no registration" $
+                [candidatesOn "linux" "infector-plugin-1-inplace" "/work/db", candidatesOn "linux" "infector-plugin-0-inplace" "\"\"", candidateLibraries (OperatingSystem "linux") (CompilerSettings "/toolchain/lib" "9.14.2") (UnitId "infector-plugin-0-inplace") "ghc-pkg: no unit\n"]
+                    @?= replicate 3 (Left (UnreadableRegistration (UnitId "infector-plugin-0-inplace")))
             ]
         , testGroup
             "failure markers"
@@ -316,6 +326,11 @@ pipelineTests =
   where
     orFail :: Maybe a -> IO a
     orFail = maybe (assertFailure "expected an absolute path") pure
+
+    candidatesOn :: String -> String -> String -> Either PluginLibraryFailure [FilePath]
+    candidatesOn system unit directories =
+        candidateLibraries (OperatingSystem system) (CompilerSettings "/toolchain/lib" "9.14.2") (UnitId "infector-plugin-0-inplace") . unlines $
+            ["name: infector-plugin", "version: 0", "id: " <> unit, "key: " <> unit, "dynamic-library-dirs: " <> directories, "hs-libraries: HSinfector-plugin HSextra"]
 
     writtenRange :: Gen (Int, Maybe Int)
     writtenRange = (,) <$> Gen.int (Range.linear 0 100000) <*> Gen.frequency [(1, pure Nothing), (1, pure (Just 0)), (2, Just <$> Gen.int (Range.linear 1 200))]

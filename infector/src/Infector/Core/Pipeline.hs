@@ -48,6 +48,7 @@ module Infector.Core.Pipeline (
     compilerSettings,
     OperatingSystem (..),
     candidateLibraries,
+    reportedCompiler,
 ) where
 
 import Control.Monad (guard)
@@ -59,7 +60,7 @@ import Data.Char (isDigit)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (isRight)
 import Data.Kind (Type)
-import Data.List (isPrefixOf, sort)
+import Data.List (isPrefixOf, isSuffixOf, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes)
@@ -68,8 +69,10 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
+import Distribution.InstalledPackageInfo (hsLibraries, installedUnitId, libraryDynDirs, parseInstalledPackageInfo)
 import Distribution.Parsec (simpleParsec)
 import Distribution.Pretty (prettyShow)
+import Distribution.Types.UnitId (unUnitId)
 import Distribution.Types.Version (Version)
 import Infector.Core.BuildPlan (BuildPlan, LocalTestSuite, UnitId (UnitId), decodeBuildPlan, localTestSuites)
 import Infector.Core.CabalInvocation (
@@ -115,7 +118,7 @@ import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Report (summaryLine)
 import Infector.Core.Result (MutantStatus (Pending), Summary, summaryCount, summaryScore)
 import Infector.Core.Toolchain (Toolchain (toolchainCompiler), servedToolchains, servesToolchain)
-import Infector.Core.Workspace (buildDirectory, projectPath, reportPath, sessionFilePath)
+import Infector.Core.Workspace (buildDirectory, pathIn, projectPath, reportPath, sessionFilePath)
 import Infector.Protocol.Digest (Digest, parseDigest)
 import Infector.Protocol.Manifest (Manifest, MutantRecord)
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath)
@@ -518,6 +521,27 @@ type OperatingSystem :: Type
 newtype OperatingSystem = OperatingSystem String
     deriving stock (Eq, Show)
 
--- | Stands in for the reader of the registration that @ghc-pkg describe@ prints, and refuses every output.
+{- | The files that may hold the shared library of this unit, from the registration that @ghc-pkg describe@ prints.
+Each directory of the registration gives one file for each of its libraries, both in the order of the registration.
+A file's name holds the library and the compiler's version, and it ends in @.dylib@ on @darwin@ and in @.so@ on every other operating system.
+An output that Cabal can't read as a registration and the registration of another unit fail with @UnreadableRegistration@.
+A registration without a directory or without a library gives no file.
+-}
 candidateLibraries :: OperatingSystem -> CompilerSettings -> UnitId -> String -> Either PluginLibraryFailure [FilePath]
-candidateLibraries _ _ unit _ = Left (UnreadableRegistration unit)
+candidateLibraries (OperatingSystem system) settings unit@(UnitId registered) description = case parseInstalledPackageInfo (encodeUtf8 (Text.pack description)) of
+    Right (_, info)
+        | unUnitId (installedUnitId info) == Text.unpack registered ->
+            Right [directory `holding` ("lib" <> library <> suffix) | directory <- libraryDynDirs info, library <- hsLibraries info]
+    _ -> Left (UnreadableRegistration unit)
+  where
+    suffix :: String
+    suffix = "-ghc" <> Text.unpack (settingsVersion settings) <> (if system == "darwin" then ".dylib" else ".so")
+
+    holding :: FilePath -> FilePath -> FilePath
+    holding directory file
+        | "/" `isSuffixOf` directory = directory <> file
+        | otherwise = pathIn directory file
+
+-- | Stands in for the reader of the answer of @cabal path@, and refuses every answer.
+reportedCompiler :: String -> Either String ProjectCompiler
+reportedCompiler _ = Left "unread answer of cabal path"
