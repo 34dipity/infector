@@ -34,7 +34,7 @@ import Data.Text qualified as Text
 import Infector.Core.BuildPlan (UnitId)
 import Infector.Core.CaptureProtocol (RunId)
 import Infector.Core.CommandLine (PluginLocation)
-import Infector.Core.Duration (Microseconds (microsecondsCount), Nanoseconds (Nanoseconds))
+import Infector.Core.Duration (Microseconds, Nanoseconds (Nanoseconds))
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.Interruption (Waited)
 import Infector.Core.ProcessEnding (ProcessEnding)
@@ -89,14 +89,14 @@ data SuiteOutputPaths = SuiteOutputPaths
     , suiteStandardError :: FilePath
     }
 
-{- | One outstanding suite run with a deadline in microseconds and the two output paths.
+{- | One outstanding suite run with its deadline and its output files.
 The continuation receives the monotonic clock readings in nanoseconds around the run and the result that 'RunWithDeadline' would give.
 The trace directory identifies the run until the interpreter answers it.
 -}
 type ScheduledRun :: Type -> Type
 
 type role ScheduledRun representational
-data ScheduledRun next = ScheduledRun Int SuiteRun FilePath FilePath (Integer -> Integer -> Waited (Maybe DeadlineRunEnding) -> next)
+data ScheduledRun next = ScheduledRun Microseconds SuiteRun SuiteOutputPaths (Integer -> Integer -> Waited (Maybe DeadlineRunEnding) -> next)
     deriving stock (Functor)
 
 {- | One request of a program, with what it needs and the continuation that takes its answer.
@@ -257,7 +257,7 @@ data Step next
     | -- | Let Cabal register a cached local library again if its package database points to another build.
       RefreshCabalRegistration FilePath Text UnitId FilePath next
     | {- | Run a suite with exactly the run's executable, arguments, working directory, and environment, and with a standard input at its end from the start.
-      The interpreter creates or truncates the two files, and the suite's standard output goes to the first and its standard error to the second.
+      The interpreter creates or truncates the two output files.
       The answer is the process's ending, or nothing when the suite didn't start, which the program decides on.
       Every failure before the process exists means that the suite didn't start.
       That covers a missing or non-executable executable, a missing working directory, and an output file that the interpreter can't create.
@@ -266,17 +266,17 @@ data Step next
       When an exception interrupts the wait for the process, the interpreter kills the group and reaps the process and passes the exception on, so no zombie remains.
       The process gets its three standard streams and no other descriptor of infector.
       -}
-      RunSuite SuiteRun FilePath FilePath (Waited (Maybe ProcessEnding) -> next)
+      RunSuite SuiteRun SuiteOutputPaths (Waited (Maybe ProcessEnding) -> next)
     | -- | The commit that Git resolves this reference to in the project at this root.
       ResolveGitCommit FilePath String (Waited (Maybe GitCommit) -> next)
     | -- | Inclusive working tree line intervals for each source compared with the resolved commit.
       ReadChangedLines FilePath GitCommit [SourcePath] (Waited (Map SourcePath [(Int, Int)]) -> next)
     | MonotonicNanoseconds (Nanoseconds -> next)
-    | {- | Start a suite in a process group, and bound its runtime in microseconds and its two output files together by @outputLimitBytes@.
+    | {- | Start a suite in a process group, and bound its runtime by the deadline and its two output files together by @outputLimitBytes@.
       The deadline, the cap, and an interruption each end the group.
       The answer names the interrupting signal that ended the suite's process, if one did, as 'deadlineRunEnding' takes it from the process's ending.
       -}
-      RunWithDeadline Int SuiteRun FilePath FilePath (Waited (Maybe DeadlineRunEnding) -> next)
+      RunWithDeadline Microseconds SuiteRun SuiteOutputPaths (Waited (Maybe DeadlineRunEnding) -> next)
     | {- | Start the new runs and deliver one completion through its continuation.
       The request lists each outstanding run once, including those left over from the preceding request.
       The program may update their continuations between completions.
@@ -292,15 +292,15 @@ data Step next
 
 -- | The 'RunSuite' of a run with these output files.
 suiteRunStep :: SuiteRun -> SuiteOutputPaths -> (Waited (Maybe ProcessEnding) -> next) -> Step next
-suiteRunStep run outputs = RunSuite run (suiteStandardOutput outputs) (suiteStandardError outputs)
+suiteRunStep = RunSuite
 
 -- | The 'RunWithDeadline' of a run with this deadline and these output files.
 deadlineRunStep :: Microseconds -> SuiteRun -> SuiteOutputPaths -> (Waited (Maybe DeadlineRunEnding) -> next) -> Step next
-deadlineRunStep deadline run outputs = RunWithDeadline (microsecondsCount deadline) run (suiteStandardOutput outputs) (suiteStandardError outputs)
+deadlineRunStep = RunWithDeadline
 
 -- | The 'ScheduledRun' of a run with this deadline and these output files.
 scheduledSuiteRun :: Microseconds -> SuiteRun -> SuiteOutputPaths -> (Nanoseconds -> Nanoseconds -> Waited (Maybe DeadlineRunEnding) -> next) -> ScheduledRun next
-scheduledSuiteRun deadline run outputs continue = ScheduledRun (microsecondsCount deadline) run (suiteStandardOutput outputs) (suiteStandardError outputs) (\start end -> continue (Nanoseconds start) (Nanoseconds end))
+scheduledSuiteRun deadline run outputs continue = ScheduledRun deadline run outputs (\start end -> continue (Nanoseconds start) (Nanoseconds end))
 
 -- | The program that performs one request and finishes with its answer.
 request :: Step a -> Program a
@@ -349,9 +349,9 @@ abortLine step = case step of
     ResolveGitCommit _ reference _ -> line ("can't resolve Git revision " <> inert reference)
     ReadChangedLines _ (GitCommit commit) _ _ -> line ("can't read Git changes since " <> inert commit)
     MonotonicNanoseconds _ -> line "can't read the monotonic clock"
-    RunWithDeadline _ run _ _ _ -> line ("can't run the suite " <> inert (runExecutable run))
+    RunWithDeadline _ run _ _ -> line ("can't run the suite " <> inert (runExecutable run))
     AwaitRun _ -> line "can't run suites concurrently"
-    RunSuite run _ _ _ -> line ("can't run the suite " <> inert (runExecutable run))
+    RunSuite run _ _ -> line ("can't run the suite " <> inert (runExecutable run))
     WriteProgress _ _ -> line "can't write to standard error"
   where
     line :: Text -> Text

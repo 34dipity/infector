@@ -24,8 +24,9 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Text.Read (decimal)
+import Data.Typeable (Typeable, typeOf)
 import Infector.Adapter.CampaignInterpreter (perform)
-import Infector.Core.CampaignProgram (Step (AwaitRun), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), deadlineRunStep, scheduledSuiteRun, suiteRunStep)
+import Infector.Core.CampaignProgram (ScheduledRun (ScheduledRun), Step (AwaitRun, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), deadlineRunStep, scheduledSuiteRun, suiteRunStep)
 import Infector.Core.Duration (Microseconds (Microseconds))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
@@ -54,6 +55,9 @@ interpreterRunTests =
         [ testCase "runs with exactly the run's arguments, working directory, and environment" exactRun
         , testCase "gives the suite a standard input at its end from the start" standardInputAtEnd
         , testCase "truncates both output files and keeps a mebibyte of each stream whole" completeOutputs
+        , testCase "takes the output files of a suite run as one value, and its deadline in microseconds" $
+            [fieldsOf (RunSuite @()), fieldsOf (RunWithDeadline @()), fieldsOf (ScheduledRun @())]
+                @?= ["SuiteRun -> SuiteOutputPaths", "Microseconds -> SuiteRun -> SuiteOutputPaths", "Microseconds -> SuiteRun -> SuiteOutputPaths"]
         , testCase "gives each output stream of a suite with a deadline and of a concurrent suite the file of its name" namedOutputs
         , testCase "answers the status of a suite that exited with 0 and with 3, and the signal of a suite that killed itself" endings
         , testCase "answers that a suite didn't start for each failure before the process exists, and no process ran" notStarted
@@ -237,6 +241,10 @@ outputsIn directory = SuiteOutputPaths{suiteStandardOutput = directory </> "stdo
 -- | An hour, which no wait of the suite reaches, since each ends after 'patience'.
 unreachedDeadline :: Microseconds
 unreachedDeadline = Microseconds (30 * patience)
+
+-- | The types of a request's fields before its continuation.
+fieldsOf :: (Typeable request) => request -> Text
+fieldsOf = fst . Text.breakOn " -> (" . Text.pack . show . typeOf
 
 -- | A suite with a deadline and the one run of a concurrent request, each with output files in a directory of its own.
 namedOutputs :: Assertion
