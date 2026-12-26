@@ -16,31 +16,8 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text (Text)
 import Harness.Session (Harness, Optimisation (O0, O1), PluginUse (WithPlugin), compileWithPackages)
 import Harness.Workspace (withWorkspace)
-import Infector.Ghc.ExpressionForm (
-    Shape (
-        ApplicativeStatement,
-        ArrowProcedure,
-        BinaryTick,
-        Hole,
-        Literal,
-        MultiWayIfWithoutAlternatives,
-        Negation,
-        OverloadedLiteral,
-        ParallelStatementWithoutBlocks,
-        Pragma,
-        RecordSelector,
-        RecursiveStatement,
-        StaticPointer,
-        Tick,
-        TypedQuote,
-        TypedSplice,
-        UnboxedSum,
-        UntypedQuote
-    ),
-    Treatment (Enter, PassOver, Skip),
-    treatment,
- )
-import Infector.Protocol.Manifest (SkipReason (ArrowNotation, StaticForm, TemplateQuote), SkippedRegion (SkippedRegion), parseSkipReason, renderSkipReason)
+import Infector.Ghc.ExpressionForm (treatment)
+import Infector.Protocol.Manifest (SkipReason, SkippedRegion (SkippedRegion), parseSkipReason, renderSkipReason)
 import Outcomes (assertCompiled)
 import PluginSessions (filesBelow, interfaceOf, manifestSuffix)
 import SwitchBuilds (activeEnvironment, instrumentedRequest, moduleManifestSkipping, plainRequest, printing, programSession, runProgram, siteId)
@@ -98,7 +75,7 @@ skippedFormTests harness =
             declaring <- filterM declaresTreatment =<< filesBelow "ghc-api"
             declaring @?= ["ghc-api/shared/Infector/Ghc/ExpressionForm.hs"]
         , testCase "decides for each shape whether the traversal enters it, passes over it, or skips it" $
-            [(shape, treatment shape) | shape <- [minBound .. maxBound]] @?= shapeTreatments
+            [(show shape, show (treatment shape)) | shape <- [minBound .. maxBound]] @?= shapeTreatments
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.14" (namesNoTreatment "ghc-9.14")
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.12" (namesNoTreatment "ghc-9.12")
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.10" (namesNoTreatment "ghc-9.10")
@@ -117,31 +94,30 @@ namesNoTreatment series = do
 treatmentNames :: [ByteString.ByteString]
 treatmentNames =
     map Char8.pack $
-        ["treatment", "Treatment", "SkipReason"]
-            <> map (takeWhile (/= ' ') . show) [Enter, PassOver, Skip minBound]
+        ["treatment", "Treatment", "Enter", "PassOver", "Skip", "SkipReason"]
             <> map show [minBound .. maxBound :: SkipReason]
 
--- | Each shape with the treatment that the shared declaration gives it, in the order of the shapes.
-shapeTreatments :: [(Shape, Treatment)]
+-- | Each shape with the treatment that the shared declaration gives it, both by the names of their constructors, in the order of the shapes.
+shapeTreatments :: [(String, String)]
 shapeTreatments =
-    [ (OverloadedLiteral, PassOver)
-    , (Literal, PassOver)
-    , (Hole, PassOver)
-    , (RecordSelector, PassOver)
-    , (TypedSplice, PassOver)
-    , (Tick, PassOver)
-    , (BinaryTick, PassOver)
-    , (UnboxedSum, PassOver)
-    , (MultiWayIfWithoutAlternatives, PassOver)
-    , (Negation, Enter)
-    , (Pragma, Enter)
-    , (TypedQuote, Skip TemplateQuote)
-    , (UntypedQuote, Skip TemplateQuote)
-    , (ArrowProcedure, Skip ArrowNotation)
-    , (StaticPointer, Skip StaticForm)
-    , (RecursiveStatement, PassOver)
-    , (ApplicativeStatement, PassOver)
-    , (ParallelStatementWithoutBlocks, PassOver)
+    [ ("OverloadedLiteral", "PassOver")
+    , ("Literal", "PassOver")
+    , ("Hole", "PassOver")
+    , ("RecordSelector", "PassOver")
+    , ("TypedSplice", "PassOver")
+    , ("Tick", "PassOver")
+    , ("BinaryTick", "PassOver")
+    , ("UnboxedSum", "PassOver")
+    , ("MultiWayIfWithoutAlternatives", "PassOver")
+    , ("Negation", "Enter")
+    , ("Pragma", "Enter")
+    , ("TypedQuote", "Skip TemplateQuote")
+    , ("UntypedQuote", "Skip TemplateQuote")
+    , ("ArrowProcedure", "Skip ArrowNotation")
+    , ("StaticPointer", "Skip StaticForm")
+    , ("RecursiveStatement", "PassOver")
+    , ("ApplicativeStatement", "PassOver")
+    , ("ParallelStatementWithoutBlocks", "PassOver")
     ]
 
 -- | Whether the file holds the signature of a top-level @treatment@.
