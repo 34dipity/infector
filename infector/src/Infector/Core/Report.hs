@@ -41,6 +41,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CommandLine (DeadlinePolicy, RunOptions (RunOptions, optionMutant), defaultDeadlinePolicy, replayCommandUnder)
+import Infector.Core.Duration (Microseconds, Nanoseconds (nanosecondsCount), inNanoseconds)
 import Infector.Core.EnvironmentChange (
     VariableChange (ComposedOf, Removed, SetTo),
     compositionJson,
@@ -182,14 +183,14 @@ data CampaignProgress
       CheckingMutants
     | -- | The two baseline passes of this many suites start.
       RunningBaselines Int
-    | -- | The suite with this id, the longer of its two baselines in nanoseconds, and the deadline in microseconds of its runs with an active mutant.
-      BaselineMeasured Text Integer Int
+    | -- | The suite with this id, the longer of its two baselines, and the deadline of its runs with an active mutant.
+      BaselineMeasured Text Nanoseconds Microseconds
     | -- | The selected mutants that the campaign measures, those that no suite reached, and those proved equivalent.
       MutantsSelected Int Int Int
-    | {- | The measured mutant at this position of this many, its status, its file and span, its id, and the nanoseconds of its runs.
+    | {- | The measured mutant at this position of this many, its status, its file and span, its id, and the time of its runs.
       The time covers this process's runs alone, from before the first of them to the mutant's decision.
       -}
-      MutantMeasured Int Int MutantStatus SourcePath SourceSpan MutantId Integer
+      MutantMeasured Int Int MutantStatus SourcePath SourceSpan MutantId Nanoseconds
     | -- | The journal at this path, which the campaign couldn't read, so the campaign takes none of its records.
       JournalUnreadable FilePath
     | -- | The inputs in which the campaign differs from the journal's newest record, in the order of the inputs.
@@ -223,7 +224,7 @@ progressLine progress =
         ProvisioningPlugin -> "building the bundled plugin, or reusing its cached build"
         CheckingMutants -> "checking the build's mutants"
         RunningBaselines suites -> "running " <> counted suites "suite" <> " twice without a mutation"
-        BaselineMeasured suite elapsed deadline -> "baseline " <> inert suite <> " " <> seconds elapsed <> ", deadline " <> seconds (1000 * toInteger deadline)
+        BaselineMeasured suite elapsed deadline -> "baseline " <> inert suite <> " " <> seconds elapsed <> ", deadline " <> seconds (inNanoseconds deadline)
         MutantsSelected measured unreached equivalent -> selection measured unreached equivalent 0
         MutantsSelectedWithIgnored measured unreached equivalent ignored -> selection measured unreached equivalent ignored
         MutantMeasured position total status path site mutant elapsed ->
@@ -259,10 +260,10 @@ progressLine progress =
     inert :: Text -> Text
     inert = inertText EscapeLineFeeds . Text.unpack
 
-    seconds :: Integer -> Text
-    seconds nanoseconds = Text.pack (show (tenths `div` 10) <> "." <> show (tenths `mod` 10) <> " s")
+    seconds :: Nanoseconds -> Text
+    seconds time = Text.pack (show (tenths `div` 10) <> "." <> show (tenths `mod` 10) <> " s")
       where
-        tenths = (max 0 nanoseconds + 50000000) `div` 100000000
+        tenths = (max 0 (nanosecondsCount time) + 50000000) `div` 100000000
 
 diagnosticLabel :: MutantStatus -> Maybe Text
 diagnosticLabel status = case status of

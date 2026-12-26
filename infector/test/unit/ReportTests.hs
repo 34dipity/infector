@@ -18,7 +18,9 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
+import Data.Typeable (typeOf)
 import Infector.Core.CommandLine (RunOptions (RunOptions))
+import Infector.Core.Duration (Microseconds, Nanoseconds)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedSegment, InheritedValue), VariableChange (Removed, SetTo))
 import Infector.Core.ExitStatus (ExitStatus (Interrupted))
 import Infector.Core.Interruption (InterruptingSignal (Interrupt))
@@ -295,13 +297,16 @@ progressTests =
                     , "infector: 10 mutants selected: 2 to measure, 1 not-reached, 4 ignored, 3 equivalent"
                     , "infector: 2 mutants selected: 1 to measure, 1 ignored"
                     ]
+        , testCase "takes the times of a baseline and a mutant and a suite's deadline in the types of their units" $
+            (show (typeOf BaselineMeasured), show (typeOf MutantMeasured))
+                @?= ("Text -> Nanoseconds -> Microseconds -> CampaignProgress", "Int -> Int -> MutantStatus -> SourcePath -> SourceSpan -> MutantId -> Nanoseconds -> CampaignProgress")
         , testCase "rounds nanoseconds half up to tenths of a second and renders a negative time as zero" $ do
             path <- valid (parseSourcePath "src/Layout.hs")
             site <- valid (sourceSpan 1 1 1 2)
             identifier <- valid (parseMutantId "0123456789abcdef")
-            let seconds :: Integer -> Text
+            let seconds :: Nanoseconds -> Text
                 seconds elapsed = Text.unwords (drop 5 (Text.words (progressLine (MutantMeasured 1 1 Survived path site identifier elapsed))))
-                deadline :: Int -> Text
+                deadline :: Microseconds -> Text
                 deadline microseconds = Text.unwords (drop 6 (Text.words (progressLine (BaselineMeasured "layout:test:layout-test" 0 microseconds))))
             map seconds [0, 49999999, 50000000, 149999999, 150000000, 999999999, 1000000000, 15049999999, 15050000000, -1, -100000000]
                 @?= ["0.0 s", "0.0 s", "0.1 s", "0.1 s", "0.2 s", "1.0 s", "1.0 s", "15.0 s", "15.1 s", "0.0 s", "0.0 s"]

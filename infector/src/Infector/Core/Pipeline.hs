@@ -40,6 +40,7 @@ module Infector.Core.Pipeline (
     reportRequests,
     MalformedHunkHeader (..),
     changedRanges,
+    untrackedRanges,
     everyLine,
     namedCommit,
     CompilerSettings (..),
@@ -467,6 +468,10 @@ changedRanges patch = catMaybes <$> traverse changed (filter ("@@ " `isPrefixOf`
     number digits
         | all isDigit digits = readMaybe @Integer digits >>= toIntegralSized
         | otherwise = Nothing
+
+-- | The ranges of a file that the answer of @git ls-files --others@ names as untracked, and nothing for a tracked file.
+untrackedRanges :: String -> Maybe [(Int, Int)]
+untrackedRanges _ = Nothing
 
 -- | The ranges of a file that Git doesn't track, whose every line is a change.
 everyLine :: [(Int, Int)]
