@@ -30,8 +30,10 @@ The catalog supplies the defining module and namespace of both names.
 -}
 type Catalog :: Type
 data Catalog = Catalog
-    { catalogOperator :: Text
-    -- ^ The operator's id, such as @arithmetic-operator@.
+    { catalogFamily :: OperatorFamily
+    -- ^ The operator that decides which candidates the plugin looks for beside those of the variants.
+    , catalogOperator :: Text
+    -- ^ The operator's id in a manifest, such as @arithmetic-operator@.
     , catalogVariants :: [CatalogVariant]
     }
 
@@ -80,7 +82,7 @@ productCatalog declarations = map entry [minBound .. maxBound]
     constructorName constructor = CatalogName (nameModule (dataConName constructor)) (getOccName constructor)
 
 catalogFor :: OperatorFamily -> Catalog
-catalogFor family = Catalog (familyName family) (map variant (familySwaps family))
+catalogFor family = Catalog family (familyName family) (map variant (familySwaps family))
   where
     variant entry =
         let name = bindingName (swapBinding entry)

@@ -105,7 +105,7 @@ import Infector.Ghc.CandidateDecision (
     instrumentation,
     rejectedSwitch,
  )
-import Infector.Ghc.Catalog (Catalog (catalogOperator, catalogVariants), CatalogName (catalogModule, catalogOccurrence), CatalogVariant (variantId, variantOriginal, variantReplacement))
+import Infector.Ghc.Catalog (Catalog (catalogFamily, catalogOperator, catalogVariants), CatalogName (catalogModule, catalogOccurrence), CatalogVariant (variantId, variantOriginal, variantReplacement))
 import Infector.Ghc.ExpressionForm (TypedForm (Application, Variable, Wrapped))
 import Infector.Ghc.IgnoreDirectives (ignoreDirectives)
 import Infector.Ghc.MethodDeclarations (methodDeclarations)
@@ -148,7 +148,7 @@ import Infector.Protocol.Manifest (
     withProofInputs,
  )
 import Infector.Protocol.MutantIdentity (MutantId, MutantKey (MutantKey, keyOperator, keyOriginal, keyReplacement, keySpan, keyVariant), OperatorId, SourceSpan, SpanRejection, mutantIdOf, parseOperatorId, renderOperatorId, sourceSpan, spanEndColumn, spanEndLine, spanStartColumn, spanStartLine)
-import Infector.Protocol.OperatorCatalog (usesComparisonOperand)
+import Infector.Protocol.OperatorCatalog (OperatorFamily (ConditionNegation), usesComparisonOperand)
 import Infector.Protocol.Session (AbsolutePath, parseAbsolutePath, renderAbsolutePath, requireModuleOption)
 import Infector.Protocol.SourceText (SourceText, spanContext, spanText)
 import Language.Haskell.Syntax.Module.Name (mkModuleName, moduleNameString)
@@ -322,7 +322,7 @@ inspect catalog target summary env = do
     let context = initSDocContext (ms_hspp_opts summary) (mkUserStyle names AllTheWay)
         methods = foldMap (methodDeclarations context) (tcg_rn_decls env)
         patterns = foldMap renamedPatternBindings (tcg_rn_decls env)
-    condition <- if any ((== "condition-negation") . catalogOperator) catalog then Just <$> conditionNames env else pure Nothing
+    condition <- traverse (conditionNames env) (find ((== ConditionNegation) . catalogFamily) catalog)
     runs <- spliceRuns env
     let operands = maybe (const Nothing) booleanOperands (tcg_rn_decls env)
         canProve = proofEnvironment (ms_hspp_opts summary) compiler env
@@ -454,12 +454,12 @@ resolvedVariant env operator variant = do
 type ConditionNames :: Type
 data ConditionNames = ConditionNames OperatorId Id Id [Text.Text]
 
-conditionNames :: TcGblEnv -> TcM ConditionNames
-conditionNames env = do
+conditionNames :: TcGblEnv -> Catalog -> TcM ConditionNames
+conditionNames env catalog = do
     name <- lookupOrig gHC_CLASSES (mkVarOcc "not")
     negation <- tcLookupId name
     identity <- tcLookupId =<< lookupOrig gHC_INTERNAL_BASE (mkVarOcc "id")
-    operator <- orAbsorb (first InvalidOperator (parseOperatorId "condition-negation"))
+    operator <- orAbsorb (first InvalidOperator (parseOperatorId (catalogOperator catalog)))
     let aliases = [qualifier | Just entry <- [lookupGRE_Name (tcg_rdr_env env) name], Qual qualifier _ <- greRdrNames entry]
         available qualifier = case scopedEntities env name qualifier of
             [entity] -> entityIsReplacement entity

@@ -106,7 +106,7 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import GHC.Builtin.Names (gHC_INTERNAL_NUM, gHC_INTERNAL_REAL)
 import GHC.Types.Name.Occurrence (mkVarOcc)
-import Infector.Ghc.Catalog (Catalog (Catalog, catalogOperator, catalogVariants), CatalogName (catalogOccurrence), CatalogVariant (CatalogVariant, variantId, variantOriginal, variantReplacement), arithmeticCatalog, variable)
+import Infector.Ghc.Catalog (Catalog (catalogOperator, catalogVariants), CatalogName (catalogOccurrence), CatalogVariant (CatalogVariant, variantId, variantOriginal, variantReplacement), arithmeticCatalog, variable)
 import Infector.Protocol.Manifest (
     MutantRecord (MutantRecord, mutantBoundaryOperand, mutantDeclarationPath, mutantOccurrences, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan, mutantVariant),
     RejectedCandidate (RejectedCandidate, candidateDetail, candidateOperator, candidateOriginal, candidateReason, candidateReplacement, candidateSpan, candidateVariant),
@@ -1410,7 +1410,7 @@ conversionCatalog = replacingPlus "plus-to-conversion" (variable gHC_INTERNAL_RE
 -- | Two valid replacements and an ill-typed replacement for the same plus sign.
 timesCatalog :: Catalog
 timesCatalog =
-    Catalog
+    arithmeticCatalog
         { catalogOperator = "renamed-operator"
         , catalogVariants =
             [ CatalogVariant "plus-to-times" (variable gHC_INTERNAL_NUM "+") (variable gHC_INTERNAL_NUM "*")
