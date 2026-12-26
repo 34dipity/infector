@@ -31,7 +31,7 @@ import SwitchPrograms (Program (Program))
 import System.Exit (ExitCode)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
 
 booleanRegionTests :: Harness -> TestTree
@@ -132,10 +132,7 @@ booleanRegionTests harness =
                     , "main = mapM_ observe [function a b | function <- [decide, matched, chosen, repeated, mixed, kept], a <- [False, True], b <- [False, True]]"
                     , "  where observe result = try (evaluate result) >>= putStrLn . either (\\(PatternMatchFail _) -> \"none\") show"
                     ]
-                write workspace = Program (workspaceRoot workspace) ["Main.hs"] [] <$ writeFile (workspaceRoot workspace </> "Main.hs") (unlines source)
-            (manifest, runs, _) <- certifiedRuns harness O1 write
-            nub runs @?= [printing (concat [["True", "True", "True", "False"], ["True", "True", "True", "False"], ["none", "none", "True", "False"], ["True", "False", "True", "True"], ["True", "True", "True", "False"], ["False", "False", "True", "True"]])]
-            sort (nub (map (canonical . Text.unpack . snd) (proofMembers "original" manifest))) @?= ["%?&/0[A]/0[A]Pt?/1[A]Pfu", "?00?t0f"]
+            certifiesExactly harness (writtenLines source) ["%?&/0[0]/0[0]Pt?/1[0]Pfu", "?00?t0f"] (concat [["True", "True", "True", "False"], ["True", "True", "True", "False"], ["none", "none", "True", "False"], ["True", "False", "True", "True"], ["True", "True", "True", "False"], ["False", "False", "True", "True"]])
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
@@ -186,6 +183,20 @@ certifiedRuns harness optimisation write = withWorkspace $ \workspace -> do
     runs <- traverse run (nub (map fst (proofMembers "original" manifest)))
     paired <- traverse (\(mutant, peer) -> (,) <$> run mutant <*> run peer) (proofMembers "peer" manifest)
     pure (manifest, runs, paired)
+
+{- | Builds the program that the action writes with the plugin, and compares its certified mutants with both lists.
+The first list holds the original term of each proof input, up to the names of the slots.
+The second holds the lines of the original program, which the run of each certified mutant must print.
+-}
+certifiesExactly :: Harness -> (Workspace -> IO Program) -> [String] -> [String] -> Assertion
+certifiesExactly harness write terms printed = do
+    (manifest, runs, paired) <- certifiedRuns harness O1 write
+    (sort (nub (map (canonical . Text.unpack . snd) (proofMembers "original" manifest))), nub runs) @?= (sort (map canonical terms), [printing printed])
+    for_ paired (uncurry (@?=))
+
+-- | Writes these lines into the workspace as the one module of a program.
+writtenLines :: [String] -> Workspace -> IO Program
+writtenLines source workspace = Program (workspaceRoot workspace) ["Main.hs"] [] <$ writeFile (workspaceRoot workspace </> "Main.hs") (unlines source)
 
 -- | What a run of a program gives: its exit code, its output, and its errors.
 type Run :: Type
