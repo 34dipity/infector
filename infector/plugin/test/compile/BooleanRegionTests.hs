@@ -169,6 +169,15 @@ booleanRegionTests harness =
                         <> concat [[name <> " :: " <> kind <> " -> Integer", name <> " a | (a <= " <> show value <> ") = (1 + 1) | (a < " <> show value <> ") = (2 + 1) | otherwise = (3 + 1)"] | (name, kind, value) <- literals]
                         <> ["main :: IO ()", "main = mapM_ print [" <> intercalate ", " ["map (" <> name <> " . fromInteger) [-2 .. 1]" | (name, _, _) <- literals] <> "]"]
             certifiesExactly harness (writtenLines source) ["%?l0[-1]u?<0[-1]u?tuPf", "%?l0[18446744073709551615]u?<0[18446744073709551615]u?tuPf"] ["[2,2,4,4]", "[2,2,2,4]", "[2,2,2,2]", "[4,4,2,4]"]
+        , testCase "proves no mutant below a negation over Int or Word" $ do
+            let kinds :: [(String, String)]
+                kinds = [("Integer", "<"), ("Int", "<="), ("Word", "<=")]
+                source :: [String]
+                source =
+                    ["module Main (main) where"]
+                        <> concat [["negated" <> kind <> " :: " <> kind <> " -> " <> kind <> " -> Integer", "negated" <> kind <> " a b | (a " <> relation <> " b) = (1 + 1) | ((-b) < (-a)) = (2 + 1) | otherwise = (3 + 1)"] | (kind, relation) <- kinds]
+                        <> ["main :: IO ()", "main = mapM_ print [" <> intercalate ", " ["[negated" <> kind <> " (fromInteger a) (fromInteger b) | (a, b) <- pairs]" | (kind, _) <- kinds] <> "]", "  where pairs = [(0, 1), (1, 0), (1, 1), (1, -9223372036854775808)]"]
+            certifiesExactly harness (writtenLines source) ["%?<01u?<-[0]1-[0]0u?tuPf"] ["[2,4,4,4]", "[2,4,2,3]", "[2,3,2,2]"]
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
