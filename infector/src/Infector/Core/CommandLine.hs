@@ -315,6 +315,7 @@ replayCommand = replayCommandUnder (RunSettings MeasureIndividually ReuseJournal
 {- | Replay one reported mutant with the campaign's local package and plugin, in the campaign's suites and under its deadlines.
 The suites and both timeout options change a mutant's verdict, so the command repeats each of these options that the command line gave.
 The suites come in ascending order, and a timeout option keeps its spelling, with the factor before the floor.
+A value that steers a terminal goes through a shell variable that the option's position names, since @--suite@ repeats.
 -}
 replayCommandUnder :: RunSettings -> RunOptions -> MutantId -> Text
 replayCommandUnder settings options identifier = case catMaybes bindings of
@@ -324,14 +325,15 @@ replayCommandUnder settings options identifier = case catMaybes bindings of
          in "sh -c " <> shellWord (Text.unpack script) <> " infector"
   where
     command = Text.unwords (["infector", "run"] <> arguments)
-    (bindings, arguments) = unzip (map flag flags)
+    (bindings, arguments) = unzip (zipWith flag [1 ..] flags)
     flags = package <> suites <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options) <> timeouts
     suites = [(Suite, Text.unpack name) | name <- Set.toAscList (runSuites settings)]
     DeadlinePolicy (_, factor) (_, floorSeconds) = runDeadlinePolicy settings
     timeouts = [(option, spelling) | (option, Just spelling) <- [(TimeoutFactor, factor), (TimeoutFloor, floorSeconds)]]
     package = [(MutatePackage, Text.unpack name) | name <- maybeToList (optionMutatePackage options)]
     plugin (PluginLocation database (UnitId unit)) = [(PluginPackageDb, database), (PluginUnitId, Text.unpack unit)]
-    flag (option, value)
+    flag :: Int -> (RunOption, String) -> (Maybe Text, Text)
+    flag position (option, value)
         -- A final dot protects trailing line feeds from shell command substitution.
         | any steersTerminal value =
             ( Just (variable <> "=$(printf '" <> foldMap octalCharacter value <> ".')")
@@ -340,7 +342,7 @@ replayCommandUnder settings options identifier = case catMaybes bindings of
         | otherwise = (Nothing, name <> " " <> shellWord value)
       where
         name = Text.pack (optionName option)
-        variable = "infector_" <> Text.replace "-" "_" (Text.drop 2 name)
+        variable = "infector_" <> Text.pack (show position)
 
 -- | POSIX printf escapes for UTF-8, including the original byte for a GHC surrogate escape.
 octalCharacter :: Char -> Text
