@@ -81,6 +81,7 @@ import Infector.Core.CampaignProgram (
         WriteProgress
     ),
     SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput),
+    capturedBytes,
     request,
  )
 import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFailure, decodeCaptureFile)
@@ -115,9 +116,9 @@ import Infector.Core.Pipeline (
     usableManifest,
     writtenFile,
  )
-import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportUnder)
+import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), CampaignProgress (BaselineBeyondOutputLimit, BaselineMeasured, CheckingInterference, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, RunsAlone, StaleDirective, SuitesChanged), ReportAnnotations (ReportAnnotations), SuiteExecution (SuiteExecution), SuiteExecutions, encodeReportWithAnnotations, encodeStrykerWithAnnotations, progressLine, terminalReportUnder)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotReached, Pending, Survived), RunEnding (Passed), RunObservation (runEnding), observationStatus, summarize)
-import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineUnder, mutantRun, observeRunEnding, runEndingOf)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteSetup (setupArguments, setupChanges, setupExecutable, setupWorkingDirectory), baselineRun, deadlineUnder, mutantRun, observeRunEnding, outputLimitBytes, runEndingOf)
 import Infector.Core.Workspace (
     BaselineOutputPaths (baselineOutputStandardError, baselineOutputStandardOutput),
     CampaignInput (CompilerInput, EnvironmentInput, ManifestsInput, PluginInput, SourcesInput, ToolInput, UnitsInput),
@@ -182,6 +183,7 @@ It asks for the canonical path of each suite's @bin-file@ in the plan's order an
 It reads the manifests from the active local units' build outputs and checks them against the mutable files' hashes.
 If any selected mutant needs measurement, two baseline runs per suite establish reach and measure the time allowed for active mutations.
 The program then digests the shared inputs and each suite's executable, and takes the journal's records that match them and that the suite's deadline holds.
+It names each suite whose larger baseline output passes the output cap before the first mutant's run, and it goes on.
 The mutant phase then asks for each run without a taken record, which gets a trace directory made just before it.
 The run's observation comes from its ending and that directory's entries, and the program appends the run's record to the journal before the next step.
 When two mutants can run together under @--jobs@, their suites first run together without a mutation.
@@ -457,13 +459,13 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
         Proof.SkipSuites ids -> pure (BaselineNotRun, ids, Map.empty, pure (Measurement Map.empty Map.empty Map.empty Nothing))
         Proof.RunBaselines ids firstMutant rest -> do
             progress [RunningBaselines (Map.size numbered)]
-            (firstDurations, firstReach) <- measure run
-            (secondDurations, secondReach) <- measure (pathIn run "repeat")
+            (firstBaselines, firstReach) <- measure run
+            (secondBaselines, secondReach) <- measure (pathIn run "repeat")
             -- Each digest comes before the next read, so the campaign holds the bytes of one executable at a time.
             tool <- digestOf <$!> readBytes executable
             executables <- traverse (digestOfFile . setupExecutable) setups
-            let longest = Map.unionWith max firstDurations secondDurations
-                deadlines = fmap (deadlineUnder (runDeadlinePolicy settings)) longest
+            let largest = Map.unionWith (\(time, written) (time', written') -> (max time time', max written written')) firstBaselines secondBaselines
+                deadlines = fmap (deadlineUnder (runDeadlinePolicy settings) . fst) largest
                 scheduled = Map.intersectionWith (,) numbered deadlines
                 measured = Set.fromDistinctAscList (firstMutant : rest)
                 reaching = fmap (Map.intersection scheduled) (Map.restrictKeys (Map.unionWith Map.union firstReach secondReach) measured)
@@ -502,7 +504,10 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
                 measuredCount = Map.size (sitesMeasured reaching)
                 journaling = Journaling root (runIdOf salt) inputs executables (journalReused reuse) (Map.keysSet decidedByJournal)
             progress
-                ( [BaselineMeasured suite elapsed deadline | (suite, (elapsed, deadline)) <- Map.toAscList (Map.intersectionWith (,) longest deadlines)]
+                ( concat
+                    [ BaselineMeasured suite elapsed deadline : [BaselineBeyondOutputLimit suite written | written > outputLimitBytes]
+                    | (suite, ((elapsed, written), deadline)) <- Map.toAscList (Map.intersectionWith (,) largest deadlines)
+                    ]
                     <> [ if Set.null ignoredIds
                             then MutantsSelected measuredCount (Map.size (Map.filter Map.null reaching)) (length ids)
                             else MutantsSelectedWithIgnored measuredCount (Map.size (Map.filter Map.null reaching)) (length ids) (Set.size ignoredIds)
@@ -856,9 +861,9 @@ unattestedInterfaceSources compiler verified paths = do
     source UnknownInterface = Nothing
 
 {- | The baseline run of the suite with this id, number, and setup, in a trace directory made just before the run.
-The elapsed time includes the lifetime of the suite process.
+Beside it come the elapsed time, which includes the lifetime of the suite process, and the bytes of the run's two output files together.
 -}
-baseline :: FilePath -> Text -> (Int, SuiteSetup) -> Campaign (BaselineRun, Nanoseconds)
+baseline :: FilePath -> Text -> (Int, SuiteSetup) -> Campaign (BaselineRun, (Nanoseconds, Integer))
 baseline run suite (number, setup) = do
     let trace :: FilePath
         trace = baselineTraceDirectory run number
@@ -870,7 +875,8 @@ baseline run suite (number, setup) = do
     decided (requireBaselineSuccess suite ending output)
     end <- ask (MonotonicNanoseconds id)
     traced <- ask (DirectoryEntries trace id)
-    pure (BaselineRun ending traced output, end - start)
+    written <- Campaign (Right <$> capturedBytes (baselineOutputs output))
+    pure (BaselineRun ending traced output, (end - start, written))
 
 -- | The output files of a suite's baseline.
 baselineOutputs :: BaselineOutputPaths -> SuiteOutputPaths

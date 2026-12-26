@@ -16,12 +16,14 @@ module Infector.Core.CampaignProgram (
     ScheduledRun (..),
     Step (..),
     request,
+    capturedBytes,
     temporaryPath,
     abortLine,
 ) where
 
 import Control.Monad (ap)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as ByteString
 import Data.Kind (Type)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
@@ -290,6 +292,10 @@ data Step next
 -- | The program that performs one request and finishes with its answer.
 request :: Step a -> Program a
 request step = Perform (fmap Finish step)
+
+-- | The bytes of a run's two output files together, where a file that the run removed counts none.
+capturedBytes :: SuiteOutputPaths -> Program Integer
+capturedBytes outputs = sum <$> traverse (\path -> maybe 0 (toInteger . ByteString.length) <$> request (ReadFileBytes path id)) [suiteStandardOutput outputs, suiteStandardError outputs]
 
 -- | The temporary file of a @WriteFileAtomically@ or a @WriteFileDurably@ of the file at this path: a full stop, the file's name, and @.tmp@, in the file's directory.
 temporaryPath :: FilePath -> FilePath

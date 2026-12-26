@@ -233,6 +233,7 @@ campaignScenarioTests =
             , testCase "writes a mutant's line after its last run in two suites and before the next mutant's first run" twoSuiteProgress
             , testCase "writes only the line after cabal for a campaign that starts no suite" progressWithoutSuites
             , testCase "writes the phase lines before a baseline that fails" progressBeforeFailedBaseline
+            , testCase "names a suite whose larger baseline passes the output cap right after its baseline line, and goes on" baselineBeyondCap
             ]
         , testGroup
             "ignore directives"
@@ -1628,6 +1629,23 @@ progressBeforeFailedBaseline = do
         CampaignStopped (BaselineFailedIn suite (ExitedWith 1) _ _) -> suite @?= suiteId
         _ -> assertFailure (show outcome)
     progressLog world @?= ["cabal", "infector: checking the build's mutants", "infector: running 1 suite twice without a mutation", "run layout:test:layout-test"]
+
+{- | The default project, where each baseline writes half of the output cap to each of its two files.
+One byte more in either baseline adds one line to the lines of a campaign whose suite writes nothing, and the outcome stays the same.
+-}
+baselineBeyondCap :: Assertion
+baselineBeyondCap = do
+    values <- either assertFailure pure fixture
+    (outcome, silent) <- campaign (layoutWorld values) arguments
+    let half = outputLimitBytes `div` 2
+        written :: FilePath -> Integer -> [(FilePath, Integer)]
+        written directory extra = let BaselineOutputPaths output errors = baselineOutputPaths directory 1 in [(output, half), (errors, half + extra)]
+        beyond :: Text
+        beyond = "infector: baseline layout:test:layout-test wrote 67108865 bytes, beyond the output cap of 67108864 bytes, so its later runs can end as output-limit"
+    for_ [(0, 0, False), (0, 1, True), (1, 0, True)] $ \(first, second, named) -> do
+        let world = (layoutWorld values){worldOutputBytes = Map.fromList (written (runDirectoryOf values) first <> written (runDirectoryOf values </> "repeat") second)}
+        (flooded, after) <- campaign world arguments
+        (flooded, progressLog after) @?= (outcome, [shown | line <- progressLog silent, shown <- line : [beyond | named, "infector: baseline" `Text.isPrefixOf` line]])
 
 usageErrors :: Assertion
 usageErrors = do
