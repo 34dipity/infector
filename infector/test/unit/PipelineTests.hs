@@ -57,9 +57,13 @@ pipelineTests =
             [ testCase "takes a missing count as one line and a count of zero as no line, and refuses a malformed header" $
                 map changedRanges ["@@ -1 +1 @@\n-a\n+b\n", "@@ -4,2 +3,0 @@\n-a\n-b\n", "@@ -1 +1,2,3 @@\n+a\n+b\n", ""]
                     @?= [Right [(1, 1)], Right [], Left (MalformedHunkHeader "@@ -1 +1,2,3 @@"), Right []]
-            , testCase "refuses each header with a sign, parentheses, a foreign digit, a missing part, or a line beyond an Int, and names it" $ do
-                let malformed :: [String]
-                    malformed = ["@@ -1 +1," <> count <> " @@" | count <- ["-2", "+2", "(2)", "\1634", "", "9223372036854775808"]] <> ["@@ -1 +9223372036854775807,2 @@", "@@ -1,-2 +1 @@", "@@ -1 + @@", "@@ -1 1 @@", "@@ +1 @@", "@@ -1 +1", "@@ "]
+            , testCase "refuses each header with a first line or a count that holds a sign, parentheses, a foreign digit, or a number beyond an Int, and each with a missing part" $ do
+                let unreadable :: [String]
+                    unreadable = ["-2", "+2", "(2)", "\1634", "", "9223372036854775808"]
+                    malformed :: [String]
+                    malformed =
+                        concat [["@@ -1 +" <> number <> " @@", "@@ -1 +1," <> number <> " @@", "@@ -" <> number <> " +1 @@", "@@ -1," <> number <> " +1 @@"] | number <- unreadable]
+                            <> ["@@ -1 +9223372036854775807,2 @@", "@@ 1 +1 @@", "@@ -1 1 @@", "@@ +1 @@", "@@ -1 +1", "@@ -1 +1 @@text", "@@ "]
                 [changedRanges ("@@ -1 +1 @@\n" <> header <> "\n") | header <- malformed] @?= [Left (MalformedHunkHeader header) | header <- malformed]
             , testCase "takes a line and a count up to the largest Int, and every line of a file without a patch" $ do
                 map changedRanges ["@@ -1 +9223372036854775807 @@", "@@ -1 +1,9223372036854775807 @@"] @?= [Right [(maxBound, maxBound)], Right [(1, maxBound)]]
@@ -143,8 +147,8 @@ pipelineTests =
             ]
         , testGroup
             "plan of the plugin's build"
-            [ testCase "selects the one local plugin library beside a global one, the plugin's test suite, and another package" $
-                bundledPluginUnit (planWith [pluginLibrary, ("infector-plugin-0-global", "infector-plugin", "global", "lib"), ("infector-plugin-0-test", "infector-plugin", "local", "test:infector-plugin-test"), ("layout-0-inplace", "layout", "local", "lib")])
+            [ testCase "selects the one local plugin library beside a global one, the plugin's sublibrary and test suite, and another package" $
+                bundledPluginUnit (planWith [("infector-plugin-0-protocol", "infector-plugin", "local", "lib:protocol"), pluginLibrary, ("infector-plugin-0-global", "infector-plugin", "global", "lib"), ("infector-plugin-0-test", "infector-plugin", "local", "test:infector-plugin-test"), ("layout-0-inplace", "layout", "local", "lib")])
                     @?= Right ("ghc-9.14.2", UnitId "infector-plugin-0-inplace")
             , testCase "refuses a plan without a plugin library, one with two, and a text that is no plan" $
                 map bundledPluginUnit [planWith [], planWith [pluginLibrary, ("infector-plugin-1-inplace", "infector-plugin", "local", "lib")], "plan"]
@@ -152,8 +156,8 @@ pipelineTests =
             ]
         , testGroup
             "plugin library"
-            [ testCase "reads the library directory and the version from the settings of ghc --info" $
-                compilerSettings " [(\"Project name\",\"The Glorious Glasgow Haskell Compilation System\")\n ,(\"Project version\",\"9.14.2\")\n ,(\"LibDir\",\"/toolchain/lib\")\n ]\n"
+            [ testCase "reads the first library directory and the first version from the settings of ghc --info" $
+                compilerSettings " [(\"Project name\",\"The Glorious Glasgow Haskell Compilation System\")\n ,(\"Project version\",\"9.14.2\")\n ,(\"LibDir\",\"/toolchain/lib\")\n ,(\"Project version\",\"9.12.4\")\n ,(\"LibDir\",\"/other/lib\")\n ]\n"
                     @?= Right (CompilerSettings "/toolchain/lib" "9.14.2")
             , testCase "refuses settings without a library directory, without a version, with a malformed version, and in another syntax" $
                 map compilerSettings ["[(\"Project version\",\"9.14.2\")]", "[(\"LibDir\",\"/toolchain/lib\")]", "[(\"Project version\",\"9.14.x\"),(\"LibDir\",\"/toolchain/lib\")]", "LibDir: /toolchain/lib\n", ""]
@@ -164,10 +168,10 @@ pipelineTests =
                         , "cannot read the registration for unit infector-plugin-0-inplace"
                         , "no shared library for registered unit infector-plugin-0-inplace"
                         ]
-            , testCase "names the shared libraries of the registered unit for darwin and for linux" $
-                [candidatesOn system "infector-plugin-0-inplace" "\"/work/plugin db\" /opt/lib" | system <- ["darwin", "linux"]]
+            , testCase "names the shared libraries of the registered unit for darwin, for linux, and for a third system" $
+                [candidatesOn system "infector-plugin-0-inplace" "\"/work/plugin db\" /opt/lib" | system <- ["darwin", "linux", "freebsd"]]
                     @?= [ Right [directory <> "/lib" <> library <> "-ghc9.14.2" <> extension | directory <- ["/work/plugin db", "/opt/lib"], library <- ["HSinfector-plugin", "HSextra"]]
-                        | extension <- [".dylib", ".so"]
+                        | extension <- [".dylib", ".so", ".so"]
                         ]
             , testCase "adds no second slash to a directory of the registration, and names no library without a directory" $
                 map (candidatesOn "linux" "infector-plugin-0-inplace") ["/work/db/", ""] @?= [Right ["/work/db/libHSinfector-plugin-ghc9.14.2.so", "/work/db/libHSextra-ghc9.14.2.so"], Right []]
