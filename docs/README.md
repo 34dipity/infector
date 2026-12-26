@@ -1,4 +1,4 @@
-# Reproduce mutation reports
+# Infector user guide
 
 Run `infector run` in the directory containing your Cabal project or standalone package.
 The command builds the project, applies ignore directives, and checks the remaining selected mutations for equivalence before starting any test executable.
@@ -33,6 +33,60 @@ Infector loads the registered shared library and leaves package resolution to th
 A custom plugin receives `--require-module-option` and the session path as its external plugin options.
 It must honor the module's `Infector.Plugin` session option so that Cabal configurations can turn off instrumentation.
 
+## Look up an option
+
+`infector --help` prints the following text on standard output and exits with status 0.
+`infector run --help` and `infector help run` print the same text.
+
+```text
+Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...
+       infector --version
+
+Find changes to Haskell source that the project's tests miss.
+Skip test execution for Boolean edits proven equivalent.
+
+  -h, --help               show this help
+  --version                show the version of infector
+  --plugin-package-db DIR  the package database that holds the plugin's package
+  --plugin-unit-id ID      the unit id of the plugin's package
+  --mutate-package PACKAGE select mutable sources from this local Cabal package
+  --mutant ID              run only this mutant against the current tests
+  --group-duplicates       measure one representative of proven duplicate edits
+  --jobs N                 run at most N suites at once (default 1)
+  --min-score PCT          fail when the score falls below PCT percent (0 to 100)
+  --fresh                  reuse no journaled run and start another journal
+  --since REF              select mutations on lines changed since a Git commit
+  --report json=PATH       write the native report in JSON to PATH, once for each option
+  --report stryker=PATH    write a Stryker mutation testing report to PATH
+```
+
+An option takes its value after `=` in the same argument or as the next argument.
+A command line with an error exits with status 64 before any build.
+Standard error then shows one line that names the error and the same text after it.
+
+## Select the mutations to measure
+
+Without a selecting option, a campaign covers every mutation in the sources of the local packages that the test suites build.
+`--mutate-package`, `--mutant`, and `--since` each narrow that selection.
+
+`--mutate-package PACKAGE` limits the mutable sources to one local Cabal package, and the test suites of every local package still run.
+A name that matches no local package exits with status 64.
+
+`--mutant ID` selects the mutation with that ID, which each report and each progress line of a measured mutant gives.
+An ID that the current sources lack exits with status 64.
+
+`--since REF` selects the mutations on the lines that differ from a commit.
+It compares the working tree with one commit, the commit that Git resolves `REF` to.
+The comparison reads the files as they stand, so committed, staged, and unstaged changes all count.
+A line that the working tree adds or changes counts, and a removed line selects nothing.
+An untracked source file counts as changed in full, unless Git ignores the file.
+A commit that Git can't resolve ends the command with status 64 before any build.
+Standard error then shows a line such as `infector: can't resolve the Git commit missing-commit`.
+
+A campaign measures the mutations that every given option selects.
+`--mutant` and `--since` together select the intersection, so an ID on an unchanged line selects nothing.
+A selection without mutations prints `infector: 0 mutants selected` and exits with status 0.
+
 ## Ignore a mutation with a reason
 
 Use a whole-line comment to exclude an edit when the specification lets both behaviors stand.
@@ -47,7 +101,8 @@ eligible age minimumAge = age >= minimumAge
 `ignore-next` covers edits that start on the next line of code.
 Place it after any type signature.
 The filter leaves other operators on the line active, including the replacement of `>=` with `<`.
-List `operator` IDs from the native report in brackets, for example `[comparison-boundary, comparison-negation]`.
+List operator IDs in brackets, for example `[comparison-boundary, comparison-negation]`.
+[Look up an operator](#look-up-an-operator) lists the IDs that a directive accepts.
 Omit the list to cover every operator.
 
 Use `-- infector:ignore-binding The order of ties can vary.` before a binding or its single-name type signature to cover all its equations and local definitions.
@@ -62,6 +117,76 @@ An ignored mutation contributes nothing to the score.
 The CLI flags a directive as stale when it matches no eligible edit in the file.
 Selection by ID or changed lines has no effect on the check.
 Remove stale directives to avoid excluding a future edit by accident.
+
+## Look up an operator
+
+Each mutation belongs to one operator, and both report formats name that operator for each mutant.
+An ignore directive accepts the eleven IDs of the following list.
+
+```text
+condition-negation
+enumeration-constructor
+arithmetic-operator
+comparison-boundary
+comparison-negation
+boolean-connective
+fold-monoid
+list-slice
+integral-division
+boolean-constant
+extremum
+```
+
+`condition-negation` applies `not` to the condition of an `if`, a Boolean guard, a filter of a list comprehension, or an operand of `&&` or `||`.
+`enumeration-constructor` replaces each constructor of a two-constructor type with the other one, in an expression of the module that declares the type.
+The type takes no parameter, and neither constructor takes a field or has an operator name.
+Each of the nine other operators replaces one Prelude name with another.
+Each row of the following list gives the operator's ID, the original name, the replacement, and a GHCi expression.
+The expression pairs the result of the original name with the result of the replacement, so its two components differ.
+
+```text
+arithmetic-operator  +          -          ((2 :: Int) + 1, (2 :: Int) - 1)
+arithmetic-operator  -          +          ((2 :: Int) - 1, (2 :: Int) + 1)
+comparison-boundary  <          <=         ((18 :: Int) < 18, (18 :: Int) <= 18)
+comparison-boundary  <=         <          ((18 :: Int) <= 18, (18 :: Int) < 18)
+comparison-boundary  >          >=         ((18 :: Int) > 18, (18 :: Int) >= 18)
+comparison-boundary  >=         >          ((18 :: Int) >= 18, (18 :: Int) > 18)
+comparison-negation  <          >=         ((18 :: Int) < 18, (18 :: Int) >= 18)
+comparison-negation  >=         <          ((18 :: Int) >= 18, (18 :: Int) < 18)
+comparison-negation  >          <=         ((18 :: Int) > 18, (18 :: Int) <= 18)
+comparison-negation  <=         >          ((18 :: Int) <= 18, (18 :: Int) > 18)
+comparison-negation  ==         /=         ((18 :: Int) == 18, (18 :: Int) /= 18)
+comparison-negation  /=         ==         ((18 :: Int) /= 18, (18 :: Int) == 18)
+boolean-connective   &&         ||         (False && True, False || True)
+boolean-connective   ||         &&         (False || True, False && True)
+fold-monoid          all        any        (all id ([] :: [Bool]), any id ([] :: [Bool]))
+fold-monoid          any        all        (any id ([] :: [Bool]), all id ([] :: [Bool]))
+fold-monoid          and        or         (and [], or [])
+fold-monoid          or         and        (or [], and [])
+fold-monoid          sum        product    (sum ([] :: [Int]), product ([] :: [Int]))
+fold-monoid          product    sum        (product ([] :: [Int]), sum ([] :: [Int]))
+list-slice           take       drop       (take 1 [1,2,3 :: Int], drop 1 [1,2,3 :: Int])
+list-slice           drop       take       (drop 1 [1,2,3 :: Int], take 1 [1,2,3 :: Int])
+list-slice           takeWhile  dropWhile  (takeWhile even [2,4,3,6 :: Int], dropWhile even [2,4,3,6 :: Int])
+list-slice           dropWhile  takeWhile  (dropWhile even [2,4,3,6 :: Int], takeWhile even [2,4,3,6 :: Int])
+integral-division    div        mod        (div (-7 :: Int) 3, mod (-7 :: Int) 3)
+integral-division    mod        div        (mod (-7 :: Int) 3, div (-7 :: Int) 3)
+integral-division    quot       rem        (quot (-7 :: Int) 3, rem (-7 :: Int) 3)
+integral-division    rem        quot       (rem (-7 :: Int) 3, quot (-7 :: Int) 3)
+boolean-constant     True       False      (True, False)
+boolean-constant     False      True       (False, True)
+extremum             min        max        (min (2 :: Int) 7, max (2 :: Int) 7)
+extremum             max        min        (max (2 :: Int) 7, min (2 :: Int) 7)
+extremum             minimum    maximum    (minimum [2,-4,7 :: Int], maximum [2,-4,7 :: Int])
+extremum             maximum    minimum    (maximum [2,-4,7 :: Int], minimum [2,-4,7 :: Int])
+extremum             minBound   maxBound   (minBound :: Ordering, maxBound :: Ordering)
+extremum             maxBound   minBound   (maxBound :: Ordering, minBound :: Ordering)
+```
+
+The plugin refuses a replacement that it can't embed, such as a name out of scope at the occurrence.
+A refused replacement is no mutant, so no test runs for it and the score leaves it out.
+The native report lists each refused replacement under `rejected` of its file with a reason code in `reason`, such as `replacement-not-in-scope`.
+When an entry carries an `id`, `infector run --mutant` with that ID exits with status 64 and prints the reason code.
 
 ## Skip tests for equivalent mutations
 
@@ -211,26 +336,39 @@ An interruption with undecided mutants uses native format 4 or 5 and counts them
 The Stryker report shows each undecided mutant as `Pending`.
 The native report of an interrupted campaign records 128 plus the signal number as its `exit-code`.
 
-## Verify the source distributions
+## Check a pull request
 
-From the checkout, run `mise run test:distribution` to build both archives and test them outside the source tree.
-The check installs the CLI from its own archive and exercises a surviving mutation before and after adding a boundary assertion.
+A check of a pull request measures the mutations on the lines that the pull request changes.
+Run the following command in a clone that has the head of the pull request checked out.
+
+```sh
+infector run --since "$(git merge-base origin/main HEAD)" --min-score 80 --report json=dist-infector/report.json
+```
+
+Replace `origin/main` with the base branch of the pull request and `80` with your threshold.
+Without `--min-score`, the tests must detect every mutation that counts toward the score.
+
+Pass the merge base of the base branch and the head, which `git merge-base` prints.
+`--since` compares the working tree with that one commit, so the commit decides which lines count.
+From the merge base, the lines that differ are the lines that the pull request changes.
+From the tip of a base branch that gained commits after the fork, they also include lines that the base branch alone changed.
+The working tree still holds the old text of such a line, so the line differs from the tip.
+
+The job must fetch the base branch and the history of both branches down to their merge base.
+A clone of the whole history holds both, and `actions/checkout` makes one with `fetch-depth: 0`.
+In a clone that lacks that history, `git merge-base` prints nothing, and `infector` exits with status 64 for the empty value.
+
+The job reads the exit status of the command.
+Status 0 means that the changed lines passed, including a pull request that changes no mutable line.
+Status 1 means that the score fell short of the threshold.
+Status 2 means that the score passed or had no data, but an inconclusive result remains.
+Statuses 3, 4, and 5 mean a failing baseline, a failing build, and an infrastructure error.
+Status 64 means a usage error, such as a commit that Git can't resolve.
+After a completed campaign, the native report lists the selected mutants with their statuses and records the exit status as its `exit-code`.
 
 ## Build the API reference
 
-From the checkout, generate the documentation archives for Hackage with the following command.
-
-```sh
-cabal run docs/haddock-links.hs -- build --project-file=cabal.project.haddock --haddock-for-hackage infector:lib:infector infector-plugin:lib:infector-plugin
-```
-
-The renderer supplies its absolute executable path so Cabal can use it in dependency build directories.
-Cabal writes both archives to `dist-newstyle`.
-Run `mise run test:docs` to check the module pages, source listings, assets, and Quick Jump entries from fresh source distributions.
-Run `mise run test:links` to check the links in the Markdown documentation, including external sites.
-After publishing each source package, pass its documentation archive to `cabal upload --documentation --publish`.
-
-An unpacked source distribution includes the same Haddock driver.
+An unpacked source distribution includes a Haddock driver.
 Run the following command in its root to generate the local reference.
 
 ```sh
@@ -298,71 +436,3 @@ To inspect the linked plugin, add `infector-plugin ^>=0.1.0` to `build-depends` 
 <!-- x-release-please-end -->
 Read its version with `Plugin.pluginVersion Plugin.identity`.
 Read its build fingerprint with `Plugin.renderDigest (Plugin.pluginBuild Plugin.identity)`.
-
-## Verify upstream suites
-
-From the Infector checkout, run `mise run test:upstream` to fetch the pinned Parsec and containers commits over HTTPS with Git.
-The task runs the public suites before checking each mutation and Infector's regression cases.
-The checker uses QuickCheck replay seed `42` for plain builds, instrumented builds, and builds with a source patch.
-On failure, the checker prints the path to the temporary workspace and keeps the test output.
-Use the commands below to replay a single change in the corresponding repository.
-For a failing QuickCheck property, inspect its counterexample in the reported output before starting another campaign.
-
-## Replay the containers tests
-
-```sh
-# At the root of haskell/containers at 953428ad, run all suites against the selected library.
-# set-properties detects the changed rank in lookupIndex.
-infector run --mutate-package containers --mutant e5d9e7a1ce0d0fb8
-
-# intset-properties detects the change in isProperSubsetOf on two empty sets.
-infector run --mutate-package containers --mutant c00e12371d7dc3e6
-
-# seq-properties detects a lost element when chunksOf splits a singleton sequence into chunks of size 2.
-infector run --mutate-package containers --mutant d361c8b7cdfaabf2
-
-# Changing the unsigned bound in splitAt splits [1,2] at index 2 into [1] and [2].
-infector run --mutate-package containers --mutant acaa852ddd1fcc3f
-
-# Changing takeWhile to dropWhile in Data.Tree.levels makes tree-properties time out.
-infector run --mutate-package containers --mutant e36e5d1645d2d0a1
-
-# Reading up to four levels gives [[1],[2,3],[4]] in the original and [[],[],[],[]] in the mutant.
-ghc -ignore-dot-ghci -e 'import Data.Tree' -e 'take 4 (levels (Node (1 :: Int) [Node 2 [], Node 3 [Node 4 []]]))'
-
-# Changing the second term of the bit queue's display range removes its high word.
-infector run --mutate-package containers --mutant 1d4ccec3b765d736
-
-# The public prop_bcc property detects a change from min to max in Data.Graph.bcc.
-# The triangle test supplies the edges [(1,2),(2,1),(2,3),(3,2),(3,1),(1,3)].
-# Its sorted components change from [[1,2,3]] to [[1,3],[2,3]].
-TASTY_QUICKCHECK_REPLAY=42 infector run --mutate-package containers --mutant 702af28e0fcdce24
-
-# No public suite reaches the addition in Data.Graph.indegree.
-infector run --mutate-package containers --mutant 26ee2fcdf952ff6d
-
-# Infector checks incoming edge counts [0,2,1,0] for edges [(0,1),(0,1),(1,2)] on vertices 0 through 3.
-# graph-properties still finds the right vertex after changing the binary search midpoint.
-infector run --mutate-package containers --mutant 42e88709453bf3ac
-
-# Looking up the last of 1,023 keys takes 10 comparisons with div and 512 with mod.
-```
-
-## Parsec
-
-```sh
-# At the root of haskell/parsec at 6845fdd1, replay each change separately.
-infector run --mutant 0af8b3a0b1adbef2  # No public suite reaches the character literal boundary.
-infector run --mutant 9a3c62599530446c  # Quoted U+001A survives the public suites.
-infector run --mutant 98f8c20725cac426  # Bug35 detects the subtraction in the numeric parser.
-infector run --mutant 1c1c3c6d89fc01e7  # No public suite reaches the equality method for ParseError.
-infector run --mutant 9c4242eb3f987805  # Compare the error positions with /=.
-infector run --mutant 8cb7ef2505a2c3aa  # Compare the error messages with /=.
-# Infector's equality test detects all three changes using errors with matching and differing positions and messages.
-infector run --mutant 5aae69bc199c75b6  # No public suite reaches the tab stop calculation.
-# After one letter and a tab, sourceColumn returns 9 with mod and 10 with div.
-infector run --mutant 08849344d88d0305  # Make javaStyle match reserved words case-sensitively.
-infector run --mutant f5101a1b8246d83e  # Make emptyDef match reserved words case-insensitively.
-# The public suites reach neither setting.
-# Infector checks how each parser handles "class", "CLASS", and "className".
-```

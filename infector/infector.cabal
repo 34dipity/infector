@@ -238,6 +238,7 @@ test-suite infector-test
     SuiteSetupTests
     ToolchainTests
     ToolFixtures
+    UserGuide
     WorkspaceTests
 
   build-depends:
@@ -261,6 +262,7 @@ test-suite infector-contract-test
     InfectorRun
     InterfaceUsageContract
     InterpreterFileContract
+    InterpreterGitContract
     InterpreterInterruptionContract
     InterpreterProgramContract
     InterpreterRunContract
