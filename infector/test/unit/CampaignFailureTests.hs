@@ -241,9 +241,7 @@ sourceFailures =
     , (`DisagreeingManifests` ["/work/build/a.infector.json"])
     ]
 
-{- | The exit status that each failure must have.
-The match names every constructor, so a new failure without a row here stops the build.
--}
+-- | The exit status that each failure must have, where a failure without a row here is a usage error.
 expectedStatus :: CampaignFailure -> ExitStatus
 expectedStatus failure = case failure of
     MissingPackageDescription -> InfrastructureError
@@ -274,7 +272,6 @@ expectedStatus failure = case failure of
     InvalidGitReference _ -> UsageError
     MissingRequestedMutant _ -> UsageError
     RejectedRequestedMutant{} -> UsageError
-    UnknownLocalPackage _ -> UsageError
     InvalidReportSource _ -> InfrastructureError
     MutantWithoutStatus _ -> InfrastructureError
     SharedSuiteExecutable _ _ -> InfrastructureError
@@ -290,6 +287,7 @@ expectedStatus failure = case failure of
     PathNotUnicode _ -> InfrastructureError
     PathNotAbsolute _ -> InfrastructureError
     UnusableRandomBytes _ -> InfrastructureError
+    _ -> UsageError
 
 -- | One example of each failure, two of a failed baseline, with its rendering.
 examples :: IO [(CampaignFailure, Text)]

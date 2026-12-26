@@ -197,6 +197,7 @@ campaignScenarioTests =
                     _ -> assertFailure (show outcome)
                 [viewExecutable view | RanSuite view _ _ <- worldLog after] @?= [cabalSpelling root doctestsExecutable]
             , testCase "decides not-activated from a witness in one suite and none in the other, and runs no suite after a kill or outside the reach" twoSuites
+            , testCase "ends a campaign with an unknown --suite after the dry run alone" unknownSuite
             ]
         , testGroup
             "the journal"
@@ -1537,6 +1538,19 @@ twoSuiteScenario values = case map digits (fixtureIds values) of
             , (Just notActivated, SuiteAct [] (Just (ExitedWith 0)))
             ]
     _ -> twoSuiteWorld values [] []
+
+{- | A name that no suite has as its id ends the run with the status 64 after cabal's dry run, which builds nothing.
+A known name beside it changes nothing, and a suite's name without its package is unknown too.
+-}
+unknownSuite :: Assertion
+unknownSuite = do
+    values <- either assertFailure pure fixture
+    let refused :: [String] -> IO ([Text], Int, [[String]])
+        refused options = do
+            (outcome, world) <- campaign (twoSuiteScenario values) (arguments <> options)
+            pure (fst (outcomeExit outcome), exitStatusCode (snd (outcomeExit outcome)), [take 3 run | RanCabal run _ _ <- worldLog world])
+    results <- traverse refused [["--suite=layout-test"], ["--suite", "layout:test:layout-test", "--suite", "layout:test:a\nb"]]
+    results @?= [(["infector: unknown test suite: " <> shown <> " (the project has layout:test:layout-doctests, layout:test:layout-test)"], 64, [["test", "all:tests", "--dry-run"]]) | shown <- ["layout-test", "layout:test:a<U+000A>b"]]
 
 -- | The id of the suite with this executable in the project of two suites.
 suiteOf :: FilePath -> Text
