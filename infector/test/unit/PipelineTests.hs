@@ -8,11 +8,12 @@ import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import Hedgehog (assert, forAll, property, (===))
+import Hedgehog (Gen, assert, cover, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import InertTextTests (steers)
@@ -25,7 +26,7 @@ import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, currentHashes, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, changedRanges, currentHashes, everyLine, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
@@ -49,6 +50,29 @@ pipelineTests =
             , testProperty "reads every code as the status or the signal" $ property $ do
                 code <- forAll (Gen.int (Range.linearFrom 0 (-64) 255))
                 endingOfCode code === (if code < 0 then KilledBy (negate code) else ExitedWith code)
+            ]
+        , testGroup
+            "hunk headers"
+            [ testCase "takes a missing count as one line and a count of zero as no line, and refuses a malformed header" $
+                map changedRanges ["@@ -1 +1 @@\n-a\n+b\n", "@@ -4,2 +3,0 @@\n-a\n-b\n", "@@ -1 +1,2,3 @@\n+a\n+b\n", ""]
+                    @?= [Right [(1, 1)], Right [], Left (MalformedHunkHeader "@@ -1 +1,2,3 @@"), Right []]
+            , testCase "refuses each header with a sign, parentheses, a foreign digit, a missing part, or a line beyond an Int, and names it" $ do
+                let malformed :: [String]
+                    malformed = ["@@ -1 +1," <> count <> " @@" | count <- ["-2", "+2", "(2)", "\1634", "", "9223372036854775808"]] <> ["@@ -1 +9223372036854775807,2 @@", "@@ -1,-2 +1 @@", "@@ -1 + @@", "@@ -1 1 @@", "@@ +1 @@", "@@ -1 +1", "@@ "]
+                [changedRanges ("@@ -1 +1 @@\n" <> header <> "\n") | header <- malformed] @?= [Left (MalformedHunkHeader header) | header <- malformed]
+            , testCase "takes a line and a count up to the largest Int, and every line of a file without a patch" $ do
+                map changedRanges ["@@ -1 +9223372036854775807 @@", "@@ -1 +1,9223372036854775807 @@"] @?= [Right [(maxBound, maxBound)], Right [(1, maxBound)]]
+                everyLine @?= [(1, maxBound)]
+            , testProperty "gives the ranges of the headers that the property wrote between lines of content" $ property $ do
+                hunks <- forAll (Gen.list (Range.linear 0 8) ((,,) <$> writtenRange <*> writtenRange <*> Gen.list (Range.linear 0 4) contentLine))
+                heading <- forAll (Gen.element ["", " module Layout where", " @@ -3 +3 @@"])
+                let counts = [count | (_, (_, count), _) <- hunks]
+                    header before after = "@@ -" <> rangeText before <> " +" <> rangeText after <> " @@" <> heading
+                cover 10 "a header has no count" (Nothing `elem` counts)
+                cover 10 "a header has a count of zero" (Just 0 `elem` counts)
+                cover 10 "a line of content reads as a header after its prefix" (or [drop 1 line == "@@ -9 +9 @@" | (_, _, content) <- hunks, line <- content])
+                changedRanges (unlines ("--- a/src/Layout.hs" : "+++ b/src/Layout.hs" : concat [header before after : content | (before, after, content) <- hunks]))
+                    === Right [(start, start + fromMaybe 1 count - 1) | (_, (start, count), _) <- hunks, count /= Just 0]
             ]
         , testGroup
             "protocol paths"
@@ -274,6 +298,15 @@ pipelineTests =
   where
     orFail :: Maybe a -> IO a
     orFail = maybe (assertFailure "expected an absolute path") pure
+
+    writtenRange :: Gen (Int, Maybe Int)
+    writtenRange = (,) <$> Gen.int (Range.linear 0 100000) <*> Gen.frequency [(1, pure Nothing), (1, pure (Just 0)), (2, Just <$> Gen.int (Range.linear 1 200))]
+
+    rangeText :: (Int, Maybe Int) -> String
+    rangeText (start, count) = show start <> maybe "" ((',' :) . show) count
+
+    contentLine :: Gen String
+    contentLine = (:) <$> Gen.element ['+', '-', ' ', '\\'] <*> Gen.choice [pure "@@ -9 +9 @@", Gen.string (Range.linear 0 12) (Gen.filter (/= '\n') Gen.unicode)]
 
     -- Two mutable files: one with two mutants, and one without any.
     twoMutants :: IO (SourcePath, SourcePath, MutantRecord, MutantRecord)
