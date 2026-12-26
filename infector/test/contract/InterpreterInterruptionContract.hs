@@ -19,7 +19,6 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import Data.Typeable (typeOf)
 import Data.Word (Word64)
 import Infector.Adapter.CampaignInterpreter (interpret, interpretProjectWithin, performWithin)
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, diagnosedText, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
@@ -60,9 +59,7 @@ interpreterInterruptionTests =
         , testCase "can end children while a guard has yet to acknowledge the start" guardStarting
         , testCase "ends a suite whose group ignores SIGTERM, though the clock of a building child's grace stands still" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
-        , testCase "builds a supervisor with the product's grace on a clock that the case sets" $
-            show (typeOf newSupervisorWithGrace) @?= "IO MonotonicTime -> IO Supervisor"
-        , testCase "gives a building child's group that outlives SIGTERM one SIGTERM,and SIGKILL once the supervisor's clock reaches the grace and not a nanosecond sooner" buildingAfterGrace
+        , testCase "gives a building child's group that outlives SIGTERM one SIGTERM, and SIGKILL once the supervisor's clock shows two seconds and not a nanosecond sooner" buildingAfterGrace
         , testCase "ends a building child's group that outlives SIGTERM for a second signal, though the clock of its grace stands still" buildingSecondSignal
         , testCase "ends the reads of a failed command's standard error a second on its clock after their start, while a process outside the command's group keeps the pipe filled, and relays what they took" filledError
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
@@ -210,7 +207,7 @@ buildingTerminated = withBase $ \base -> withStandInPipes base "builder" $ \pipe
     noted <- notedWithin marker
     (line, answer, ended, noted) @?= (Just "builder", Right (Just Interrupt), True, Just ["terminated"])
 
-{- | A building stand-in whose group outlives @SIGTERM@, under a grace of three tenths of a second on a clock that the case sets.
+{- | A building stand-in whose group outlives @SIGTERM@, under the product's grace of two seconds on a clock that the case sets.
 The marker shows that @SIGTERM@ came first, and its one line after the group's end shows that the grace sent no further @SIGTERM@.
 The supervisor goes on reading its clock while the clock stands a nanosecond before the grace, and the wait answers once the clock reaches the grace.
 A supervisor that ends the group reads its clock at most four more times: once for the start of the grace, once as its wait ends, and twice as the wait's exception ends the child again.
@@ -222,14 +219,14 @@ buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipe
         marker = base </> "terminated"
     standIn executable (outlivingLines marker "builder" pipes)
     clock <- newCaseClock
-    supervisor <- newSupervisorWith 300000 (readCaseClock clock)
+    supervisor <- newSupervisorWithGrace (readCaseClock clock)
     result <- blockedWait (buildingWait supervisor executable) pipes $ do
         _ <- recordSignal supervisor Hangup
         notedWithin marker >>= (@?= Just ["term"])
         readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on from the grace's start"
-        setCaseClock clock 299999999
+        setCaseClock clock 1999999999
         readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on a nanosecond before the grace's end"
-        setCaseClock clock 300000000
+        setCaseClock clock 2000000000
     noted <- notedWithin marker
     (result, noted) @?= ((Just "builder", Right (Just Hangup), True), Just ["term"])
 
