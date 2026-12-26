@@ -69,28 +69,30 @@ import Infector.Core.CampaignFailure (
         UnwritableFile
     ),
  )
-import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request, temporaryPath)
+import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request, temporaryPath)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants), exitStatusCode)
-import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), Waited (Answered), signalName)
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), ReportAnnotations (ReportAnnotations))
 import Infector.Core.Result (MutantStatus (Duplicate, Ignored, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (ExceededOutputLimit, Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize, summaryCount)
 import Infector.Core.RunCampaign (runCampaign)
-import Infector.Core.SuiteRun (SuiteRun (SuiteRun), outputLimitBytes)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun), outputLimitBytes)
 import Infector.Core.Workspace (
     BaselineOutputPaths (BaselineOutputPaths),
     JournalLine (JournalEntry),
     JournalRecord (recordExecutable, recordMutant, recordNumber, recordObservation, recordRun, recordSuite),
+    MutantRunPaths (mutantRunStandardOutput),
     baselineOutputPaths,
     decodeJournal,
     gitignoreContent,
     journalPath,
+    mutantRunPaths,
     runDirectory,
     runsDirectory,
  )
@@ -152,6 +154,7 @@ campaignScenarioTests =
             , testCase "walks a link to a directory through its target and follows no link below it" linkedWalk
             , testCase "appends to a file and creates a missing one, answers false for a directory and an unwritable path, and refuses a missing parent" worldAppends
             , testCase "stops a program after this many requests with the world at that point, and finishes one that makes fewer" worldStop
+            , testCase "ends a run with a deadline and without an active mutant at the output cap once its two output files together pass it by one byte" cappedRuns
             ]
         , testGroup
             "completed campaigns"
@@ -463,9 +466,28 @@ cabalBeforeSession = do
         program = void $ request (RunCabal (cabalTestArguments (CabalTestRequest (root </> "dist-infector") "/work/db" (UnitId "x") (sessionFile values) "/work/bin/infector" [])) Map.empty root id)
     assertRefused "the session file doesn't exist" (interpret (layoutWorld values) program)
 
+-- | The two output files beside this trace directory.
+outputsBeside :: FilePath -> SuiteOutputPaths
+outputsBeside trace = SuiteOutputPaths{suiteStandardOutput = trace <> ".stdout", suiteStandardError = trace <> ".stderr"}
+
 -- | Runs a suite whose two output files sit beside this trace directory.
 suiteBeside :: FilePath -> SuiteRun -> Program ()
-suiteBeside trace run = void $ request (RunSuite run SuiteOutputPaths{suiteStandardOutput = trace <> ".stdout", suiteStandardError = trace <> ".stderr"} id)
+suiteBeside trace run = void $ request (RunSuite run (outputsBeside trace) id)
+
+-- | The output files of the first run hold the cap's bytes together, and those of the second hold one byte more.
+cappedRuns :: Assertion
+cappedRuns = do
+    values <- either assertFailure pure fixture
+    let half = outputLimitBytes `div` 2
+        within = runDirectoryOf values </> "within"
+        beyond = runDirectoryOf values </> "beyond"
+        world = (layoutWorld values){worldOutputBytes = Map.fromList [(within <> ".stdout", half), (within <> ".stderr", half), (beyond <> ".stdout", half), (beyond <> ".stderr", half + 1)]}
+        runIn :: FilePath -> Program (Waited (Maybe DeadlineRunEnding))
+        runIn trace = do
+            request (MakeDirectories [trace] ())
+            request (RunWithDeadline 5000000 (SuiteRun suiteExecutable suiteArguments root (Map.singleton "INFECTOR_TRACE" trace) trace) (outputsBeside trace) id)
+    (endings, _) <- either assertFailure pure (interpret world (traverse runIn [within, beyond]))
+    endings @?= [Answered (Just (RunEndedAs Passed)), Answered (Just (RunEndedAs ExceededOutputLimit))]
 
 reusedTraceDirectory :: Assertion
 reusedTraceDirectory = do
@@ -783,7 +805,7 @@ floodedMutant :: Assertion
 floodedMutant = do
     values <- either assertFailure pure fixture
     (killed, _, _, _) <- mutantIds values
-    let flooding = (layoutWorld values){worldOutputBytes = Map.singleton (digits killed) (outputLimitBytes + 1)}
+    let flooding = (layoutWorld values){worldOutputBytes = Map.singleton (mutantRunStandardOutput (mutantRunPaths (runDirectoryOf values) killed 1)) (outputLimitBytes + 1)}
         reported :: [ByteString.ByteString]
         reported = ["\"status\": \"output-limit\"", "\"output-limit\": 1,", "\"exit-code\": 2"]
     (outcome, after) <- campaign flooding (arguments <> ["--mutant", digits killed])
