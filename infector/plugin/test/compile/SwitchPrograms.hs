@@ -19,6 +19,7 @@ module SwitchPrograms (
     laziness,
     absorbed,
     collision,
+    literate,
     preprocessed,
     positions,
     scope,

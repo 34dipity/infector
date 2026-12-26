@@ -223,6 +223,7 @@ test-suite infector-plugin-compile-test
     ModuleIdentityTests
     NonCandidateTests
     ObservationTests
+    OperatorGuideTests
     Outcomes
     PluginIdentityTests
     PluginSessions
@@ -241,6 +242,7 @@ test-suite infector-plugin-compile-test
     TraceTests
     TraversalTests
     UncoveredTests
+    UserGuide
     ValidationExceptionTests
 
   ghc-options: -threaded

@@ -13,6 +13,7 @@ module Harness.Session (
     compile,
     compileWithCoverage,
     compileWithPackages,
+    compileWithTemporaryDirectory,
     compileAgain,
     simplifiedCore,
     CompileResult (..),
@@ -174,6 +175,10 @@ compileWithCoverage harness directory = compileWithFlags ["-fhpc", "-hpcdir", di
 -- | Compile with these packages exposed beside the base package.
 compileWithPackages :: [String] -> Harness -> CompileRequest -> IO CompileResult
 compileWithPackages packages = compileWithFlags (concatMap (\package -> ["-package", package]) packages)
+
+-- | Compile with this existing directory as the place of GHC's temporary files.
+compileWithTemporaryDirectory :: FilePath -> Harness -> CompileRequest -> IO CompileResult
+compileWithTemporaryDirectory directory = compileWithFlags ["-tmpdir", directory]
 
 compileWithFlags :: [String] -> Harness -> CompileRequest -> IO CompileResult
 compileWithFlags extraFlags harness request = withMVar (harnessLock harness) $ \() -> do

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-14
 ---
 
@@ -7,7 +7,7 @@ date: 2026-12-14
 
 ## Context
 
-Teams can use a [threshold](https://stryker-mutator.io/docs/stryker-js/configuration/#thresholds) to decide whether a campaign passes.
+Teams can use a [threshold](https://stryker-mutator.io/docs/stryker-js/configuration/#thresholds-object) to decide whether a campaign passes.
 Rounding can place a borderline score on the wrong side.
 
 ## Decision
