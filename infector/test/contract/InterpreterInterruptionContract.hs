@@ -8,10 +8,10 @@ Every case that starts a process holds the process-wide lock, so no other test's
 -}
 module InterpreterInterruptionContract (interpreterInterruptionTests) where
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (AsyncException (ThreadKilled), SomeException, bracket, try)
-import Control.Monad (unless, void)
+import Control.Monad (void)
 import Data.ByteString qualified as ByteString
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Kind (Type)
@@ -29,9 +29,9 @@ import Infector.Core.Duration (Microseconds (Microseconds, microsecondsCount))
 import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
 import Infector.Core.Result (RunEnding (Passed))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
-import InterpreterTree (withBase)
+import InterpreterTree (newCaseClock, readCaseClock, readFiveTimesMore, setCaseClock, withBase)
 import ProcessLock (exclusively)
-import StandInPipes (StandInPipes (pipesAlive, pipesRelease, pipesReleased, pipesStart, pipesStartEnd), awaited, blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, patience, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesAlive, pipesRelease, pipesReleased, pipesStart, pipesStartEnd), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, patience, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesPathExist, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath (takeDirectory, (<.>), (</>))
@@ -59,7 +59,7 @@ interpreterInterruptionTests =
         , testCase "can end children while a guard has yet to acknowledge the start" guardStarting
         , testCase "ends a suite whose group ignores SIGTERM, though the clock of a building child's grace stands still" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
-        , testCase "gives a building child's group that outlives SIGTERM one SIGTERM, and SIGKILL once its clock reaches the grace and not a nanosecond sooner" buildingAfterGrace
+        , testCase "gives a building child's group that outlives SIGTERM one SIGTERM, and SIGKILL once the supervisor's clock reaches the grace and not a nanosecond sooner" buildingAfterGrace
         , testCase "ends a building child's group that outlives SIGTERM for a second signal, though the clock of its grace stands still" buildingSecondSignal
         , testCase "ends the reads of a failed command's standard error a second on its clock after their start, while a process outside the command's group keeps the pipe filled, and relays what they took" filledError
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
@@ -218,23 +218,15 @@ buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipe
     let executable = base </> "stand-in"
         marker = base </> "terminated"
     standIn executable (outlivingLines marker "builder" pipes)
-    clock <- newIORef (0, 0 :: Int)
-    supervisor <- newSupervisorWith 300000 (atomicModifyIORef' clock (\(reading, readings) -> ((reading, readings + 1), MonotonicTime reading)))
-    let readFiveTimesMore :: IO ()
-        readFiveTimesMore = do
-            (_, before) <- readIORef clock
-            let poll :: IO ()
-                poll = readIORef clock >>= \(_, readings) -> unless (readings >= before + 5) (threadDelay 1000 >> poll)
-            awaited "five more readings of the supervisor's clock" poll
-        standAt :: Word64 -> IO ()
-        standAt reading = atomicModifyIORef' clock (\(_, readings) -> ((reading, readings), ()))
+    clock <- newCaseClock
+    supervisor <- newSupervisorWith 300000 (readCaseClock clock)
     result <- blockedWait (buildingWait supervisor executable) pipes $ do
         _ <- recordSignal supervisor Hangup
         notedWithin marker >>= (@?= Just ["term"])
-        readFiveTimesMore
-        standAt 299999999
-        readFiveTimesMore
-        standAt 300000000
+        readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on from the grace's start"
+        setCaseClock clock 299999999
+        readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on a nanosecond before the grace's end"
+        setCaseClock clock 300000000
     noted <- notedWithin marker
     (result, noted) @?= ((Just "builder", Right (Just Hangup), True), Just ["term"])
 
