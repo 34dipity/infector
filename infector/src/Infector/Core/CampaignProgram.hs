@@ -12,8 +12,12 @@ module Infector.Core.CampaignProgram (
     GitCommit (..),
     InterfaceEvidence (..),
     ProjectCompiler (..),
+    SuiteOutputPaths (..),
     ScheduledRun (..),
     Step (..),
+    suiteRunStep,
+    deadlineRunStep,
+    scheduledSuiteRun,
     request,
     temporaryPath,
     abortLine,
@@ -30,6 +34,7 @@ import Data.Text qualified as Text
 import Infector.Core.BuildPlan (UnitId)
 import Infector.Core.CaptureProtocol (RunId)
 import Infector.Core.CommandLine (PluginLocation)
+import Infector.Core.Duration (Microseconds (microsecondsCount), Nanoseconds (Nanoseconds))
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.Interruption (Waited)
 import Infector.Core.ProcessEnding (ProcessEnding)
@@ -76,6 +81,13 @@ instance Monad Program where
     program >>= continue = case program of
         Finish value -> continue value
         Perform step -> Perform (fmap (>>= continue) step)
+
+-- | The files that take the two output streams of one suite run.
+type SuiteOutputPaths :: Type
+data SuiteOutputPaths = SuiteOutputPaths
+    { suiteStandardOutput :: FilePath
+    , suiteStandardError :: FilePath
+    }
 
 {- | One outstanding suite run with a deadline in microseconds and the two output paths.
 The continuation receives the monotonic clock readings in nanoseconds around the run and the result that 'RunWithDeadline' would give.
@@ -259,7 +271,7 @@ data Step next
       ResolveGitCommit FilePath String (Waited (Maybe GitCommit) -> next)
     | -- | Inclusive working tree line intervals for each source compared with the resolved commit.
       ReadChangedLines FilePath GitCommit [SourcePath] (Waited (Map SourcePath [(Int, Int)]) -> next)
-    | MonotonicNanoseconds (Integer -> next)
+    | MonotonicNanoseconds (Nanoseconds -> next)
     | {- | Start a suite in a process group, and bound its runtime in microseconds and its two output files together by @outputLimitBytes@.
       The deadline, the cap, and an interruption each end the group.
       The answer names the interrupting signal that ended the suite's process, if one did, as 'deadlineRunEnding' takes it from the process's ending.
@@ -277,6 +289,18 @@ data Step next
       -}
       WriteProgress [Text] next
     deriving stock (Functor)
+
+-- | The 'RunSuite' of a run with these output files.
+suiteRunStep :: SuiteRun -> SuiteOutputPaths -> (Waited (Maybe ProcessEnding) -> next) -> Step next
+suiteRunStep run outputs = RunSuite run (suiteStandardOutput outputs) (suiteStandardError outputs)
+
+-- | The 'RunWithDeadline' of a run with this deadline and these output files.
+deadlineRunStep :: Microseconds -> SuiteRun -> SuiteOutputPaths -> (Waited (Maybe DeadlineRunEnding) -> next) -> Step next
+deadlineRunStep deadline run outputs = RunWithDeadline (microsecondsCount deadline) run (suiteStandardOutput outputs) (suiteStandardError outputs)
+
+-- | The 'ScheduledRun' of a run with this deadline and these output files.
+scheduledSuiteRun :: Microseconds -> SuiteRun -> SuiteOutputPaths -> (Nanoseconds -> Nanoseconds -> Waited (Maybe DeadlineRunEnding) -> next) -> ScheduledRun next
+scheduledSuiteRun deadline run outputs continue = ScheduledRun (microsecondsCount deadline) run (suiteStandardOutput outputs) (suiteStandardError outputs) (\start end -> continue (Nanoseconds start) (Nanoseconds end))
 
 -- | The program that performs one request and finishes with its answer.
 request :: Step a -> Program a

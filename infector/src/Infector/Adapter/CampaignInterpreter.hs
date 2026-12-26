@@ -184,7 +184,7 @@ performWith supervisor inspect workers step = case step of
     RefreshCabalRegistration root compiler unit directory next -> answered (next <$ refreshCabalRegistration root compiler unit directory)
     ResolveGitCommit root reference continue -> answered (continue <$> wait (resolveCommit supervisor root reference))
     ReadChangedLines root commit paths continue -> answered (continue <$> wait (changedLines supervisor root commit paths))
-    MonotonicNanoseconds continue -> answered (continue . toInteger <$> getMonotonicTimeNSec)
+    MonotonicNanoseconds continue -> answered (continue <$> monotonicReading)
     RunSuite run output errors continue -> answered (continue <$> wait (childEnding supervisor (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (startSuite supervisor run output errors)))
     RunWithDeadline deadline run output errors continue -> answered (continue <$> wait (runWithDeadline supervisor (Microseconds deadline) run output errors))
     AwaitRun runs -> answered (awaitRun supervisor workers runs)

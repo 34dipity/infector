@@ -6,6 +6,7 @@ module CampaignProgramTests (campaignProgramTests) where
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Typeable (typeOf)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     ScheduledRun (ScheduledRun),
@@ -22,6 +23,7 @@ import Infector.Core.CampaignProgram (
         InterfaceUsesManifest,
         MakeDirectories,
         MakeNewDirectory,
+        MonotonicNanoseconds,
         RandomBytes,
         ReadFileBytes,
         ReadInterfaceEvidence,
@@ -54,6 +56,8 @@ campaignProgramTests =
         [ testCase "names a fixed line for every request, with its path through inert text" $ do
             run <- either (assertFailure . show) (pure . RunId) (parseDigest "0123456789abcdef")
             [abortLine step | (step, _) <- requests run] @?= [line | (_, line) <- requests run]
+        , testCase "gives each time of a request in the unit of its type" $
+            show (typeOf (MonotonicNanoseconds @())) @?= "(Nanoseconds -> ()) -> Step ()"
         , testCase "places the temporary file of a durable write beside the file, its name between a full stop and .tmp" $
             map temporaryPath ["/work/layout/dist-infector/infector/journal.jsonl", "journal.jsonl", "/journal.jsonl"]
                 @?= ["/work/layout/dist-infector/infector/.journal.jsonl.tmp", ".journal.jsonl.tmp", "/.journal.jsonl.tmp"]
