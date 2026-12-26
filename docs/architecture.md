@@ -1852,7 +1852,7 @@ The top-level object carries `format` with the value `infector-report`, `format-
 The format number is 5 if the report includes a reason for ignoring a mutant or a stale directive.
 Otherwise the encoder uses 4 for a `pending` mutant, 3 for a skipped duplicate, and 2 for all other reports.
 Each format retains the fields of earlier formats.
-Each element of `suites` describes one test suite that the campaign ran, and its `id` is the suite's Cabal target, such as `layout:test:layout-test`.
+Each element of `suites` describes one test suite that the campaign selected, and its `id` is the suite's Cabal target, such as `layout:test:layout-test`.
 Its `executable` is the absolute path of the suite executable, and its `working-directory` is the directory where cabal ran the suite.
 Its `cabal-environment` object maps each variable that cabal added or changed to its value, so a user can run the suite outside cabal.
 Cabal composes the value of some variables from segments of its own and from the inherited value.

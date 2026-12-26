@@ -100,8 +100,9 @@ Cabal still builds every suite.
 A name that the project lacks exits with status 64 before the build for the tests.
 Standard error then shows a line such as `infector: unknown test suite: spec (the project has sample:test:doctests, sample:test:spec)`.
 
-The report lists the suites that ran.
+The native report lists the chosen suites.
 With `--suite`, `not-reached` means that no chosen suite reached the mutant, and another suite can still reach it.
+The score counts such a mutant as undetected, so it speaks for the chosen suites alone.
 A replay command repeats each `--suite`.
 
 ## Ignore a mutation with a reason
