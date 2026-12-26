@@ -21,7 +21,7 @@ import GHC.Core.TyCon (TyCon, isEnumerationTyCon, tyConArity, tyConDataCons)
 import GHC.Types.Name (getOccName, nameModule)
 import GHC.Types.Name.Occurrence (OccName, isSymOcc, mkDataOcc, mkVarOcc)
 import GHC.Unit.Types (Module, ghcInternalUnit, mkModule)
-import Infector.Protocol.OperatorCatalog (OperatorFamily (Arithmetic), OperatorSwap (swapBinding, swapOriginal, swapReplacement, swapVariant), PreludeBinding (BooleanConstructor, BooleanFunction, BoundedMethod, EqMethod, FoldableFunction, IntegralMethod, ListFunction, NumMethod, OrdMethod), familyName, familySwaps)
+import Infector.Protocol.OperatorCatalog (OperatorFamily (Arithmetic, EnumerationConstructor), OperatorSwap (swapBinding, swapOriginal, swapReplacement, swapVariant), PreludeBinding (BooleanConstructor, BooleanFunction, BoundedMethod, EqMethod, FoldableFunction, IntegralMethod, ListFunction, NumMethod, OrdMethod), familyName, familySwaps)
 import Language.Haskell.Syntax.Module.Name (mkModuleName)
 
 {- | One operator with the variants that the plugin embeds for it.
@@ -63,8 +63,11 @@ arithmeticCatalog = catalogFor Arithmetic
 
 -- | Combine the built-in operators with constructor swaps from the module's declarations.
 productCatalog :: [TyCon] -> [Catalog]
-productCatalog declarations = Catalog "condition-negation" [] : Catalog "enumeration-constructor" alternatives : map catalogFor [minBound .. maxBound]
+productCatalog declarations = map entry [minBound .. maxBound]
   where
+    entry family = case family of
+        EnumerationConstructor -> (catalogFor family){catalogVariants = alternatives}
+        _ -> catalogFor family
     alternatives =
         [ CatalogVariant "swap" (constructorName original) (constructorName replacement)
         | declaration <- declarations
