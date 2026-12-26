@@ -9,6 +9,7 @@ import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
+import Data.Typeable (typeOf)
 import Hedgehog (Gen, PropertyT, cover, evalEither, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
@@ -82,14 +83,15 @@ suiteRunTests =
         , testCase "bounds a mutant by the larger of a policy's floor and its factor times the slower baseline, rounded up and capped" $ do
             let policy :: String -> String -> Maybe DeadlinePolicy
                 policy factor floorSeconds = parseTimeoutFactor factor defaultDeadlinePolicy >>= parseTimeoutFloor floorSeconds
-                deadlines :: Maybe DeadlinePolicy -> Maybe [Int]
-                deadlines = fmap (\chosen -> map (deadlineUnder chosen) [0, 1666666666, 1666666667, 2000000000, 10 ^ (30 :: Int)])
+                deadlines = (>>= \chosen -> Just (map (deadlineUnder chosen) [0, 1666666666, 1666666667, 2000000000, 10 ^ (30 :: Int)]))
             deadlines (Just defaultDeadlinePolicy) @?= Just [5000000, 5000000, 5000001, 6000000, maxBound]
             deadlines (policy "1" "0") @?= Just [0, 1666667, 1666667, 2000000, maxBound]
             deadlines (policy "1.0000001" "0.000001") @?= Just [1, 1666667, 1666667, 2000001, maxBound]
             deadlines (policy "99999999999999999999" "0") @?= Just [0, maxBound, maxBound, maxBound, maxBound]
             deadlines (policy "1" "9223372036854.775806") @?= Just [maxBound - 1, maxBound - 1, maxBound - 1, maxBound - 1, maxBound]
             deadlines (policy "1" "99999999999999999999") @?= Just (replicate 5 maxBound)
+        , testCase "takes a baseline's time in nanoseconds and gives a deadline in microseconds, each in a type of its own" $
+            show (typeOf deadlineUnder) @?= "DeadlinePolicy -> Nanoseconds -> Microseconds"
         , testCase "reads the default's factor and floor from the values 3 and 5 in each spelling" $ do
             let bounds :: DeadlinePolicy -> (Rational, Integer)
                 bounds chosen = (deadlineFactor chosen, deadlineFloor chosen)

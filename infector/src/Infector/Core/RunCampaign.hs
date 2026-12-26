@@ -85,6 +85,7 @@ import Infector.Core.CampaignProgram (
 import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFailure, decodeCaptureFile)
 import Infector.Core.CaptureProtocol (RunId, runIdOf, saltLength, snapshotOf, snapshotVariables)
 import Infector.Core.CommandLine (Command (CampaignCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), RunSettings (RunSettings, runDeadlinePolicy, runJournal, runMinimumScore), UsageError (ConflictingReportDestination), parseCommandLine)
+import Infector.Core.Duration (Microseconds (microsecondsCount), Nanoseconds (Nanoseconds))
 import Infector.Core.ExitStatus (ExitStatus (Interrupted), scoredExitStatus)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy), waited)
 import Infector.Core.MutableSources (ComponentSources (sourcesComponent), MutableSources (mutablePaths), SourceComponent (Executable, ForeignLibrary, PublicLibrary, SubLibrary), candidatePaths, configuredSources, mutableSources, testsBuildLibrary)
@@ -461,7 +462,7 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
             tool <- digestOf <$!> readBytes executable
             executables <- traverse (digestOfFile . setupExecutable) setups
             let longest = Map.unionWith max firstDurations secondDurations
-                deadlines = fmap (deadlineUnder (runDeadlinePolicy settings)) longest
+                deadlines = fmap (microsecondsCount . deadlineUnder (runDeadlinePolicy settings) . Nanoseconds) longest
                 scheduled = Map.intersectionWith (,) numbered deadlines
                 measured = Set.fromDistinctAscList (firstMutant : rest)
                 reaching = fmap (Map.intersection scheduled) (Map.restrictKeys (Map.unionWith Map.union firstReach secondReach) measured)

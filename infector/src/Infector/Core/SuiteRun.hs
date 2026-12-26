@@ -25,12 +25,12 @@ import Data.Kind (Type)
 import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Ratio ((%))
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.CaptureProtocol (isInfectorName)
 import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor)
+import Infector.Core.Duration (Microseconds, Nanoseconds, cappedMicroseconds, roundedUp)
 import Infector.Core.EnvironmentChange (VariableChange)
 import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), interruptingSignalOf)
@@ -158,9 +158,9 @@ polledEnding deadline elapsed captured
     | captured > outputLimitBytes = Just ExceededOutputLimit
     | otherwise = Nothing
 
-{- | A suite's deadline in microseconds under this policy, from the nanoseconds of the suite's slower baseline.
+{- | A suite's deadline under this policy, from the time of the suite's slower baseline.
 It's the larger of the policy's floor and its factor times the baseline, rounded up to a whole microsecond.
-The largest 'Int' caps it.
+The largest 'Microseconds' caps it.
 -}
-deadlineUnder :: DeadlinePolicy -> Integer -> Int
-deadlineUnder policy nanoseconds = fromInteger (min (toInteger (maxBound :: Int)) (max (deadlineFloor policy) (ceiling (deadlineFactor policy * (nanoseconds % 1000)))))
+deadlineUnder :: DeadlinePolicy -> Nanoseconds -> Microseconds
+deadlineUnder policy time = max (cappedMicroseconds (deadlineFloor policy)) (roundedUp (deadlineFactor policy) time)
