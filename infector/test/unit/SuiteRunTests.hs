@@ -90,8 +90,9 @@ suiteRunTests =
             deadlines (policy "99999999999999999999" "0") @?= Just [0, maxBound, maxBound, maxBound, maxBound]
             deadlines (policy "1" "9223372036854.775806") @?= Just [maxBound - 1, maxBound - 1, maxBound - 1, maxBound - 1, maxBound]
             deadlines (policy "1" "99999999999999999999") @?= Just (replicate 5 maxBound)
-        , testCase "takes a baseline's time in nanoseconds and gives a deadline in microseconds, each in a type of its own" $
-            show (typeOf deadlineUnder) @?= "DeadlinePolicy -> Nanoseconds -> Microseconds"
+        , testCase "keeps a deadline and a time on the clock in the types of their units" $
+            (show (typeOf deadlineUnder), show (typeOf polledEnding))
+                @?= ("DeadlinePolicy -> Nanoseconds -> Microseconds", "Microseconds -> Nanoseconds -> Integer -> Maybe RunEnding")
         , testCase "reads the default's factor and floor from the values 3 and 5 in each spelling" $ do
             let bounds :: DeadlinePolicy -> (Rational, Integer)
                 bounds chosen = (deadlineFactor chosen, deadlineFloor chosen)

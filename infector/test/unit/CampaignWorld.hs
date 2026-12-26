@@ -92,6 +92,7 @@ import Infector.Core.CampaignProgram (
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture, WriteFailureMarker), decideCapture, failureMarkerContent)
+import Infector.Core.Duration (Microseconds (Microseconds), Nanoseconds (Nanoseconds, nanosecondsCount), inNanoseconds)
 import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy))
 import Infector.Core.ProcessEnding (ProcessEnding)
@@ -402,13 +403,13 @@ answer world step = case step of
 -- | Limit a suite run to its deadline and its output cap, as the interpreter's poll does, and advance the model clock by the time it took.
 timedRun :: World -> Int -> SuiteRun -> FilePath -> FilePath -> Either String (Maybe DeadlineRunEnding, World)
 timedRun world deadline run stdout stderr = do
-    let limit = 1000 * toInteger deadline
+    let limit = inNanoseconds (Microseconds deadline)
         ofRun :: Map String Integer -> Integer
         ofRun values = maybe 0 (\active -> Map.findWithDefault 0 active values) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
-        took = ofRun (worldDurations world)
-        ending started = maybe (deadlineRunEnding started) RunEndedAs (polledEnding deadline took (ofRun (worldOutputBytes world)))
+        took = Nanoseconds (ofRun (worldDurations world))
+        ending started = maybe (deadlineRunEnding started) RunEndedAs (polledEnding (Microseconds deadline) took (ofRun (worldOutputBytes world)))
     (started, later) <- runSuite world{worldDeadlines = deadline : worldDeadlines world} run stdout stderr
-    pure (fmap ending started, later{worldElapsed = worldElapsed later + min took limit})
+    pure (fmap ending started, later{worldElapsed = worldElapsed later + nanosecondsCount (min took limit)})
 
 {- | The ending of a run of a suite and the world after it, or nothing when the suite didn't start.
 The world checks the run's trace directory, its capture, and the rest of what the run assumes.

@@ -30,7 +30,7 @@ import Data.Text qualified as Text
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.CaptureProtocol (isInfectorName)
 import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor)
-import Infector.Core.Duration (Microseconds, Nanoseconds, cappedMicroseconds, roundedUp)
+import Infector.Core.Duration (Microseconds, Nanoseconds, cappedMicroseconds, inNanoseconds, roundedUp)
 import Infector.Core.EnvironmentChange (VariableChange)
 import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), interruptingSignalOf)
@@ -148,13 +148,13 @@ The tool's own code fixes it, so the journal's @tool@ input covers it.
 outputLimitBytes :: Integer
 outputLimitBytes = 67108864
 
-{- | What a poll decides for a running suite from its deadline in microseconds, the nanoseconds since its start, and the bytes of both output files.
+{- | What a poll decides for a running suite from its deadline, the time since its start, and the bytes of both output files.
 A run at or past its deadline timed out, whatever it wrote, since @timeout@ outranks @output-limit@ among the verdicts.
 Any other run beyond the cap exceeded the output limit, and every other run goes on.
 -}
-polledEnding :: Int -> Integer -> Integer -> Maybe RunEnding
+polledEnding :: Microseconds -> Nanoseconds -> Integer -> Maybe RunEnding
 polledEnding deadline elapsed captured
-    | elapsed >= 1000 * toInteger deadline = Just TimedOut
+    | elapsed >= inNanoseconds deadline = Just TimedOut
     | captured > outputLimitBytes = Just ExceededOutputLimit
     | otherwise = Nothing
 
