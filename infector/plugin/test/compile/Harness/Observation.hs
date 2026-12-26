@@ -16,9 +16,9 @@ module Harness.Observation (
     firstDifference,
 ) where
 
-import Control.Concurrent (ThreadId, forkFinally, killThread)
+import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar)
-import Control.Exception (SomeException, onException, throwIO)
+import Control.Exception (SomeException, bracketOnError, mask_, throwIO, try)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (traverse_)
@@ -93,12 +93,18 @@ observeRun (Deadline limit) executable arguments environment =
 
 {- | Runs each executable with its arguments as 'observeRun' does, all at the same time, and gives the observations in the order of the runs.
 Each run has the whole deadline from its own start, so runs that pass it cost the observer one deadline together, whatever their count.
-An exception ends every child that still runs before it reaches the caller.
+An exception reaches the caller after every child that still runs got the termination signal, also when it arrives between two starts.
 -}
 observeRuns :: Deadline -> [(FilePath, [String])] -> [(String, String)] -> IO [Observation]
-observeRuns deadline runs environment = do
-    observers <- traverse (\(executable, arguments) -> inThread (observeRun deadline executable arguments environment)) runs
-    traverse awaitThread observers `onException` traverse_ (\(thread, result) -> killThread thread *> readMVar result) observers
+observeRuns deadline runs environment = observeAfter [] runs
+  where
+    observeAfter :: [(ThreadId, MVar (Either SomeException Observation))] -> [(FilePath, [String])] -> IO [Observation]
+    observeAfter observers [] = traverse awaitThread (reverse observers)
+    observeAfter observers ((executable, arguments) : later) =
+        bracketOnError
+            (inThread (observeRun deadline executable arguments environment))
+            (\(thread, result) -> killThread thread *> readMVar result)
+            (\observer -> observeAfter (observer : observers) later)
 
 {- | A thread that reads the bytes of a handle to its end with no decoding.
 Each stream gets a reader of its own, so a child that fills one pipe can't block the reading of the other.
@@ -106,11 +112,13 @@ Each stream gets a reader of its own, so a child that fills one pipe can't block
 readToEnd :: Handle -> IO (ThreadId, MVar (Either SomeException ByteString))
 readToEnd = inThread . ByteString.hGetContents
 
--- | A thread that runs the action, with the variable that receives the action's result or its exception.
+{- | A thread that runs the action, with the variable that receives the action's result or its exception.
+An exception can interrupt the action even when the caller masks exceptions, so 'killThread' and the deadline of a run work there too.
+-}
 inThread :: IO a -> IO (ThreadId, MVar (Either SomeException a))
 inThread action = do
     result <- newEmptyMVar
-    thread <- forkFinally action (putMVar result)
+    thread <- mask_ (forkIOWithUnmask (\unmask -> try (unmask action) >>= putMVar result))
     pure (thread, result)
 
 -- | The result of the thread's action, or its exception again.
