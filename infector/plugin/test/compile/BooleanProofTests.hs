@@ -17,6 +17,7 @@ import GHC.Hs (GhcTc, HsExpr (HsIf, HsVar, XExpr), LHsExpr, XXExprGhcTc (ConLike
 import GHC.Parser.Annotation (HasAnnotation, noAnnSrcSpan)
 import GHC.Types.SrcLoc (GenLocated (L), generatedSrcSpan, mkGeneralSrcSpan)
 import GHC.Types.Var (varName)
+import Harness.LibDir (scriptProcess)
 import Harness.Workspace (Workspace (workspaceRoot), withWorkspace)
 import Hedgehog (Property, cover, forAll, property, withTests, (===))
 import Hedgehog.Gen qualified as Gen
@@ -28,7 +29,7 @@ import System.Directory (copyFile, createDirectoryIfMissing, doesFileExist, getP
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
-import System.Process (CreateProcess (cwd, env), callProcess, proc, readCreateProcessWithExitCode, readProcessWithExitCode)
+import System.Process (CreateProcess (cwd, env), callProcess, readCreateProcessWithExitCode, readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
@@ -197,7 +198,7 @@ The check accepts the shipped sources.
 It refuses a copy whose extraction file audits one theorem twice in place of another, leaves one theorem out, or audits one theorem twice.
 -}
 auditTest :: TestTree
-auditTest = testCase "refuses proof sources that swap, drop, or repeat an audited theorem" . withWorkspace $ \workspace -> do
+auditTest = testCase "refuses, under the compiler that built the suite, proof sources that swap, drop, or repeat an audited theorem" . withWorkspace $ \workspace -> do
     let root = workspaceRoot workspace
         tools = root </> "tools"
         extraction = root </> "proof" </> "Extract.v"
@@ -212,7 +213,8 @@ auditTest = testCase "refuses proof sources that swap, drop, or repeat an audite
     environment <- getEnvironment
     let path = tools <> ":" <> fromMaybe "" (lookup "PATH" environment)
         check = do
-            (code, _, _) <- readCreateProcessWithExitCode (proc "runghc" [script, "--write"]){cwd = Just root, env = Just (("PATH", path) : filter ((/= "PATH") . fst) environment)} ""
+            started <- scriptProcess script ["--write"]
+            (code, _, _) <- readCreateProcessWithExitCode started{cwd = Just root, env = Just (("PATH", path) : filter ((/= "PATH") . fst) environment)} ""
             pure code
     shipped <- TextIO.readFile extraction
     let auditing commands = Text.replace "Print Assumptions equivalent_sound.\n" commands shipped
