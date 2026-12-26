@@ -45,7 +45,7 @@ import Infector.Core.EnvironmentChange (
 import InterfaceUsageContract (interfaceUsageTests)
 import InterpreterFileContract (interpreterFileTests)
 import InterpreterGitContract (interpreterGitTests)
-import InterpreterInterruptionContract (interpreterInterruptionTests)
+import InterpreterInterruptionContract (checkCabalGrace, interpreterInterruptionTests)
 import InterpreterProgramContract (interpreterProgramTests)
 import InterpreterRunContract (interpreterRunTests)
 import InterruptedRunContract (interruptedRunTests)
@@ -65,11 +65,12 @@ import System.Directory (
     setOwnerExecutable,
     setPermissions,
  )
+import System.Environment (getArgs, getExecutablePath)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess), die)
 import System.FilePath (searchPathSeparator, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, defaultMain, testGroup)
-import Test.Tasty.HUnit (Assertion, HUnitFailure (HUnitFailure), assertBool, assertFailure, testCase, testCaseInfo, (@?=))
+import Test.Tasty.HUnit (Assertion, HUnitFailure (HUnitFailure), assertBool, assertEqual, assertFailure, testCase, testCaseInfo, (@?=))
 import WholeRunContract (wholeRunTests)
 
 {- | Sets the suite's own encodings to UTF-8 with round trips, so a lone surrogate in a string reaches a process as the byte it stands for.
@@ -80,6 +81,12 @@ main = do
     encoding <- mkTextEncoding "UTF-8//ROUNDTRIP"
     setFileSystemEncoding encoding
     setForeignEncoding encoding
+    arguments <- getArgs
+    if arguments == ["--check-cabal-grace"] then checkCabalGrace else runTests
+
+-- | Locate the executable that Cabal built for the whole runs.
+runTests :: IO ()
+runTests = do
     infector <- findExecutable "infector" >>= maybe (die "infector is not on the search path, but cabal puts it there because the suite names it in build-tool-depends") makeAbsolute
     defaultMain $
         testGroup
@@ -94,10 +101,21 @@ main = do
             , unexpectedFailureTest infector
             , runtimeOptionTests infector
             , testGroup "campaign interpreter" [interpreterFileTests, interpreterRunTests, interpreterProgramTests, interfaceUsageTests, interpreterInterruptionTests, interpreterGitTests]
+            , testCase "gives Cabal its full grace on a clock the test sets" cabalGrace
             , wholeRunTests infector
             , interruptedRunTests infector
             , waitTests
             ]
+
+{- | Runs the interpreter with a search path that names only the stand-in's directory.
+The other cases keep the search path that Cabal supplied.
+-}
+cabalGrace :: Assertion
+cabalGrace = withSystemTempDirectory "infector-cabal-grace" $ \temporary -> do
+    base <- canonicalizePath temporary
+    suite <- getExecutablePath
+    run <- runExactly suite base ["--check-cabal-grace"] [("PATH", base </> "tools")]
+    assertEqual (describeRun run) ExitSuccess (runExitCode run)
 
 {- | The wait that the cases share, on an event that never comes.
 The bound is a millisecond here, and the bound of the cases differs from it in its length alone.

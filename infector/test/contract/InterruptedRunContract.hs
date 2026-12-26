@@ -54,7 +54,7 @@ import Infector.Protocol.Manifest (MutantRecord, mutantRecordId)
 import Infector.Protocol.SourceText (sourceText)
 import InfectorRun (runInfector, runInfectorInterruptible)
 import InterpreterTree (expectedBytes)
-import StandInPipes (StandInPipes (pipesReleased), awaited, blockingLines, endedWithin, holdingLines, notedWithin, quoted, startChildren, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesReleased), awaited, blockingLines, endedWithin, holdingLines, quoted, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (doesFileExist, doesPathExist, getPermissions, renameFile, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath ((</>))
@@ -103,8 +103,8 @@ interruptedRunTests infector =
         | point <- [minBound .. maxBound]
         ]
             <> [ testCase "ends by a second signal at once when it comes a second after the first, while the lines of the first one wait for a full standard error, and leaves no process" (secondSignal infector)
-               , testCase "gives cabal's group SIGTERM first, and SIGKILL when the group outlives SIGTERM" (cabalAfterGrace infector)
-               , testCase "ends by a second signal a second or more after the first during cabal's build, and leaves no process of a group that outlives SIGTERM" (cabalSecondSignal infector)
+               , testCase "ends cabal's group even when the group ignores SIGTERM" (cabalAfterGrace infector)
+               , testCase "ends by the second signal while waiting to report the interruption of cabal's build" (cabalSecondSignal infector)
                , testCase "writes the native and the Stryker report of an interruption among the mutants' runs with each mutant left pending" (pendingReports infector)
                , testCase "completes a campaign that a signal reaches after its last run, with the lines and the report of a completed campaign, and then ends by that signal" (lateSignal infector)
                , testCase "ends a read of Git at the first signal while a process outside Git's group still holds its output" (heldGitOutput infector)
@@ -444,18 +444,17 @@ ignoredChildSignal infector = withProject $ \project -> do
     reportIs project ["layout-test"] statuses
 
 {- | Runs the standard scenario while cabal's group outlives @SIGTERM@, as the module "WholeRunContract" lets the held cabal stand-in do.
-The action gets the started run, the held stand-in's pipes, and the marker that notes each @SIGTERM@ of cabal's group.
+The action gets the started run and the held stand-in's pipes.
 The same command then completes with the report of a campaign that nothing interrupted.
 -}
-withOutlivingCabal :: FilePath -> (StandInPipes -> FilePath -> Interruptible -> IO ByteString) -> IO Run
+withOutlivingCabal :: FilePath -> (StandInPipes -> Interruptible -> IO ByteString) -> IO Run
 withOutlivingCabal infector action = withProject $ \project -> do
     (scenario, Measured statuses _ _) <- prepared infector project
     let arguments = campaignArguments project
         environment = scenarioEnvironment scenario
-        marker = projectExpect project </> "terminated-cabal"
     ByteString.writeFile (projectExpect project </> "outlives-cabal") ""
     run <- withStandInPipes (projectExpect project) "cabal" $ \pipes ->
-        runInfectorInterruptible DefaultSignals (action pipes marker) infector (projectRoot project) (projectDirectory project) arguments environment
+        runInfectorInterruptible DefaultSignals (action pipes) infector (projectRoot project) (projectDirectory project) arguments environment
     doesPathExist (projectReport project) >>= (@?= False)
     rerun <- runInfector infector (projectRoot project) (projectDirectory project) arguments environment
     completesWithReport (ExitFailure 1) rerun
@@ -463,36 +462,32 @@ withOutlivingCabal infector action = withProject $ \project -> do
     pure run
 
 {- | The first signal while cabal builds, whose group outlives @SIGTERM@.
-The marker shows that the group got @SIGTERM@ first, and the group's end shows that it got @SIGKILL@ later.
-The stand-in's note of @SIGTERM@ races infector's grace of two seconds, since no case can set the executable's clock.
+The group ignores @SIGTERM@ and holds its pipe until the supervisor ends it.
+The interpreter's clock tests check which signals the supervisor sends and when.
 The run then ends as any interruption before the mutants' runs does.
 -}
 cabalAfterGrace :: FilePath -> Assertion
 cabalAfterGrace infector = do
-    run <- withOutlivingCabal infector $ \pipes marker started -> do
-        _ <- startedWithin pipes
+    run <- withOutlivingCabal infector $ \pipes started -> do
+        startedWithin pipes >>= (@?= Just "cabal")
         send Alone Interrupt started
-        notedWithin marker >>= (@?= Just ["term"])
         endedWithin pipes >>= assertBool "expected cabal's group to end"
         drained started
     interruptedWith Interrupt BeforeMutantRuns run
 
-{- | A second signal while infector still ends cabal's group for the first one or waits to write its lines.
-The note of the first signal's @SIGTERM@ only orders the two signals, so the case doesn't check it.
-Infector's standard error is full before the first signal, so infector still waits when its grace ends before the second signal.
-The second signal thus ends infector, whatever delay the host adds.
+{- | A second signal after the first one has ended cabal's group.
+Infector's standard error is full before the first signal, so infector still waits to write its lines when the second signal arrives.
 -}
 cabalSecondSignal :: FilePath -> Assertion
 cabalSecondSignal infector = do
-    run <- withOutlivingCabal infector $ \pipes marker started -> do
-        _ <- startedWithin pipes
+    run <- withOutlivingCabal infector $ \pipes started -> do
+        startedWithin pipes >>= (@?= Just "cabal")
         interruptibleFill started
         send Alone Terminate started
-        _ <- notedWithin marker
+        endedWithin pipes >>= assertBool "expected cabal's group to end before the second signal"
         aSecondLater
         send Alone Interrupt started
         interruptibleEnded started >>= assertBool "expected infector to end at the second signal" . isJust
-        endedWithin pipes >>= assertBool "expected cabal's group to end by then"
         drained started
     endsWith (ExitFailure (negate (signalNumber Interrupt))) run
 

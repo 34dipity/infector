@@ -514,7 +514,7 @@ suiteStandIn project spelled actsFile =
 It and two children of its own hold the liveness pipe, and only the first child reads the release pipe.
 It writes the key into the start pipe and waits for the children, which end at the release.
 It then closes both pipes and goes on.
-When the expectations also hold the file @outlives-@ with the key, its group outlives @SIGTERM@ as 'StandInPipes.outlivingLines' says, with the marker @terminated-@ and the key.
+When the expectations also hold the file @outlives-@ with the key, the whole group ignores @SIGTERM@.
 -}
 heldLines :: String -> [String]
 heldLines key =
@@ -522,7 +522,6 @@ heldLines key =
     , "  [ -e \"$e/outlives-" <> key <> "\" ] && trap '' TERM"
     , "  exec 3> \"$e/alive-" <> key <> "\" 4< \"$e/release-" <> key <> "\""
     , "  read -r line <&4 | read -r line &"
-    , "  [ -e \"$e/outlives-" <> key <> "\" ] && trap 'printf \"%s\\\\n\" term >> \"$e/terminated-" <> key <> "\"' TERM"
     , "  printf '%s\\n' \"" <> key <> "\" > \"$e/started-" <> key <> "\""
     , "  wait \"$!\"; while [ \"$?\" -gt 128 ]; do wait \"$!\"; done"
     , "  exec 3>&- 4<&-"
