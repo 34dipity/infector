@@ -4,6 +4,7 @@
 module CommandLineTests (commandLineTests) where
 
 import Data.Foldable (for_)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Hedgehog (annotateShow, assert, forAll, property, withTests, (===))
@@ -18,7 +19,7 @@ import Infector.Core.CommandLine (
     PluginLocation (PluginLocation),
     ReportRequest (JsonReport, StrykerReport),
     RunOptions (RunOptions, optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince),
-    RunSettings (RunSettings, runMinimumScore),
+    RunSettings (RunSettings, runMinimumScore, runSuites),
     UsageError (
         EmptyValue,
         InvalidJobs,
@@ -156,7 +157,8 @@ commandLineTests =
                 parseCommandLine ["run", "--suite="] @?= Left (EmptyValue "--suite")
                 let selected = parseCommandLine (complete <> ["--suite", "layout:test:specs", "--suite=layout:test:doctests"])
                 parseCommandLine (complete <> ["--suite=layout:test:doctests", "--suite=layout:test:specs", "--suite", "layout:test:doctests"]) @?= selected
-                assertBool "the selection is part of the settings" (selected /= parseCommandLine complete)
+                fmap runSuites (settingsOf selected) @?= Just (Set.fromList ["layout:test:doctests", "layout:test:specs"])
+                fmap runSuites (settingsOf (parseCommandLine complete)) @?= Just Set.empty
             , parses "collects native and Stryker reports in the requested order" (complete <> ["--report", "stryker=stryker.json", "--report=json=native.json"]) (runOptions [StrykerReport "stryker.json", JsonReport "native.json"])
             , parses "reads a Git revision" (complete <> ["--since=HEAD~1"]) (runOptions []){optionSince = Just "HEAD~1"}
             , parses "reads no report when no --report appears" ["run", "--plugin-unit-id", "infector-plugin-0-inplace", "--plugin-package-db", "/work/db"] (runOptions [])

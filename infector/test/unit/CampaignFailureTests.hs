@@ -50,6 +50,7 @@ import Infector.Core.CampaignFailure (
         UndecodablePlan,
         UnexpectedCaptureEntry,
         UnknownLocalPackage,
+        UnknownTestSuite,
         UnknownTracedMutant,
         UnreadableFile,
         UnreadablePackage,
@@ -227,6 +228,8 @@ textFailures mutant =
     , \suite -> ForeignTracedName mutant suite "fedcba9876543210"
     , \suite -> SharedSuiteExecutable "/work/layout/layout-test" [suite, "layout:test:b"]
     , (`SuiteDidNotStart` "/work/layout/layout-test")
+    , (`UnknownTestSuite` ["layout:test:a"])
+    , \suite -> UnknownTestSuite "absent" [suite, "layout:test:b"]
     ]
 
 -- | Each failure with an absolute path in one place, which an absolute path's parser accepts with any character after its first slash.
@@ -241,7 +244,9 @@ sourceFailures =
     , (`DisagreeingManifests` ["/work/build/a.infector.json"])
     ]
 
--- | The exit status that each failure must have, where a failure without a row here is a usage error.
+{- | The exit status that each failure must have.
+The match names every constructor, so a new failure without a row here stops the build.
+-}
 expectedStatus :: CampaignFailure -> ExitStatus
 expectedStatus failure = case failure of
     MissingPackageDescription -> InfrastructureError
@@ -272,6 +277,8 @@ expectedStatus failure = case failure of
     InvalidGitReference _ -> UsageError
     MissingRequestedMutant _ -> UsageError
     RejectedRequestedMutant{} -> UsageError
+    UnknownLocalPackage _ -> UsageError
+    UnknownTestSuite _ _ -> UsageError
     InvalidReportSource _ -> InfrastructureError
     MutantWithoutStatus _ -> InfrastructureError
     SharedSuiteExecutable _ _ -> InfrastructureError
@@ -287,7 +294,6 @@ expectedStatus failure = case failure of
     PathNotUnicode _ -> InfrastructureError
     PathNotAbsolute _ -> InfrastructureError
     UnusableRandomBytes _ -> InfrastructureError
-    _ -> UsageError
 
 -- | One example of each failure, two of a failed baseline, with its rendering.
 examples :: IO [(CampaignFailure, Text)]
@@ -341,6 +347,7 @@ examples = do
         , (UnexpectedCaptureEntry ".0123456789abcdef.json4242.tmp", "infector: the capture directory holds .0123456789abcdef.json4242.tmp, which is neither a capture nor a failure marker")
         , (InvalidGitReference "missing", "infector: can't resolve the Git commit missing")
         , (UnknownLocalPackage "absent", "infector: unknown local package: absent")
+        , (UnknownTestSuite "absent" ["layout:test:a", "layout:test:b"], "infector: unknown test suite: absent (the project has layout:test:a, layout:test:b)")
         , (RejectedRequestedMutant mutant "span-text-mismatch" "preprocessed", "infector: mutant 0123456789abcdef was rejected: span-text-mismatch (preprocessed)")
         , (MissingRequestedMutant mutant, "infector: mutant 0123456789abcdef is absent from the current sources")
         , (InvalidReportSource other, "infector: can't locate the source text for the report in src/Other.hs")
