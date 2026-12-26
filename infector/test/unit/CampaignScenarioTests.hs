@@ -69,7 +69,7 @@ import Infector.Core.CampaignFailure (
         UnwritableFile
     ),
  )
-import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), SuiteOutputPaths (SuiteOutputPaths), request, temporaryPath)
+import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request, temporaryPath)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
@@ -465,7 +465,7 @@ cabalBeforeSession = do
 
 -- | Runs a suite whose two output files sit beside this trace directory.
 suiteBeside :: FilePath -> SuiteRun -> Program ()
-suiteBeside trace run = void $ request (RunSuite run (SuiteOutputPaths (trace <> ".stdout") (trace <> ".stderr")) id)
+suiteBeside trace run = void $ request (RunSuite run SuiteOutputPaths{suiteStandardOutput = trace <> ".stdout", suiteStandardError = trace <> ".stderr"} id)
 
 reusedTraceDirectory :: Assertion
 reusedTraceDirectory = do

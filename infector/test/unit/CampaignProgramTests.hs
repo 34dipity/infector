@@ -41,7 +41,7 @@ import Infector.Core.CampaignProgram (
         WriteFileDurably,
         WriteProgress
     ),
-    SuiteOutputPaths (SuiteOutputPaths),
+    SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput),
     abortLine,
     temporaryPath,
  )
@@ -59,8 +59,8 @@ campaignProgramTests =
             run <- either (assertFailure . show) (pure . RunId) (parseDigest "0123456789abcdef")
             [abortLine step | (step, _) <- requests run] @?= [line | (_, line) <- requests run]
         , testCase "gives each time of a request in the unit of its type" $
-            (show (typeOf (MonotonicNanoseconds @())), show (typeOf (ScheduledRun @())))
-                @?= ("(Nanoseconds -> ()) -> Step ()", "Microseconds -> SuiteRun -> SuiteOutputPaths -> (Nanoseconds -> Nanoseconds -> Waited (Maybe DeadlineRunEnding) -> ()) -> ScheduledRun ()")
+            (show (typeOf (MonotonicNanoseconds @())), show (typeOf (RunWithDeadline @())), show (typeOf (ScheduledRun @())))
+                @?= ("(Nanoseconds -> ()) -> Step ()", "Microseconds -> SuiteRun -> SuiteOutputPaths -> (Waited (Maybe DeadlineRunEnding) -> ()) -> Step ()", "Microseconds -> SuiteRun -> SuiteOutputPaths -> (Nanoseconds -> Nanoseconds -> Waited (Maybe DeadlineRunEnding) -> ()) -> ScheduledRun ()")
         , testCase "places the temporary file of a durable write beside the file, its name between a full stop and .tmp" $
             map temporaryPath ["/work/layout/dist-infector/infector/journal.jsonl", "journal.jsonl", "/journal.jsonl"]
                 @?= ["/work/layout/dist-infector/infector/.journal.jsonl.tmp", ".journal.jsonl.tmp", "/.journal.jsonl.tmp"]
@@ -106,4 +106,4 @@ campaignProgramTests =
     suiteAt executable = SuiteRun executable [] "/work/layout" Map.empty "/work/run/baseline/1"
 
     outputs :: SuiteOutputPaths
-    outputs = SuiteOutputPaths "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr"
+    outputs = SuiteOutputPaths{suiteStandardOutput = "/work/run/baseline/1.stdout", suiteStandardError = "/work/run/baseline/1.stderr"}

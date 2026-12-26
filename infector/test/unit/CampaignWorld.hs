@@ -88,7 +88,7 @@ import Infector.Core.CampaignProgram (
         WriteFileDurably,
         WriteProgress
     ),
-    SuiteOutputPaths (SuiteOutputPaths),
+    SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput),
     temporaryPath,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
@@ -372,8 +372,8 @@ answer world step = case step of
     ResolveGitCommit _ _ continue -> waitFor "ResolveGitCommit" continue (Left "the scenario supplied no Git revision")
     ReadChangedLines _ _ _ continue -> waitFor "ReadChangedLines" continue (Left "the scenario supplied no Git changes")
     MonotonicNanoseconds continue -> case worldClock world of
-        [] -> pure (continue (fromInteger (toInteger (length (worldLog world)) + worldElapsed world)), world)
-        now : later -> pure (continue (fromInteger now), world{worldClock = later})
+        [] -> pure (continue (Nanoseconds (toInteger (length (worldLog world)) + worldElapsed world)), world)
+        now : later -> pure (continue (Nanoseconds now), world{worldClock = later})
     RunWithDeadline deadline run outputs continue -> waitFor "RunWithDeadline" continue (timedRun world deadline run outputs)
     AwaitRun (first@(ScheduledRun deadline run outputs continue) :| others) -> do
         let traces = [runTraceDirectory suite | ScheduledRun _ suite _ _ <- first : others]
@@ -383,7 +383,7 @@ answer world step = case step of
         let action :: String
             action = if Map.member "INFECTOR_ACTIVE" (runEnvironment run) then "AwaitRun" else "AwaitBaseline"
         (ending, after) <- waitFor action id (timedRun observed deadline run outputs)
-        pure (continue (fromInteger start) (fromInteger (start + worldElapsed after - worldElapsed world)) ending, after)
+        pure (continue (Nanoseconds start) (Nanoseconds (start + worldElapsed after - worldElapsed world)) ending, after)
     WriteProgress written next -> pure (next, logged (WroteProgress written) world)
     RunSuite run outputs continue -> waitFor "RunSuite" continue (runSuite world run outputs)
   where
@@ -416,7 +416,7 @@ timedRun world deadline run outputs = do
 The world checks the run's trace directory, its capture, and the rest of what the run assumes.
 -}
 runSuite :: World -> SuiteRun -> SuiteOutputPaths -> Either String (Maybe ProcessEnding, World)
-runSuite world run (SuiteOutputPaths standardOutput standardError) = do
+runSuite world run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteStandardError = standardError} = do
     let environment = runEnvironment run
         view = RunView (runExecutable run) (runArguments run) (runWorkingDirectory run) (Map.toList environment) (runTraceDirectory run)
     trace <- maybe (Left "a suite run without INFECTOR_TRACE") Right (Map.lookup "INFECTOR_TRACE" environment)
