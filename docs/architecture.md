@@ -2403,12 +2403,14 @@ It comes a second or more after the group's end and ends infector at once.
 The test drains infector's standard error only after infector ended.
 An earlier drain could let infector end by the first signal before the second signal's handler ran.
 A signal after the last run lets infector write the lines and the report of a completed campaign, and infector then ends by that signal.
-Two runs hold a cabal stand-in whose group outlives `SIGTERM` and whose leader notes each `SIGTERM` in a file.
-After the first signal, the note appears and the group ends.
-The note races infector's own grace of two seconds, since the executable reads only the system's clock.
-A stand-in whose shell stalls for the whole grace thus writes no note and fails a correct run.
-After a second signal a second or more after the note, infector ends by the second signal and no process of the group stays.
-Infector's standard error is full there, so infector still waits when its grace ends before the second signal.
+Two runs hold a cabal stand-in whose entire group ignores `SIGTERM`.
+Both wait for the group's pipe to close after the first signal.
+One run fills infector's standard error before sending the first signal.
+Infector then waits to write its interruption message, and a second signal ends it.
+A separate test runs the interpreter's `RunCabal` request in a process whose search path names only the stand-in's directory.
+The test holds the supervisor's clock still until the stand-in records `SIGTERM`.
+It checks that the group survives until a nanosecond before the grace ends and that the supervisor ends the group at two seconds.
+The marker holds one line after the group ends.
 A Git stand-in leaves a process of another group holding its output, and infector still ends at the first signal.
 A plugin's build whose unfinished attempt resists its removal still ends by the signal that interrupted it.
 Other runs pin a hang-up and a termination signal that infector started with ignored, and a campaign that started with `SIGCHLD` ignored.

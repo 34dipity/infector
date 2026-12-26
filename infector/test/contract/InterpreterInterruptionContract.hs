@@ -6,7 +6,7 @@ A stand-in that blocks never ends by itself, and its pipes tell the test when it
 The test sets the supervisor's record and never signals a process itself.
 Every case that starts a process holds the process-wide lock, so no other test's child inherits the test's pipes.
 -}
-module InterpreterInterruptionContract (interpreterInterruptionTests) where
+module InterpreterInterruptionContract (checkCabalGrace, interpreterInterruptionTests) where
 
 import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
@@ -23,7 +23,7 @@ import Data.Word (Word64)
 import Infector.Adapter.CampaignInterpreter (interpret, interpretProjectWithin, performWithin)
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, diagnosedText, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
-import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request)
+import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunCabal, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
 import Infector.Core.Duration (Microseconds (Microseconds, microsecondsCount))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
@@ -32,7 +32,7 @@ import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRu
 import InterpreterTree (newCaseClock, readCaseClock, readFiveTimesMore, setCaseClock, withBase)
 import ProcessLock (exclusively)
 import StandInPipes (StandInPipes (pipesAlive, pipesRelease, pipesReleased, pipesStart, pipesStartEnd), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, patience, startedWithin, withStandInPipes, within)
-import System.Directory (createDirectory, doesPathExist, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
+import System.Directory (createDirectory, doesPathExist, getCurrentDirectory, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath (takeDirectory, (<.>), (</>))
 import System.IO (hClose, hFlush, hGetLine, hPutStrLn)
@@ -207,20 +207,33 @@ buildingTerminated = withBase $ \base -> withStandInPipes base "builder" $ \pipe
     noted <- notedWithin marker
     (line, answer, ended, noted) @?= (Just "builder", Right (Just Interrupt), True, Just ["terminated"])
 
+-- | The supervisor gives a building child the full grace.
+buildingAfterGrace :: Assertion
+buildingAfterGrace = withBase $ \base -> checkGrace base "stand-in" buildingWait
+
+{- | The interpreter chooses the same grace for 'RunCabal'.
+The suite starts a separate process whose search path names only the fresh directory below its working directory.
+-}
+checkCabalGrace :: Assertion
+checkCabalGrace = do
+    base <- (</> "tools") <$> getCurrentDirectory
+    createDirectory base
+    checkGrace base "cabal" $ \supervisor _ -> interruptionOf supervisor (AnyStep (RunCabal [] Map.empty base id))
+
 {- | A building stand-in whose group outlives @SIGTERM@, under the product's grace of two seconds on a clock that the case sets.
 The marker shows that @SIGTERM@ came first, and its one line after the group's end shows that the grace sent no further @SIGTERM@.
 The supervisor goes on reading its clock while the clock stands a nanosecond before the grace, and the wait answers once the clock reaches the grace.
 A supervisor that ends the group reads its clock at most four more times: once for the start of the grace, once as its wait ends, and twice as the wait's exception ends the child again.
 A supervisor that ended the group sooner would thus never give a fifth reading, and the case would fail at the wait for those readings.
 -}
-buildingAfterGrace :: Assertion
-buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
-    let executable = base </> "stand-in"
+checkGrace :: FilePath -> FilePath -> (Supervisor -> FilePath -> IO (Either String (Maybe InterruptingSignal))) -> Assertion
+checkGrace base name wait = withStandInPipes base "builder" $ \pipes -> exclusively $ do
+    let executable = base </> name
         marker = base </> "terminated"
     standIn executable (outlivingLines marker "builder" pipes)
     clock <- newCaseClock
     supervisor <- newSupervisorWithGrace (readCaseClock clock)
-    result <- blockedWait (buildingWait supervisor executable) pipes $ do
+    result <- blockedWait (wait supervisor executable) pipes $ do
         _ <- recordSignal supervisor Hangup
         notedWithin marker >>= (@?= Just ["term"])
         readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on from the grace's start"
