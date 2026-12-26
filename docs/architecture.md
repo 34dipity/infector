@@ -719,7 +719,7 @@ The projection of GHC's syntax onto terms lies outside the proofs, so property t
 One property generates pairs of Boolean terms and expects the checker to certify a pair exactly when the evaluator gives both terms the same outcome for every assignment.
 An assignment gives each input true, false, or a failure that names the input.
 Another property writes programs of Boolean functions from generated terms and compiles them with the plugin.
-It expects each projected term to be the term of a function or of a subterm.
+It expects each projected term in the Boolean notation to be the term of a function or of a subterm.
 It also expects each certified mutant to print the lines that the evaluator gives for the original terms.
 Three more properties generate pairs of scalar terms, of integer terms, and of guard paths, each with a reference evaluator over the integers.
 An assignment of those gives each input an integer or a failure that names the input.
