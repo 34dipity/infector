@@ -26,7 +26,7 @@ import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, changedRanges, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), CompilerSettings (CompilerSettings), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, changedRanges, compilerSettings, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, renderPluginLibraryFailure, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
@@ -124,6 +124,21 @@ pipelineTests =
                         , Left (UnservedToolchain olderGhc)
                         , Left (UnservedToolchain prerelease)
                         , Left (PluginProvisionFailed "cabal path reported no binary interface tag for ghc-9.14.2")
+                        ]
+            ]
+        , testGroup
+            "plugin library"
+            [ testCase "reads the library directory and the version from the settings of ghc --info" $
+                compilerSettings " [(\"Project name\",\"The Glorious Glasgow Haskell Compilation System\")\n ,(\"Project version\",\"9.14.2\")\n ,(\"LibDir\",\"/toolchain/lib\")\n ]\n"
+                    @?= Right (CompilerSettings "/toolchain/lib" "9.14.2")
+            , testCase "refuses settings without a library directory, without a version, with a malformed version, and in another syntax" $
+                map compilerSettings ["[(\"Project version\",\"9.14.2\")]", "[(\"LibDir\",\"/toolchain/lib\")]", "[(\"Project version\",\"9.14.x\"),(\"LibDir\",\"/toolchain/lib\")]", "LibDir: /toolchain/lib\n", ""]
+                    @?= replicate 5 (Left UnreportedSettings)
+            , testCase "gives each failure on the way to the shared library its own detail" $
+                map renderPluginLibraryFailure [UnreportedSettings, UnreadableRegistration (UnitId "infector-plugin-0-inplace"), NoSharedLibrary (UnitId "infector-plugin-0-inplace")]
+                    @?= [ "the selected GHC did not report its library directory and version"
+                        , "cannot read the registration for unit infector-plugin-0-inplace"
+                        , "no shared library for registered unit infector-plugin-0-inplace"
                         ]
             ]
         , testGroup

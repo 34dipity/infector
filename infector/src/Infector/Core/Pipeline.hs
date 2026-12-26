@@ -46,6 +46,8 @@ module Infector.Core.Pipeline (
     PluginLibraryFailure (..),
     renderPluginLibraryFailure,
     compilerSettings,
+    OperatingSystem (..),
+    candidateLibraries,
 ) where
 
 import Control.Monad (guard)
@@ -66,6 +68,9 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
+import Distribution.Parsec (simpleParsec)
+import Distribution.Pretty (prettyShow)
+import Distribution.Types.Version (Version)
 import Infector.Core.BuildPlan (BuildPlan, LocalTestSuite, UnitId (UnitId), decodeBuildPlan, localTestSuites)
 import Infector.Core.CabalInvocation (
     CabalTestRequest (
@@ -497,6 +502,22 @@ renderPluginLibraryFailure failure = case failure of
     UnreadableRegistration (UnitId unit) -> "cannot read the registration for unit " <> unit
     NoSharedLibrary (UnitId unit) -> "no shared library for registered unit " <> unit
 
--- | Stands in for the reader of the settings that @ghc --info@ prints, and refuses every output.
+{- | The settings that @ghc --info@ prints, a list of pairs of strings in the syntax of Haskell.
+They come from the first entries @LibDir@ and @Project version@.
+Another output than such a list, a list without one of the two entries, and a version that Cabal can't read fail with @UnreportedSettings@.
+-}
 compilerSettings :: String -> Either PluginLibraryFailure CompilerSettings
-compilerSettings _ = Left UnreportedSettings
+compilerSettings output = maybe (Left UnreportedSettings) Right $ do
+    settings <- readMaybe @[(String, String)] output
+    libraryDirectory <- lookup "LibDir" settings
+    version <- lookup "Project version" settings >>= simpleParsec @Version
+    pure (CompilerSettings libraryDirectory (Text.pack (prettyShow version)))
+
+-- | The name of an operating system as @System.Info@ spells it, such as @darwin@.
+type OperatingSystem :: Type
+newtype OperatingSystem = OperatingSystem String
+    deriving stock (Eq, Show)
+
+-- | Stands in for the reader of the registration that @ghc-pkg describe@ prints, and refuses every output.
+candidateLibraries :: OperatingSystem -> CompilerSettings -> UnitId -> String -> Either PluginLibraryFailure [FilePath]
+candidateLibraries _ _ unit _ = Left (UnreadableRegistration unit)
