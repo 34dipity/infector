@@ -8,10 +8,10 @@ Each run has a deadline, so a stand-in that never ends fails its test.
 -}
 module InterpreterRunContract (interpreterRunTests) where
 
-import Control.Concurrent (ThreadId, forkIO, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (IOException, SomeException, bracket, try)
-import Control.Monad (mfilter, unless, when)
+import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, try)
+import Control.Monad (mfilter)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (traverse_)
@@ -40,8 +40,7 @@ import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermi
 import System.FilePath ((</>))
 import System.Posix.Files (fileSize, getFileStatus, setFileMode)
 import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, dup, dupTo, fdToHandle, setFdOption, stdInput)
-import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
-import System.Posix.Types (ProcessID)
+import System.Posix.Signals (nullSignal, signalProcess)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase, (@?=))
@@ -59,7 +58,7 @@ interpreterRunTests =
         , testCase "gives each output stream of a suite with a deadline and of a concurrent suite the file of its name" namedOutputs
         , testCase "answers the status of a suite that exited with 0 and with 3, and the signal of a suite that killed itself" endings
         , testCase "answers that a suite didn't start for each failure before the process exists, and no process ran" notStarted
-        , testCase "ends the suite's process when an exception interrupts the wait, and passes the exception on" interruptedWait
+        , testCase "ends the suite and its children and reaps the suite when an exception interrupts the wait, and then passes the exception on" interruptedWait
         , testCase "ends a suite and its children once the supervisor's clock reaches the run's deadline and not a nanosecond sooner" deadlineEndsChild
         , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
         , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
@@ -388,43 +387,32 @@ notStarted = withBase $ \base -> do
         exists <- doesFileExist path
         if exists then ByteString.null <$> ByteString.readFile path else pure True
 
-{- | A stand-in writes its own process id into the per-test tree and then replaces itself with a sleep of ten minutes.
-A deadline of two seconds around the request interrupts the interpreter's wait.
-The deadline's exception must come through, so the result is the timeout and never a fixed line.
-The interpreter must end the process on the way, so the process vanishes within five seconds.
-The process counts as vanished when a signal of number 0 can't reach it, which also means that the interpreter reaped it.
-The case ends a process that the interpreter left behind, so no sleep outlives the case.
-It signals the process only while the process is still there, and never a process id of 1 or below, so a reused id stays safe.
+{- | A suite writes its process id and then blocks with two children, and the test ends the thread that waits for the suite.
+The exception must come through, so the result is the exception and never a fixed line.
+The interpreter reaps the process before it passes the exception on.
+A signal of number 0 reaches a process until its reap, so the one signal right after the result must reach none.
+The case never signals a process id of 1 or below.
 -}
 interruptedWait :: Assertion
-interruptedWait = withBase $ \base -> do
-    let suite = base </> "sleeping-suite"
+interruptedWait = withBase $ \base -> withStandInPipes base "interrupted" $ \pipes -> exclusively $ do
+    let suite = base </> "blocking-suite"
         processFile = base </> "suite-process"
-    standIn suite ["echo $$ > " <> quoted processFile, "exec /bin/sleep 600"]
-    result <- exclusively (timeout (2 * 1000000) (perform (RunSuite (plainRun base suite []) (outputsIn base) id)))
+    standIn suite (("echo $$ > " <> quoted processFile) : blockingLines "interrupted" pipes)
+    (waiting, result) <- inOwnThread (perform (RunSuite (plainRun base suite []) (outputsIn base) id))
+    startedWithin pipes >>= (@?= Just "interrupted")
     written <- expectedBytes processFile
     process <- maybe (assertFailure "expected the stand-in's process id above 1") (pure . fromIntegral) (mfilter (> 1) (processId (decodeUtf8Lenient written)))
-    gone <- goneWithin process (50 :: Int)
-    unless gone (endProcess process)
-    (either (const "a fixed line") (const "an answer") <$> result, gone) @?= (Nothing :: Maybe String, True)
+    within (killThread waiting) >>= (@?= Just ())
+    ending <- result
+    reached <- either (\(_ :: IOException) -> False) (const True) <$> try (signalProcess nullSignal process)
+    (ending, reached) @?= (Just (Left (show ThreadKilled)), False)
+    endedWithin pipes >>= assertBool "expected the suite's children to end with the suite"
   where
     -- The decimal number on the first line that the stand-in wrote, or nothing when that line holds anything else.
     processId :: Text -> Maybe Int
     processId text = case decimal (Text.takeWhile (/= '\n') text) of
         Right (number, "") -> Just number
         _ -> Nothing
-
-    -- Whether the process has vanished, asked every tenth of a second for this many tries.
-    goneWithin :: ProcessID -> Int -> IO Bool
-    goneWithin process tries = do
-        reached <- either (\(_ :: IOException) -> False) (const True) <$> try (signalProcess nullSignal process)
-        if not reached then pure True else if tries <= 0 then pure False else threadDelay 100000 >> goneWithin process (tries - 1)
-
-    -- Ends a process whose id exceeds 1 and that a signal of number 0 still reaches, and nothing else.
-    endProcess :: ProcessID -> IO ()
-    endProcess process = do
-        stillThere <- not <$> goneWithin process 0
-        when (process > 1 && stillThere) (either (\(_ :: IOException) -> ()) id <$> try (signalProcess sigKILL process))
 
 {- | The test holds a pipe whose writing end a child could inherit, and it starts a stand-in that marks its start and sleeps for three seconds.
 While the stand-in still runs, the test closes its own writing end and reads the pipe.
