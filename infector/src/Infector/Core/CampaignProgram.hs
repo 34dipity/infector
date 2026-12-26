@@ -15,9 +15,6 @@ module Infector.Core.CampaignProgram (
     SuiteOutputPaths (..),
     ScheduledRun (..),
     Step (..),
-    suiteRunStep,
-    deadlineRunStep,
-    scheduledSuiteRun,
     request,
     temporaryPath,
     abortLine,
@@ -34,7 +31,7 @@ import Data.Text qualified as Text
 import Infector.Core.BuildPlan (UnitId)
 import Infector.Core.CaptureProtocol (RunId)
 import Infector.Core.CommandLine (PluginLocation)
-import Infector.Core.Duration (Microseconds, Nanoseconds (Nanoseconds))
+import Infector.Core.Duration (Microseconds, Nanoseconds)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.Interruption (Waited)
 import Infector.Core.ProcessEnding (ProcessEnding)
@@ -90,13 +87,13 @@ data SuiteOutputPaths = SuiteOutputPaths
     }
 
 {- | One outstanding suite run with its deadline and its output files.
-The continuation receives the monotonic clock readings in nanoseconds around the run and the result that 'RunWithDeadline' would give.
+The continuation receives the monotonic clock readings before and after the run and the result that 'RunWithDeadline' would give.
 The trace directory identifies the run until the interpreter answers it.
 -}
 type ScheduledRun :: Type -> Type
 
 type role ScheduledRun representational
-data ScheduledRun next = ScheduledRun Microseconds SuiteRun SuiteOutputPaths (Integer -> Integer -> Waited (Maybe DeadlineRunEnding) -> next)
+data ScheduledRun next = ScheduledRun Microseconds SuiteRun SuiteOutputPaths (Nanoseconds -> Nanoseconds -> Waited (Maybe DeadlineRunEnding) -> next)
     deriving stock (Functor)
 
 {- | One request of a program, with what it needs and the continuation that takes its answer.
@@ -289,18 +286,6 @@ data Step next
       -}
       WriteProgress [Text] next
     deriving stock (Functor)
-
--- | The 'RunSuite' of a run with these output files.
-suiteRunStep :: SuiteRun -> SuiteOutputPaths -> (Waited (Maybe ProcessEnding) -> next) -> Step next
-suiteRunStep = RunSuite
-
--- | The 'RunWithDeadline' of a run with this deadline and these output files.
-deadlineRunStep :: Microseconds -> SuiteRun -> SuiteOutputPaths -> (Waited (Maybe DeadlineRunEnding) -> next) -> Step next
-deadlineRunStep = RunWithDeadline
-
--- | The 'ScheduledRun' of a run with this deadline and these output files.
-scheduledSuiteRun :: Microseconds -> SuiteRun -> SuiteOutputPaths -> (Nanoseconds -> Nanoseconds -> Waited (Maybe DeadlineRunEnding) -> next) -> ScheduledRun next
-scheduledSuiteRun deadline run outputs continue = ScheduledRun deadline run outputs (\start end -> continue (Nanoseconds start) (Nanoseconds end))
 
 -- | The program that performs one request and finishes with its answer.
 request :: Step a -> Program a

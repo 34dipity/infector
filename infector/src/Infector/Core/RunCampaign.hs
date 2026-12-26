@@ -44,7 +44,7 @@ import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
     Program (Finish),
     ProjectCompiler (ProjectCompiler, compilerAbiTag),
-    ScheduledRun,
+    ScheduledRun (ScheduledRun),
     Step (
         AppendDurably,
         AwaitRun,
@@ -74,15 +74,14 @@ import Infector.Core.CampaignProgram (
         ResolveGitCommit,
         ResolveReportDestination,
         RunCabal,
+        RunSuite,
+        RunWithDeadline,
         WriteFileAtomically,
         WriteFileDurably,
         WriteProgress
     ),
     SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput),
-    deadlineRunStep,
     request,
-    scheduledSuiteRun,
-    suiteRunStep,
  )
 import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFailure, decodeCaptureFile)
 import Infector.Core.CaptureProtocol (RunId, runIdOf, saltLength, snapshotOf, snapshotVariables)
@@ -667,7 +666,7 @@ measureConcurrently journaling sites start jobs alone heads reach = uncurry (rea
                         , completedEnd = ended
                         , completedAnswer = answer
                         }
-            pure (end, Map.insert mutant (scheduledSuiteRun deadline (mutantRun setup trace mutant) (mutantOutputs paths) completion) flights)
+            pure (end, Map.insert mutant (ScheduledRun deadline (mutantRun setup trace mutant) (mutantOutputs paths) completion) flights)
         Reused mutant suite ->
             let execution record = SuiteExecution (recordObservation record) (journalRunPaths root record)
              in pure (PhaseEnd statuses duplicates cut (maybe carried (\record -> carried{carriedExecutions = executed mutant suite (execution record) (carriedExecutions carried)}) (Map.lookup (mutant, suite) (journalingReused journaling))), flights)
@@ -712,7 +711,7 @@ interferingSuites directory jobs = check Set.empty Map.empty . zip [1 ..]
             let trace = baselineTraceDirectory directory index
                 output = baselineOutputPaths directory index
             prepareSuiteDirectories trace
-            check failing (Map.insert index (scheduledSuiteRun deadline (baselineRun setup trace) (baselineOutputs output) (\_ _ answer -> (index,suite,setupExecutable setup,) <$> answer)) flights) rest
+            check failing (Map.insert index (ScheduledRun deadline (baselineRun setup trace) (baselineOutputs output) (\_ _ answer -> (index,suite,setupExecutable setup,) <$> answer)) flights) rest
         _ -> case nonEmpty (Map.elems flights) of
             Nothing -> pure failing
             Just runs -> do
@@ -867,7 +866,7 @@ baseline run suite (number, setup) = do
         output = baselineOutputPaths run number
     prepareSuiteDirectories trace
     start <- ask (MonotonicNanoseconds id)
-    ending <- decided . startedSuite suite (setupExecutable setup) =<< await (suiteRunStep (baselineRun setup trace) (baselineOutputs output) id)
+    ending <- decided . startedSuite suite (setupExecutable setup) =<< await (RunSuite (baselineRun setup trace) (baselineOutputs output) id)
     decided (requireBaselineSuccess suite ending output)
     end <- ask (MonotonicNanoseconds id)
     traced <- ask (DirectoryEntries trace id)
@@ -938,7 +937,7 @@ mutantPhase journaling sites = phase Nothing Map.empty
                     trace = mutantRunTrace paths
                 prepareSuiteDirectories trace
                 before <- ask (MonotonicNanoseconds id)
-                answer <- ask (deadlineRunStep deadline (mutantRun setup trace mutant) (mutantOutputs paths) id)
+                answer <- ask (RunWithDeadline deadline (mutantRun setup trace mutant) (mutantOutputs paths) id)
                 case answer of
                     InterruptedBy signal -> pure (PhaseEnd statuses Map.empty (Just signal) carried)
                     Answered started' -> do

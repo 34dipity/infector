@@ -486,9 +486,9 @@ A run stays in the map until the interpreter takes its completion, which may wai
 type Workers :: Type
 data Workers = Workers (IORef (Map FilePath ThreadId)) (Chan (FilePath, Either SomeException ScheduledAnswer))
 
--- | The monotonic readings in nanoseconds before the start and after the wait, and the answer that 'RunWithDeadline' would give.
+-- | The monotonic readings before the start and after the wait, and the answer that 'RunWithDeadline' would give.
 type ScheduledAnswer :: Type
-type ScheduledAnswer = (Integer, Integer, Waited (Maybe DeadlineRunEnding))
+type ScheduledAnswer = (Nanoseconds, Nanoseconds, Waited (Maybe DeadlineRunEnding))
 
 {- | Give the action its own workers and stop any that remain when it ends.
 Each worker ends its child's group before it delivers its one answer.
@@ -541,9 +541,9 @@ startWorker supervisor (Workers running completions) (ScheduledRun deadline run 
   where
     measured :: IO ScheduledAnswer
     measured = do
-        start <- toInteger <$> getMonotonicTimeNSec
+        start <- monotonicReading
         reply <- waiting supervisor (attempt >>= maybe (interruptIfRecorded supervisor >> attempt) (pure . Just))
-        finish <- toInteger <$> getMonotonicTimeNSec
+        finish <- monotonicReading
         pure (start, finish, reply)
 
     attempt :: IO (Maybe DeadlineRunEnding)

@@ -59,7 +59,8 @@ campaignProgramTests =
             run <- either (assertFailure . show) (pure . RunId) (parseDigest "0123456789abcdef")
             [abortLine step | (step, _) <- requests run] @?= [line | (_, line) <- requests run]
         , testCase "gives each time of a request in the unit of its type" $
-            show (typeOf (MonotonicNanoseconds @())) @?= "(Nanoseconds -> ()) -> Step ()"
+            (show (typeOf (MonotonicNanoseconds @())), show (typeOf (ScheduledRun @())))
+                @?= ("(Nanoseconds -> ()) -> Step ()", "Microseconds -> SuiteRun -> SuiteOutputPaths -> (Nanoseconds -> Nanoseconds -> Waited (Maybe DeadlineRunEnding) -> ()) -> ScheduledRun ()")
         , testCase "places the temporary file of a durable write beside the file, its name between a full stop and .tmp" $
             map temporaryPath ["/work/layout/dist-infector/infector/journal.jsonl", "journal.jsonl", "/journal.jsonl"]
                 @?= ["/work/layout/dist-infector/infector/.journal.jsonl.tmp", ".journal.jsonl.tmp", "/.journal.jsonl.tmp"]
