@@ -43,9 +43,8 @@ The plan includes support for stack projects.
 Optional adapters for tasty and hspec would select individual test cases through each framework's existing command-line arguments, using per-test-case reach records.
 A suite without an adapter keeps suite-level runs.
 Reuse of journaled runs across source changes would key each record by the hash of its mutable file instead of the whole `sources` input.
-The first campaign's unit leaves one limit of the process to the supervisor's unit, without tests.
 Infector doesn't handle its own start with one of its three standard descriptors closed, so a file that it opens could receive that number.
-The supervisor's unit opens the null device at each closed standard descriptor at the start.
+The supervisor would open the null device at each closed standard descriptor at the start, and a test would pin such a start.
 
 ## Reports
 
@@ -88,7 +87,8 @@ The search for the unit that owns a file reads no Windows spelling of a path.
 
 ## Verification
 
-The composed and removed channels with the real cabal stay with the zero-configuration unit, since that cabal changed no search path and removed nothing in the verifier's gate.
+With the real cabal, no test covers a variable that cabal composes from segments or removes.
+A stand-in for cabal covers both in the whole runs of `infector-contract-test`.
 Testing on native Linux under a non-UTF-8 locale remains part of the platform work.
 The [record on opaque processes](adr/run-test-suites-as-opaque-processes.md) names three more checks with the real cabal that have no confirmation yet.
 They cover the spellings of a subdirectory and of a project with more than one package, the process groups, and the end of a grandchild.
