@@ -113,6 +113,7 @@ library internal
     Infector.Core.CaptureProtocol
     Infector.Core.CaptureWrapper
     Infector.Core.CommandLine
+    Infector.Core.Duration
     Infector.Core.EnvironmentChange
     Infector.Core.ExitStatus
     Infector.Core.InertText
