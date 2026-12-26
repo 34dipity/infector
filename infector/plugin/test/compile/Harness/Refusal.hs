@@ -14,6 +14,8 @@ data HarnessRefusal
       The directory comes first, and the unit id second.
       -}
       LibDirMismatch FilePath String [FilePath]
+    | -- | The GHC that compiled this suite has no executable at this path, which stands beside its library directory.
+      MissingExecutable FilePath
     | -- | The working directory, which this names, has no @fixtures@ directory, so it isn't the plugin package directory.
       MissingFixtures FilePath
     | -- | GHC left these arguments of the session's flags unparsed, or warned about the flags with this rendered message.
@@ -32,6 +34,8 @@ instance Exception HarnessRefusal where
                 <> "; missing: "
                 <> unwords missing
                 <> "; rebuild the suite with the GHC that cabal uses"
+        MissingExecutable executable ->
+            "harness: refusing to run, because the GHC that compiled this suite has no executable at " <> executable
         MissingFixtures directory ->
             "harness: refusing to run in "
                 <> directory

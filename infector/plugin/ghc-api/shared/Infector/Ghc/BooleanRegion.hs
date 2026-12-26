@@ -12,14 +12,15 @@ import Data.Foldable (foldrM, toList)
 import Data.Kind (Type)
 import Data.List (tails)
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import GHC.Builtin.Names (fromIntegerName, gHC_CLASSES, gHC_INTERNAL_BASE, gHC_INTERNAL_NUM, gHC_INTERNAL_NUM_INTEGER, negateName)
-import GHC.Builtin.Types (boolTy, charTy, falseDataCon, falseDataConId, intTy, integerTy, ordEQDataCon, ordGTDataCon, ordLTDataCon, trueDataCon, trueDataConId, wordTy)
+import GHC.Builtin.Types (boolTy, charTy, falseDataCon, falseDataConId, intTy, integerTy, ordEQDataCon, ordGTDataCon, ordLTDataCon, trueDataCon, trueDataConId, unitDataConId, wordTy)
 import GHC.Core (Expr (Var))
 import GHC.Core.ConLike (ConLike (RealDataCon))
 import GHC.Core.Predicate (getClassPredTys_maybe)
@@ -31,6 +32,7 @@ import GHC.Driver.Env (HscEnv (hsc_plugins), hsc_units)
 import GHC.Driver.Plugins (Plugins (externalPlugins, loadedPlugins, staticPlugins))
 import GHC.Driver.Session (GeneralFlag (Opt_EnableRewriteRules, Opt_Hpc, Opt_InsertBreakpoints), gopt)
 import GHC.Hs (AbsBinds (abs_ev_vars), ExprLStmt, GRHS (GRHS), GhcTc, HsExpr (HsApp, HsCase, HsIf, HsLit, HsOverLit, HsPar, HsVar, NegApp, OpApp, XExpr), HsLit (HsChar, HsInt), HsOverLit (OverLit), HsThingRn (OrigExpr), LGRHS, LHsExpr, LMatch, MatchGroup (MG), OverLitTc (OverLitTc), StmtLR (BodyStmt), SyntaxExprTc (SyntaxExprTc), XXExprGhcTc (ConLikeTc, ExpandedThingTc))
+import GHC.HsToCore.Utils (isTrueLHsExpr)
 import GHC.Parser.Annotation (getLocA, noLocA)
 import GHC.Platform (platformWordSizeInBytes)
 import GHC.Platform.Ways (Way (WayProf), hasWay)
@@ -310,13 +312,18 @@ switchMarkers guards node
     | Just _ <- cast node :: Maybe Id = []
     | otherwise = concat (gmapQ (switchMarkers guards) node)
 
--- | Project the alternatives with a distinct destination for failure of the final guard.
+{- | Project the alternatives onto nested conditions that end at the failure of the last guard.
+A failure that a run can reach leaves the alternatives, so it takes an expression that no notation reads as a result.
+A last guard that always holds hides its failure, and @False@ keeps such a list in the Boolean notation.
+-}
 guardedTree :: NonEmpty (LGRHS GhcTc (LHsExpr GhcTc)) -> Maybe (LHsExpr GhcTc)
 guardedTree (_ :| []) = Nothing
-guardedTree alternatives = foldrM alternative sentinel alternatives
+guardedTree alternatives = foldrM alternative (variable (if holds (NonEmpty.last alternatives) then falseDataConId else unitDataConId)) alternatives
   where
-    sentinel :: LHsExpr GhcTc
-    sentinel = noLocA (HsVar noExtField (noLocA falseDataConId))
+    holds :: LGRHS GhcTc (LHsExpr GhcTc) -> Bool
+    holds (L _ (GRHS _ stmts _)) = all (maybe False (isJust . isTrueLHsExpr) . condition) stmts
+    variable :: Id -> LHsExpr GhcTc
+    variable = noLocA . HsVar noExtField . noLocA
     alternative :: LGRHS GhcTc (LHsExpr GhcTc) -> LHsExpr GhcTc -> Maybe (LHsExpr GhcTc)
     alternative (L _ (GRHS _ stmts body)) fallback = do
         conditions <- traverse condition stmts
@@ -327,7 +334,7 @@ guardedTree alternatives = foldrM alternative sentinel alternatives
     condition (L _ (BodyStmt _ test _ _)) = Just test
     condition _ = Nothing
     conjunction :: LHsExpr GhcTc -> LHsExpr GhcTc -> LHsExpr GhcTc
-    conjunction l r = noLocA (HsIf noExtField l r sentinel)
+    conjunction l r = noLocA (HsIf noExtField l r (variable falseDataConId))
 
 projectPath :: ScalarEvidence -> Projection
 projectPath evidence guards active = walk

@@ -21,7 +21,7 @@ import GHC.Core.TyCon (TyCon, isEnumerationTyCon, tyConArity, tyConDataCons)
 import GHC.Types.Name (getOccName, nameModule)
 import GHC.Types.Name.Occurrence (OccName, isSymOcc, mkDataOcc, mkVarOcc)
 import GHC.Unit.Types (Module, ghcInternalUnit, mkModule)
-import Infector.Protocol.OperatorCatalog (OperatorFamily (Arithmetic), OperatorSwap (swapBinding, swapOriginal, swapReplacement, swapVariant), PreludeBinding (BooleanConstructor, BooleanFunction, BoundedMethod, EqMethod, FoldableFunction, IntegralMethod, ListFunction, NumMethod, OrdMethod), familyName, familySwaps)
+import Infector.Protocol.OperatorCatalog (OperatorFamily (Arithmetic, BooleanConnective, BooleanConstant, ComparisonBoundary, ComparisonNegation, ConditionNegation, EnumerationConstructor, Extremum, FoldMonoid, IntegralDivision, ListSlice), OperatorSwap (swapBinding, swapOriginal, swapReplacement, swapVariant), PreludeBinding (BooleanConstructor, BooleanFunction, BoundedMethod, EqMethod, FoldableFunction, IntegralMethod, ListFunction, NumMethod, OrdMethod), familyName, familySwaps)
 import Language.Haskell.Syntax.Module.Name (mkModuleName)
 
 {- | One operator with the variants that the plugin embeds for it.
@@ -30,8 +30,10 @@ The catalog supplies the defining module and namespace of both names.
 -}
 type Catalog :: Type
 data Catalog = Catalog
-    { catalogOperator :: Text
-    -- ^ The operator's id, such as @arithmetic-operator@.
+    { catalogFamily :: OperatorFamily
+    -- ^ The operator that decides which candidates the plugin looks for beside those of the variants.
+    , catalogOperator :: Text
+    -- ^ The operator's id in a manifest, such as @arithmetic-operator@.
     , catalogVariants :: [CatalogVariant]
     }
 
@@ -63,8 +65,20 @@ arithmeticCatalog = catalogFor Arithmetic
 
 -- | Combine the built-in operators with constructor swaps from the module's declarations.
 productCatalog :: [TyCon] -> [Catalog]
-productCatalog declarations = Catalog "condition-negation" [] : Catalog "enumeration-constructor" alternatives : map catalogFor [minBound .. maxBound]
+productCatalog declarations = map entry [minBound .. maxBound]
   where
+    entry family = case family of
+        EnumerationConstructor -> (catalogFor family){catalogVariants = alternatives}
+        ConditionNegation -> catalogFor family
+        Arithmetic -> catalogFor family
+        ComparisonBoundary -> catalogFor family
+        ComparisonNegation -> catalogFor family
+        BooleanConnective -> catalogFor family
+        FoldMonoid -> catalogFor family
+        ListSlice -> catalogFor family
+        IntegralDivision -> catalogFor family
+        BooleanConstant -> catalogFor family
+        Extremum -> catalogFor family
     alternatives =
         [ CatalogVariant "swap" (constructorName original) (constructorName replacement)
         | declaration <- declarations
@@ -77,7 +91,7 @@ productCatalog declarations = Catalog "condition-negation" [] : Catalog "enumera
     constructorName constructor = CatalogName (nameModule (dataConName constructor)) (getOccName constructor)
 
 catalogFor :: OperatorFamily -> Catalog
-catalogFor family = Catalog (familyName family) (map variant (familySwaps family))
+catalogFor family = Catalog family (familyName family) (map variant (familySwaps family))
   where
     variant entry =
         let name = bindingName (swapBinding entry)

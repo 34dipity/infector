@@ -716,7 +716,7 @@ The projection of GHC's syntax onto terms lies outside the proofs, so property t
 One property generates pairs of Boolean terms and expects the checker to certify a pair exactly when the evaluator gives both terms the same outcome for every assignment.
 An assignment gives each input true, false, or a failure that names the input.
 Another property writes programs of Boolean functions from generated terms and compiles them with the plugin.
-It expects each projected term to be the term of a function or of a subterm.
+It expects each projected term in the Boolean notation to be the term of a function or of a subterm.
 It also expects each certified mutant to print the lines that the evaluator gives for the original terms.
 Three more properties generate pairs of scalar terms, of integer terms, and of guard paths, each with a reference evaluator over the integers.
 An assignment of those gives each input an integer or a failure that names the input.
@@ -726,15 +726,26 @@ They expect the evaluator's answer for two numbers, for two comparisons of the s
 Both properties require pairs with a negative literal and pairs that differ in the boundary of one relation alone.
 The guard path property also requires pairs that the evaluator separates by the place of an end alone, where both paths reach ends of the same mark.
 A further property writes programs of integer calculations, scalar numbers, and guard paths from generated terms and compiles them with the plugin.
-Ten functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
-Those ten hold a negation, guards that end at `otherwise`, a match on the truth values, and arguments of `Int`, `Word`, `Char`, and `Bool`.
+Eleven functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
+Those eleven hold a negation, a match on the truth values, guards that end at `otherwise` in a function and in a multi-way `if`, and arguments of `Int`, `Word`, and `Char`.
+One of them takes a `Bool` beside two arguments that both have type `Integer`, `Int`, `Word`, or `Char`.
 Four more functions come from the generators without such a promise: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 The property expects each projected term to be a reading of a part of one function, and each certified mutant to print the lines of the evaluators.
 The plugin proves a mutant of a path beyond 64 tokens in the branch notation, which the property passes over and a separate case pins.
 It also runs both mutants of each pair proof and expects the same lines from both.
+Fixed cases pin the forms that the projection refuses, and each case compares all certified terms with an exact list and holds a mutant that the plugin does certify.
+No proof reads a single guarded alternative, a pattern guard, a `let` guard, or a call of `id` that the source holds.
+None reads a negation over `Int` or `Word`, or a sum or a difference over `Int`, `Word`, or a `Char` with an instance of `Num` in the program.
+None reads a literal of `Int` or `Word` at 2 to the power 256, a term with nine names, or an integer term of 65 tokens.
+A proof also keeps the failure of a last guard apart from the result `False`.
+No written program gives a proof the literal node `HsInt`.
+GHC builds that node in derived code, in the bindings of type representations, in the witness of an overloaded literal, and as the length for `fromListN`.
+Derived code compares such a node with an `Int`, but the plugin passes over the bindings that GHC generates.
 A copy of the sources whose checker read the strict relation of a guard path as the inclusive one failed the guard path property.
 A copy that read `l` of an integer comparison as the strict relation failed the integer property.
 A copy whose projection wrote a tested end, or a changed end, as a kept end failed the program property.
+A copy that ignored a pattern guard certified a mutant that prints other lines, and it failed the case of that form.
+The same happened to a copy that read machine arithmetic as that of the integers and to one that gave a ninth name the slot of another.
 Tests compare the parallel schedule with the serial model across every completion order of small generated campaigns.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
 The [switch coverage decision](adr/check-every-switch-before-skipping-tests.md) extends the [Boolean equivalence decision](adr/prove-boolean-equivalence-before-running-a-mutant.md).
@@ -915,6 +926,8 @@ It depends only on GHC boot packages.
 The internal library `ghc-api` is the only library that depends on the `ghc` library, and it also depends on `ghc-boot` for the names of the language extensions.
 It holds the traversal in `Infector.Ghc.Ast`, the synthesis in `Infector.Ghc.Switch`, the decision in `Infector.Ghc.CandidateDecision`, and the catalog in `Infector.Ghc.Catalog`.
 A catalog names each operator and identifies the original and replacement names by defining module, spelling, and namespace.
+The closed type `OperatorFamily` of the library `protocol` holds every operator of the built-in catalog, and `familyName` gives the id of each one.
+The plugin looks for conditions to negate when a catalog holds an entry of the family `ConditionNegation`.
 The built-in catalog records the Prelude binding for each pair.
 The `extremum` operator resolves its three pairs through the `Ord`, `Foldable`, and `Bounded` classes.
 Each replacement keeps the type arguments and dictionaries of the original occurrence.
@@ -939,6 +952,10 @@ Conditionals on the compiler's version in the package description select the dir
 No module uses conditional compilation.
 The one variant module, `Infector.Ghc.Syntax`, differs in each series, so `ghc-api/ghc-9.10`, `ghc-api/ghc-9.12`, and `ghc-api/ghc-9.14` each hold a copy.
 It reads GHC's expressions and statements into the forms of `Infector.Ghc.ExpressionForm`, which the traversal in `Infector.Ghc.Ast` matches.
+A form names what a node is and holds the children that the traversal can enter, and no variant states what the traversal does with a node.
+Two declarations of `Infector.Ghc.ExpressionForm` decide that for all three series.
+For a shape around one expression, `treatment` enters the expression, passes over the node, or lists the node as a skipped region with a reason.
+For a shape without a child, `omission` passes over the node or lists it with a reason, and its type leaves no way to enter the node.
 Each variant names every constructor of GHC's expression and statement types, and the traversal names every form, so a constructor that a later GHC adds stops the compilation.
 Under GHC 9.10, the extension constructor of a typechecked statement has a strict field without values.
 GHC 9.10 reports an alternative for that constructor as redundant, so the variant for GHC 9.10 leaves the constructor out.
@@ -2814,7 +2831,7 @@ It times ordinary and instrumented `ghc -O1 -c -fforce-recomp` builds of the sam
 Every instrumented build must report one addition-to-subtraction mutation on each expected line.
 The benchmark fails if the manifest lists rejected candidates or skipped regions.
 After warming both builds, the benchmark alternates which runs first across three measured pairs.
-The median ratio of instrumented to ordinary elapsed time must be at most three.
+The median ratio of instrumented to ordinary elapsed time must be at most three for this module.
 On macOS arm64 with GHC 9.14.1, the median fell from 3.44 to 2.86 when guards shared the IO runner and id decoder.
 For primitive `Int` and `Word` arithmetic with a constant, an optimized build can select a signed offset before evaluating the operand.
 GHC emits one arithmetic operation for both alternatives, as described in [Select machine offsets after GHC simplifies arithmetic](adr/select-machine-offsets-after-ghc-simplifies-arithmetic.md).
@@ -2828,6 +2845,11 @@ The three ratios with GHC 9.14.2 were 2.475, 2.447, and 2.508.
 The caller allocated 5,080 bytes at both iteration counts with GHC 9.14.2.
 Experiment 2 measured such a module at 2.2 times the plain compile time at `-O1` and 4.5 times at `-O0`, with an object file about four times as large.
 The design accepts the cost at `-O0` as known and records it.
+
+After the ratio and the allocation passed their limits, the same benchmark measures a second module, which turns on `CPP` and holds 200 functions of the same form.
+The plugin replays the preprocessor over that module for each candidate.
+The checks of the manifests apply to the second module too, but its ratio has no budget.
+The last line of the output gives both median ratios, each with its count of candidates.
 
 Proof search timings compare the extracted checker at `2538a7a` with the reachable decision checker on macOS arm64 using GHC 9.14.1 at `-O1`.
 Elapsed times include process startup.

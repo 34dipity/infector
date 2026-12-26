@@ -5,9 +5,10 @@ The oracle's cases build observations by hand, and the cases of the observer run
 -}
 module ObservationTests (observationTests) where
 
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (when)
+import Control.Exception (throwIO, try)
+import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
@@ -22,6 +23,7 @@ import Harness.Observation (
     comparisonDeadline,
     firstDifference,
     observeRun,
+    observeRuns,
  )
 import Harness.Session (Harness, Optimisation)
 import Harness.Workspace (Workspace (workspaceUnitId), copyFixture, withWorkspace)
@@ -33,7 +35,9 @@ import SwitchPrograms (Program (Program, programBaseline, programDirectory, prog
 import System.Directory (doesFileExist)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
+import System.IO.Error (ioeGetErrorString)
 import System.IO.Temp (withSystemTempDirectory)
+import System.IO.Unsafe (unsafeInterleaveIO)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
@@ -110,7 +114,48 @@ runTests =
         , testCase "observes a run that outlives its deadline as past it within a bound, and the child's process is gone afterwards" endlessRun
         , testCase "observes a run under a deadline of zero as past it at once, and the child's process is gone afterwards" (nonPositiveDeadline 0)
         , testCase "observes a run under a negative deadline as past it at once, and the child's process is gone afterwards" (nonPositiveDeadline (-1))
+        , testCase "observes runs at the same time, so runs that wait for each other all finish, and gives the observations in their order" simultaneousRuns
+        , testCase "ends the child of a started run when an exception arrives before the start of the next run" exceptionBetweenStarts
         ]
+
+{- | A list of runs that throws after its first run, and only once that run's child has written its process id.
+The child loops for fifteen seconds, so it's gone within two seconds only when the observer ended it.
+-}
+exceptionBetweenStarts :: Assertion
+exceptionBetweenStarts = withSystemTempDirectory "infector-observation" $ \directory -> do
+    let processFile = directory </> "child.pid"
+        childStarted = doesFileExist processFile >>= \started -> unless started (threadDelay 10000 *> childStarted)
+    later <- unsafeInterleaveIO (childStarted *> throwIO (userError "no further run"))
+    observed <- timeout bound (try (observeRuns comparisonDeadline (("/bin/sh", ["-c", script, "sh", processFile]) : later) searchPath))
+    case observed of
+        Just (Left failure) -> ioeGetErrorString failure @?= "no further run"
+        Just (Right observations) -> assertFailure ("expected the exception of the list, got " <> show observations)
+        Nothing -> assertFailure "the observer didn't return within the bound"
+    processId <- dropWhileEnd isSpace <$> readFile processFile
+    (status, _, _) <- readProcessWithExitCode "/bin/sh" ["-c", goneWithinTwoSeconds, "sh", processId] ""
+    assertBool "the child's process outlived the exception" (status == ExitSuccess)
+  where
+    script :: String
+    script = "echo $$ > \"$1.part\"; mv \"$1.part\" \"$1\"; i=0; while [ $i -lt 15 ]; do sleep 1; i=$((i + 1)); done"
+
+    goneWithinTwoSeconds :: String
+    goneWithinTwoSeconds = "i=0; while kill -0 \"$1\" 2>/dev/null; do [ $i -lt 20 ] || exit 1; sleep 0.1; i=$((i + 1)); done"
+
+{- | Scripts that each create a file of its own name and then wait until the files of all three exist.
+An observer that starts one run after the end of another waits for the first one until its deadline, which comes after the bound.
+-}
+simultaneousRuns :: Assertion
+simultaneousRuns = withSystemTempDirectory "infector-observation" $ \directory -> do
+    observed <- timeout bound (observeRuns comparisonDeadline [("/bin/sh", ["-c", script, "sh", directory, name]) | name <- names] searchPath)
+    case observed of
+        Just observations -> zipWith firstDifference observations [Finished ExitSuccess (Char8.pack name) "" | name <- names] @?= [Nothing, Nothing, Nothing]
+        Nothing -> assertFailure "the observer didn't return within the bound, so it started one run after another"
+  where
+    names :: [String]
+    names = ["first", "second", "third"]
+
+    script :: String
+    script = "cd \"$1\"; : > \"$2\"; until [ -e first ] && [ -e second ] && [ -e third ]; do sleep 0.1; done; printf '%s' \"$2\""
 
 {- | A script that prints its argument, a variable of its environment, and the word @set@ when the environment holds the home directory.
 It also writes to standard error and exits with status 3.

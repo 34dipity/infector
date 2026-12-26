@@ -45,6 +45,7 @@ import Infector.Protocol.MutantIdentity (
     spanStartColumn,
     spanStartLine,
  )
+import Infector.Protocol.OperatorCatalog (familyName)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
@@ -292,8 +293,25 @@ operatorIdTests =
         , rejects "-arithmetic" OperatorIdNotKebabCase
         , rejects "arithmetic-" OperatorIdNotKebabCase
         , rejects "arithmetic--operator" OperatorIdNotKebabCase
+        , testCase "accepts the id of each operator of the catalog and renders it unchanged" $
+            map (fmap renderOperatorId . parseOperatorId . familyName) [minBound .. maxBound] @?= map Right catalogIds
         ]
   where
+    catalogIds :: [Text]
+    catalogIds =
+        [ "condition-negation"
+        , "enumeration-constructor"
+        , "arithmetic-operator"
+        , "comparison-boundary"
+        , "comparison-negation"
+        , "boolean-connective"
+        , "fold-monoid"
+        , "list-slice"
+        , "integral-division"
+        , "boolean-constant"
+        , "extremum"
+        ]
+
     accepts :: Text -> TestTree
     accepts operator =
         testCase ("accepts " <> quoted operator <> " and renders it unchanged") $
