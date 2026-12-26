@@ -7,7 +7,7 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
 import Data.List (sort)
 import Data.Set qualified as Set
-import Infector.Adapter.CampaignInterpreter (perform)
+import Infector.Adapter.CampaignInterpreter (interpret, perform)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     Step (
@@ -30,7 +30,9 @@ import Infector.Core.CampaignProgram (
         WriteFileAtomically,
         WriteFileDurably
     ),
+    SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput),
     abortLine,
+    capturedBytes,
     temporaryPath,
  )
 import InterpreterTree (abortsWithItsLine, answer, exactBytes, expectedBytes, expectedMode, namesIn, runNamed, superuser, withBase, withMode)
@@ -65,6 +67,7 @@ interpreterFileTests =
             , testCase "lists the names of a directory without . and .., whatever each entry is" directoryEntries
             , testCase "walks every depth, a named link to a directory through its target, follows no link below, lists an unreadable file, and gives nothing for a path that leads nowhere or to a regular file" regularFilesBelow
             , testCase "walks only selected output directories through real directories below the build root" selectedOutputs
+            , testCase "gives the bytes of a run's two output files together, where a missing file and a dangling link count none" bytesOfOutputs
             ]
         , testGroup
             "changes"
@@ -128,6 +131,15 @@ readNothing = withBase $ \base -> do
             unreadable <- withMode (base </> "secret") 0o200 (answer (ReadFileBytes (base </> "secret") id))
             unreadable @?= Nothing
             pure "the case of a file without read permission ran"
+
+bytesOfOutputs :: Assertion
+bytesOfOutputs = withBase $ \base -> do
+    ByteString.writeFile (base </> "stdout") (ByteString.replicate 1000 10)
+    ByteString.writeFile (base </> "stderr") (ByteString.replicate 24 10)
+    createFileLink (base </> "missing") (base </> "dangling")
+    let bytesOf (output, errors) = interpret (capturedBytes SuiteOutputPaths{suiteStandardOutput = base </> output, suiteStandardError = base </> errors})
+    counts <- traverse bytesOf [("stdout", "stderr"), ("stdout", "missing"), ("dangling", "stderr"), ("missing", "missing")]
+    counts @?= map Right [1024, 1000, 24, 0]
 
 existingRegularFiles :: Assertion
 existingRegularFiles = withBase $ \base -> do
