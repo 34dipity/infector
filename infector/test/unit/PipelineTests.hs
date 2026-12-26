@@ -3,6 +3,7 @@
 -- | The decisions that the adapter of @infector run@ would otherwise make on its own.
 module PipelineTests (pipelineTests) where
 
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
@@ -26,7 +27,7 @@ import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), CompilerSettings (CompilerSettings), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, candidateLibraries, captureEntries, changedRanges, compilerSettings, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, renderPluginLibraryFailure, reportTargets, reportedCompiler, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), CompilerSettings (CompilerSettings), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, bundledPluginUnit, cabalRequest, campaignCompletedWith, candidateLibraries, captureEntries, changedRanges, compilerSettings, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, renderPluginLibraryFailure, reportTargets, reportedCompiler, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
@@ -139,6 +140,15 @@ pipelineTests =
                 | answer <- ["{\"cabal-version\":\"3.18.2.0\"}", "{\"cabal-version\":\"3.18.2.0\",\"compiler\":{\"id\":\"ghc-9.14.2\"}}", "{\"cabal-version\":\"3.18.2.0\",\"compiler\":{\"id\":\"ghc-9.14.2\",\"path\":\"/toolchain/ghc\",\"abi-tag\":1}}", "compiler: ghc\n"]
                 ]
                     @?= replicate 4 Nothing
+            ]
+        , testGroup
+            "plan of the plugin's build"
+            [ testCase "selects the one local plugin library beside a global one, the plugin's test suite, and another package" $
+                bundledPluginUnit (planWith [pluginLibrary, ("infector-plugin-0-global", "infector-plugin", "global", "lib"), ("infector-plugin-0-test", "infector-plugin", "local", "test:infector-plugin-test"), ("layout-0-inplace", "layout", "local", "lib")])
+                    @?= Right ("ghc-9.14.2", UnitId "infector-plugin-0-inplace")
+            , testCase "refuses a plan without a plugin library, one with two, and a text that is no plan" $
+                map bundledPluginUnit [planWith [], planWith [pluginLibrary, ("infector-plugin-1-inplace", "infector-plugin", "local", "lib")], "plan"]
+                    @?= replicate 3 (Left "the offline build plan did not identify one plugin library")
             ]
         , testGroup
             "plugin library"
@@ -343,6 +353,15 @@ pipelineTests =
 
     parts :: ProjectCompiler -> (FilePath, Toolchain, Maybe Text)
     parts (ProjectCompiler path toolchain tag) = (path, toolchain, tag)
+
+    pluginLibrary :: (Text, Text, Text, Text)
+    pluginLibrary = ("infector-plugin-0-inplace", "infector-plugin", "local", "lib")
+
+    planWith :: [(Text, Text, Text, Text)] -> ByteString
+    planWith units = encodeUtf8 ("{\"compiler-id\":\"ghc-9.14.2\",\"install-plan\":[" <> Text.intercalate "," (map unit units) <> "]}")
+      where
+        unit :: (Text, Text, Text, Text) -> Text
+        unit (identifier, package, style, component) = "{\"type\":\"configured\",\"id\":\"" <> identifier <> "\",\"pkg-name\":\"" <> package <> "\",\"style\":\"" <> style <> "\",\"component-name\":\"" <> component <> "\"}"
 
     candidatesOn :: String -> String -> String -> Either PluginLibraryFailure [FilePath]
     candidatesOn system unit directories =

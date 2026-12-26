@@ -77,7 +77,7 @@ import Distribution.Parsec (simpleParsec)
 import Distribution.Pretty (prettyShow)
 import Distribution.Types.UnitId (unUnitId)
 import Distribution.Types.Version (Version)
-import Infector.Core.BuildPlan (BuildPlan, LocalTestSuite, UnitId (UnitId), decodeBuildPlan, localTestSuites)
+import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), LocalTestSuite, PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan, localTestSuites)
 import Infector.Core.CabalInvocation (
     CabalTestRequest (
         CabalTestRequest,
@@ -559,6 +559,13 @@ reportedCompiler answer = eitherDecodeStrict (encodeUtf8 (Text.pack answer)) >>=
         toolchain <- Toolchain <$> compiler .: "id" <*> info .: "cabal-version"
         ProjectCompiler <$> compiler .: "path" <*> pure toolchain <*> compiler .:? "abi-tag"
 
--- | Stands in for the reader of the plan of the plugin's build, and refuses every plan.
+{- | The id of the compiler and the unit of the plugin's library from the plan of the bundled plugin's build.
+The unit belongs to the package @infector-plugin@, has the style @local@, and holds the package's main library.
+A plan that doesn't decode, a plan without such a unit, and a plan with more than one of them fail with one detail, as @PluginProvisionFailed@ holds it.
+-}
 bundledPluginUnit :: ByteString -> Either Text (Text, UnitId)
-bundledPluginUnit _ = Left "the offline build plan did not identify one plugin library"
+bundledPluginUnit bytes = case decodeBuildPlan bytes of
+    Right plan
+        | [unit] <- [unitId unit | unit <- planUnits plan, unitPackageName unit == "infector-plugin", unitStyle unit == Just "local", LibraryComponent `elem` map componentName (unitComponents unit)] ->
+            Right (planCompilerId plan, unit)
+    _ -> Left "the offline build plan did not identify one plugin library"

@@ -13,10 +13,10 @@ import Data.Text.Encoding (encodeUtf8)
 import GHC.IO.Handle.Lock (LockMode (ExclusiveLock), hTryLock)
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, diagnosedText, retryUntil)
 import Infector.BundledPlugin (bundledPluginBuild, pluginSources)
-import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan)
+import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (ProjectCompiler)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
-import Infector.Core.Pipeline (CompilerSettings (settingsLibraryDirectory), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), candidateLibraries, compilerSettings, renderPluginLibraryFailure, reportedCompiler)
+import Infector.Core.Pipeline (CompilerSettings (settingsLibraryDirectory), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), bundledPluginUnit, candidateLibraries, compilerSettings, renderPluginLibraryFailure, reportedCompiler)
 import Infector.Core.Workspace (buildDirectory)
 import Infector.Protocol.Digest (digestOf, renderDigest)
 import System.Directory (XdgDirectory (XdgCache), canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, findExecutablesInDirectories, getXdgDirectory, removeDirectoryRecursive, renameFile)
@@ -116,11 +116,9 @@ buildPlugin supervisor compiler directory = do
 registration :: FilePath -> IO (Either Text PluginLocation)
 registration dist = do
     bytes <- ByteString.readFile (dist </> "cache" </> "plan.json")
-    case decodeBuildPlan bytes of
-        Right plan
-            | [unit] <- [unitId u | u <- planUnits plan, unitPackageName u == "infector-plugin", unitStyle u == Just "local", any ((== LibraryComponent) . componentName) (unitComponents u)] -> do
-                let db = dist </> "packagedb" </> Text.unpack (planCompilerId plan)
-                    UnitId name = unit
-                registered <- and <$> traverse doesFileExist [db </> Text.unpack name <.> "conf", db </> "package.cache"]
-                pure $ if registered then Right (PluginLocation db unit) else Left "missing plugin package registration"
-        _ -> pure (Left "the offline build plan did not identify one plugin library")
+    case bundledPluginUnit bytes of
+        Left failure -> pure (Left failure)
+        Right (compilerId, unit@(UnitId name)) -> do
+            let db = dist </> "packagedb" </> Text.unpack compilerId
+            registered <- and <$> traverse doesFileExist [db </> Text.unpack name <.> "conf", db </> "package.cache"]
+            pure $ if registered then Right (PluginLocation db unit) else Left "missing plugin package registration"
