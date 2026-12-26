@@ -11,6 +11,7 @@ The path of infector comes from a search of the suite's @PATH@ and serves only t
 
 The group of the campaign interpreter performs the interpreter's requests inside the suite's own process, on fresh temporary trees.
 Its suite stand-ins get synthetic environments, never the suite's own.
+Its case for Git is the one exception to both paragraphs above: the real Git inherits the suite's environment, which the case first detaches from any repository and configuration.
 -}
 module Main (main) where
 
@@ -43,6 +44,7 @@ import Infector.Core.EnvironmentChange (
  )
 import InterfaceUsageContract (interfaceUsageTests)
 import InterpreterFileContract (interpreterFileTests)
+import InterpreterGitContract (interpreterGitTests)
 import InterpreterInterruptionContract (interpreterInterruptionTests)
 import InterpreterProgramContract (interpreterProgramTests)
 import InterpreterRunContract (interpreterRunTests)
@@ -91,7 +93,7 @@ main = do
             , workingDirectoryTest infector
             , unexpectedFailureTest infector
             , runtimeOptionTests infector
-            , testGroup "campaign interpreter" [interpreterFileTests, interpreterRunTests, interpreterProgramTests, interfaceUsageTests, interpreterInterruptionTests]
+            , testGroup "campaign interpreter" [interpreterFileTests, interpreterRunTests, interpreterProgramTests, interfaceUsageTests, interpreterInterruptionTests, interpreterGitTests]
             , wholeRunTests infector
             , interruptedRunTests infector
             , waitTests
