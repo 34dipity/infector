@@ -39,7 +39,7 @@ It must honor the module's `Infector.Plugin` session option so that Cabal config
 `infector run --help` and `infector help run` print the same text.
 
 ```text
-Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...
+Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--suite NAME]... [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...
        infector --version
 
 Find changes to Haskell source that the project's tests miss.
@@ -50,6 +50,7 @@ Skip test execution for Boolean edits proven equivalent.
   --plugin-package-db DIR  the package database that holds the plugin's package
   --plugin-unit-id ID      the unit id of the plugin's package
   --mutate-package PACKAGE select mutable sources from this local Cabal package
+  --suite NAME             run only the test suite with this id (package:test:name), once for each option
   --mutant ID              run only this mutant against the current tests
   --group-duplicates       measure one representative of proven duplicate edits
   --timeout-factor X       end a run after X times its suite's baseline (a decimal number of at least 1, default 3)
@@ -71,7 +72,7 @@ Standard error then shows one line that names the error and the same text after 
 Without a selecting option, a campaign covers every mutation in the sources of the local packages that the test suites build.
 `--mutate-package`, `--mutant`, and `--since` each narrow that selection.
 
-`--mutate-package PACKAGE` limits the mutable sources to one local Cabal package, and the test suites of every local package still run.
+`--mutate-package PACKAGE` limits the mutable sources to one local Cabal package, and the test suites of every local package still run unless `--suite` names some.
 A name that matches no local package exits with status 64.
 
 `--mutant ID` selects the mutation with that ID, which each report and each progress line of a measured mutant gives.
@@ -88,6 +89,20 @@ Standard error then shows a line such as `infector: can't resolve the Git commit
 A campaign measures the mutations that every given option selects.
 `--mutant` and `--since` together select the intersection, so an ID on an unchanged line selects nothing.
 A selection without mutations prints `infector: 0 mutants selected` and exits with status 0.
+
+## Choose the test suites
+
+Without `--suite`, a campaign runs every test suite of the local packages.
+`--suite NAME` runs the suite with that id alone, and a repeated option adds another suite.
+An id has the form `package:test:name`, as in `infector run --suite sample:test:spec`.
+Cabal still builds every suite.
+
+A name that the project lacks exits with status 64 before the build for the tests.
+Standard error then shows a line such as `infector: unknown test suite: spec (the project has sample:test:doctests, sample:test:spec)`.
+
+The report lists the suites that ran.
+With `--suite`, `not-reached` means that no chosen suite reached the mutant, and another suite can still reach it.
+A replay command repeats each `--suite`.
 
 ## Ignore a mutation with a reason
 
@@ -299,7 +314,7 @@ Changing the order can make Cabal reconfigure packages even when the journal sti
 A journaled run also needs a time within the suite's new deadline, or for a run that timed out, a deadline at least as long.
 A changed `--timeout-factor` or `--timeout-floor` changes each deadline, so the next invocation can measure a journaled mutant again.
 If a busy machine slowed a run, a shorter deadline on the next invocation can cause another measurement even when the executable stayed the same.
-The selection isn't an input, so `--mutant` and `--since` keep the journal.
+The selection isn't an input, so `--suite`, `--mutant`, and `--since` keep the journal.
 `--mutate-package` decides which packages the build instruments, so in a project of more than one package, another package selection reuses nothing.
 Standard error names how many measured mutants the journal decides, which inputs or suite executables changed since the journal, and each suite executable that `infector` can't read.
 `--mutant ID` bypasses the journal for a mutant that needs measurement.
