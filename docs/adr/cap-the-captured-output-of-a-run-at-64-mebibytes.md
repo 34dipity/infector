@@ -27,7 +27,7 @@ No cap keeps the unbounded write.
 
 A run passes the cap between two polls, up to ten milliseconds apart.
 It keeps its own ending when it exits before the next poll.
-Isolated baselines run without the cap, so a passing suite that writes more has every mutant end as `output limit`.
+Isolated baselines run without the cap, so mutants' runs of a suite that writes more can end as `output limit`.
 The contract's largest legitimate run writes 1/32 of the cap.
 
 ## Confirmation
