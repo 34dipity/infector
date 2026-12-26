@@ -4,7 +4,7 @@
 A suite stand-in is a shell script that the test writes into its tree, and a run of it gets a synthetic environment.
 A stand-in only checks: it takes its expectations from its arguments or from a file of synthetic values beside it, and its exit status is its verdict.
 It never writes or prints its environment, and no assertion shows an environment that a stand-in got.
-Each run has a deadline, so a stand-in that never ends fails its test.
+Each wait for a run has a bound, so a stand-in that never ends fails its test.
 -}
 module InterpreterRunContract (interpreterRunTests) where
 
@@ -35,13 +35,12 @@ import Infector.Core.Result (RunEnding (ExceededOutputLimit, Passed, TimedOut))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
 import InterpreterTree (answer, answered, expectedBytes, namesIn, newCaseClock, readCaseClock, readFiveTimesMore, setCaseClock, superuser, withBase)
 import ProcessLock (exclusively)
-import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesReleased), awaited, blockingLines, endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
 import System.Posix.Files (fileSize, getFileStatus, setFileMode)
 import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, dup, dupTo, fdToHandle, setFdOption, stdInput)
 import System.Posix.Signals (nullSignal, signalProcess)
-import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase, (@?=))
 
@@ -50,7 +49,7 @@ interpreterRunTests =
     testGroup
         "suite runs"
         [ testCase "runs with exactly the run's arguments, working directory, and environment" exactRun
-        , testCase "gives the suite a standard input at its end from the start" standardInputAtEnd
+        , testCase "gives the suite a standard input that is at its end from the start" standardInputAtEnd
         , testCase "truncates both output files and keeps a mebibyte of each stream whole" completeOutputs
         , testCase "takes the output files of a suite run as one value, and its deadline in microseconds" $
             [fieldsOf (RunSuite @()), fieldsOf (RunWithDeadline @()), fieldsOf (ScheduledRun @())]
@@ -106,14 +105,14 @@ data ParentInput
     | -- | A pipe whose writing end stays open, so a suite that inherits it never reaches its end.
       OpenPipe
 
-{- | The ending of a run of a suite, which must end within its deadline.
+{- | The ending of a run of a suite, which must end before the bound of 'awaited' passed.
 The run holds the process-wide lock, and it swaps the test's own standard input for an open pipe only while it holds the lock.
 -}
 runWithin :: ParentInput -> SuiteRun -> FilePath -> FilePath -> IO (Maybe ProcessEnding)
 runWithin input run standardOutput standardError =
     exclusively . parent $
-        timeout (20 * 1000000) (answer (RunSuite run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteStandardError = standardError} id))
-            >>= maybe (assertFailure "the run passed its deadline of 20 seconds") answered
+        awaited "the suite's run to end" (answer (RunSuite run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteStandardError = standardError} id))
+            >>= answered
   where
     parent :: IO a -> IO a
     parent = case input of
@@ -290,7 +289,7 @@ exactRun = withBase $ \base -> do
 The end of the input must come at once and without an error.
 A closed standard input fails the read with a status other than 0, and a byte on it reaches the output file.
 During the run, the test's own standard input is a pipe that stays open, so a suite that inherits it never reaches its end.
-Such an input makes the run pass its deadline.
+Such an input makes the run pass the bound of 'runWithin'.
 Both of the pipe's own descriptors close on exec, so no child holds the writing end.
 Once the test closes that end, a @cat@ that inherited the reading end reaches its end and exits, even when the interpreter left it running.
 -}
