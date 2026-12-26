@@ -1,10 +1,19 @@
+{-# LANGUAGE DerivingStrategies #-}
+
 {- | The forms of an expression and of a statement that the traversal distinguishes, with the same names for every supported GHC series.
 Each series reads its syntax into these forms with a case that names every constructor of GHC's syntax tree.
+The declarations 'omission' and 'treatment' decide what the traversal does with a node of each shape, for every series at once.
 -}
 module Infector.Ghc.ExpressionForm (
     TypedForm (..),
     RenamedForm (..),
     StatementForm (..),
+    ChildlessShape (..),
+    EnclosingShape (..),
+    Omission (..),
+    Treatment (..),
+    omission,
+    treatment,
 ) where
 
 import Data.Kind (Type)
@@ -38,7 +47,7 @@ import GHC.Tc.Utils.TcType (TcTyVar, TcType)
 import GHC.Types.Basic (Boxity)
 import GHC.Types.Fixity (Fixity)
 import GHC.Types.Var (Id)
-import Infector.Protocol.Manifest (SkipReason)
+import Infector.Protocol.Manifest (SkipReason (ArrowNotation, StaticForm, TemplateQuote))
 import Language.Haskell.Syntax.Extension (
     NoGhcTc,
     XApp,
@@ -64,12 +73,71 @@ import Language.Haskell.Syntax.Extension (
  )
 import Language.Haskell.Syntax.Pat (ConLikeP)
 
--- | A typechecked expression by the form that decides how the traversal treats it, with the fields of GHC's constructor.
+-- | What a node is when its form holds no child, so the traversal can't enter it.
+type ChildlessShape :: Type
+data ChildlessShape
+    = OverloadedLiteral
+    | Literal
+    | Hole
+    | RecordSelector
+    | TypedSplice
+    | MultiWayIfWithoutAlternatives
+    | UntypedQuote
+    | ArrowProcedure
+    | RecursiveStatement
+    | ApplicativeStatement
+    | ParallelStatementWithoutBlocks
+    deriving stock (Bounded, Enum, Eq, Show)
+
+-- | What a node is when its form holds one expression.
+type EnclosingShape :: Type
+data EnclosingShape = Tick | BinaryTick | UnboxedSum | Negation | Pragma | TypedQuote | StaticPointer
+    deriving stock (Bounded, Enum, Eq, Show)
+
+-- | How the traversal leaves a node as it stands.
+type Omission :: Type
+data Omission
+    = -- | The traversal reports nothing.
+      PassOver
+    | -- | The traversal reports the region of the node with this reason.
+      Skip SkipReason
+    deriving stock (Eq, Show)
+
+-- | What the traversal does with a node whose form holds one expression: it enters that expression, or it leaves the node as it stands.
+type Treatment :: Type
+data Treatment = Enter | Omit Omission
+    deriving stock (Eq, Show)
+
+-- | The omission of each shape without a child, which every supported GHC series shares.
+omission :: ChildlessShape -> Omission
+omission shape = case shape of
+    OverloadedLiteral -> PassOver
+    Literal -> PassOver
+    Hole -> PassOver
+    RecordSelector -> PassOver
+    TypedSplice -> PassOver
+    MultiWayIfWithoutAlternatives -> PassOver
+    UntypedQuote -> Skip TemplateQuote
+    ArrowProcedure -> Skip ArrowNotation
+    RecursiveStatement -> PassOver
+    ApplicativeStatement -> PassOver
+    ParallelStatementWithoutBlocks -> PassOver
+
+-- | The treatment of each shape around one expression, which every supported GHC series shares.
+treatment :: EnclosingShape -> Treatment
+treatment shape = case shape of
+    Tick -> Omit PassOver
+    BinaryTick -> Omit PassOver
+    UnboxedSum -> Omit PassOver
+    Negation -> Enter
+    Pragma -> Enter
+    TypedQuote -> Omit (Skip TemplateQuote)
+    StaticPointer -> Omit (Skip StaticForm)
+
+-- | A typechecked expression by the form that names what it is, with the fields of GHC's constructor.
 type TypedForm :: Type
 data TypedForm
-    = -- | A form that the traversal never enters, such as a literal, a hole, a splice, a tick, or a record selector.
-      Inert
-    | Variable Id
+    = Variable Id
     | Lambda (XLam GhcTc) HsLamVariant (MatchGroup GhcTc (LHsExpr GhcTc))
     | Application (XApp GhcTc) (LHsExpr GhcTc) (LHsExpr GhcTc)
     | TypeApplication (XAppTypeE GhcTc) (LHsExpr GhcTc) (LHsWcType (NoGhcTc GhcTc))
@@ -89,10 +157,10 @@ data TypedForm
     | -- | The expansion of a renamed form that the type checker replaced.
       Expansion HsThingRn (HsExpr GhcTc)
     | ConstructorUse ConLike [TcTyVar] [Scaled TcType]
-    | -- | A form around one expression, such as a negation or a pragma, with the form around a replacement of that expression.
-      Enclosing (LHsExpr GhcTc) (LHsExpr GhcTc -> HsExpr GhcTc)
-    | -- | A written notation that the traversal doesn't enter, with the reason that the manifest gives for its region.
-      Unentered SkipReason
+    | -- | A form by its shape alone, which holds no expression for the traversal.
+      Named ChildlessShape
+    | -- | A form of this shape around one expression, with the form around a replacement of that expression.
+      Around EnclosingShape (LHsExpr GhcTc) (LHsExpr GhcTc -> HsExpr GhcTc)
 
 -- | A renamed infix form with its operator and operands, or any other renamed expression, since the traversal enters only the expansions of infix forms.
 type RenamedForm :: Type
@@ -102,11 +170,11 @@ data RenamedForm
     | RightSection (LHsExpr GhcRn) (LHsExpr GhcRn)
     | NotInfix
 
--- | A typechecked statement of a guard or a comprehension by the form that decides how the traversal treats it, with the fields of GHC's constructor that the traversal reads.
+-- | A typechecked statement of a guard or a comprehension by the form that names what it is, with the fields of GHC's constructor that the traversal reads.
 type StatementForm :: Type
 data StatementForm
-    = -- | A statement that the traversal never enters, such as a recursive one.
-      OpaqueStatement
+    = -- | A statement by its shape alone, which holds no part for the traversal.
+      NamedStatement ChildlessShape
     | LastStatement (XLastStmt GhcTc GhcTc (LHsExpr GhcTc)) (LHsExpr GhcTc) (Maybe Bool) (SyntaxExpr GhcTc)
     | BindStatement (XBindStmt GhcTc GhcTc (LHsExpr GhcTc)) (LPat GhcTc) (LHsExpr GhcTc)
     | BodyStatement (XBodyStmt GhcTc GhcTc (LHsExpr GhcTc)) (LHsExpr GhcTc) (SyntaxExpr GhcTc) (SyntaxExpr GhcTc)

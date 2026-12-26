@@ -10,16 +10,19 @@ module PositionTests (positionTests) where
 
 import Data.Foldable (for_)
 import Data.List (isInfixOf)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import Harness.Session (CompileResult (resultOutcome), Diagnostic (diagnosticKind, diagnosticText), Harness, MessageKind (ErrorMessage, FatalMessage, WarningMessage), Optimisation (O0), Outcome (Compiled, NotCompiled), PluginUse (WithoutPlugin))
-import Harness.Workspace (copyFixture, withWorkspace)
+import Harness.Session (CompileResult (resultOutcome), Diagnostic (diagnosticKind, diagnosticText), Harness, MessageKind (ErrorMessage, FatalMessage, WarningMessage), Optimisation (O0), Outcome (Compiled, NotCompiled), PluginUse (WithoutPlugin), compile)
+import Harness.Workspace (Workspace (workspaceRoot), copyFixture, withWorkspace)
 import ManifestTests (ExpectedDirective (ExpectedDirective), assertIgnoreDirectives)
-import SwitchBuilds (activeEnvironment, buildInstrumented, buildWith, printing, runProgram, siteId)
+import Outcomes (assertCompiled)
+import PluginSessions (assertOnlyManifest, sessionPath, withPlugin)
+import SwitchBuilds (activeEnvironment, buildInstrumented, buildWith, moduleManifest, printing, programSession, runProgram, siteId)
 import SwitchPrograms (
     Occurrence,
-    Program (programBaseline, programDirectory, programModules),
-    Site,
+    Program (Program, programBaseline, programDirectory, programModules),
+    Site (Site),
     Variant (PlusToMinus),
     activeLines,
     collision,
@@ -27,6 +30,8 @@ import SwitchPrograms (
     keptSite,
     movedPlus,
     mutantIdFor,
+    mutantRecord,
+    operatorAt,
     preprocessed,
     preprocessedPluses,
  )
@@ -39,6 +44,7 @@ positionTests harness =
     testGroup
         "positions"
         ( diagnosticsTest harness
+            : acceptedLinesTest harness
             : ignoreDirectiveTests harness
                 <> [ behaviourTest harness program occurrences control optimisation
                    | (program, occurrences, control) <- [(collision, [movedPlus], earlySite), (preprocessed, preprocessedPluses, keptSite)]
@@ -168,6 +174,21 @@ diagnosticsTest harness =
     diagnostics result = case resultOutcome result of
         Compiled messages -> filter (\message -> diagnosticKind message `elem` [WarningMessage, ErrorMessage, FatalMessage]) messages
         NotCompiled messages -> messages
+
+-- | The benchmark @compile-budget@ counts on this result for its module under the C preprocessor, which holds more functions of the same form.
+acceptedLinesTest :: Harness -> TestTree
+acceptedLinesTest harness =
+    testCase "lists one accepted mutant on the line of each of 20 plus signs under the C preprocessor and rejects none" . withWorkspace $ \workspace -> do
+        let program = Program (workspaceRoot workspace) ["Sites.hs"] []
+            names = ["f" <> show index | index <- [1 .. 20 :: Int]]
+            sites = [Site name PlusToMinus (operatorAt "Sites.hs" PlusToMinus line (length name + 8)) (Text.pack name :| []) [] | (name, line) <- zip names [4, 6 ..]]
+        writeFile (programDirectory program </> "Sites.hs") (unlines (["{-# LANGUAGE CPP #-}", "module Sites where"] <> concat [[name <> " :: Int -> Int", name <> " x = x + 1"] | name <- names]))
+        session <- programSession workspace program (programModules program)
+        result <- compile harness (withPlugin workspace O0 [sessionPath session] [programDirectory program </> "Sites.hs"])
+        assertCompiled result
+        mutants <- traverse mutantRecord sites
+        expected <- moduleManifest workspace session program "Sites" "Sites.hs" mutants []
+        assertOnlyManifest workspace result "Sites" expected
 
 behaviourTest :: Harness -> Program -> [Occurrence] -> Site -> Optimisation -> TestTree
 behaviourTest harness program occurrences control optimisation =
