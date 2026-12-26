@@ -147,6 +147,19 @@ booleanRegionTests harness =
                     , "main = mapM_ print [[function a c | a <- [0, 3], c <- [1 .. 4]] | function <- [single, matched, bound, control]]"
                     ]
             certifiesExactly harness (writtenLines source) ["%?l0[1]u?<0[1]u?tuPf"] ["[2,2,2,4,2,2,2,4]", "[2,2,4,4,3,4,4,4]", "[1,1,1,4,4,4,4,4]", "[2,4,4,4,2,4,4,4]"]
+        , testCase "proves no mutant by sums or differences over Int, Word, or a Char with an instance of Num" $ do
+            let kinds :: [(String, String, String, String)]
+                kinds = [(kind, "fromInteger", "0", "1") | kind <- ["Integer", "Int", "Word"]] <> [("Char", "toEnum . fromInteger . flip mod 256", "'\\0'", "'\\1'")]
+                source :: [String]
+                source =
+                    [ "module Main (main) where"
+                    , "instance Num Char where"
+                    , "  a + b = toEnum ((fromEnum a + fromEnum b) `mod` 256)"
+                    , "  a - b = toEnum ((fromEnum a - fromEnum b) `mod` 256)"
+                    ]
+                        <> concat [["sum" <> kind <> ", difference" <> kind <> " :: " <> kind <> " -> Bool", "sum" <> kind <> " a = a + a + a < " <> one, "difference" <> kind <> " a = ((" <> zero <> " - a) - a) - a < " <> one] | (kind, _, zero, one) <- kinds]
+                        <> ["main :: IO ()", "main = mapM_ print [" <> intercalate ", " ["map (" <> function <> kind <> " . " <> placing <> ") [0, 1, -6148914691236517205, 6148914691236517205]" | (kind, placing, _, _) <- kinds, function <- ["sum", "difference"]] <> "]"]
+            certifiesExactly harness (writtenLines source) ["#<++xxx[1]", "#<---[0]xxx[1]"] (map show [[True, False, True, False], [True, True, False, True], [True, False, False, True], [True, True, True, False], [True, False, False, False], [True, False, False, False], [True, False, False, False], [True, False, False, False]])
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
