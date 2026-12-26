@@ -20,13 +20,13 @@ import InertTextTests (steers)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CabalInvocation (CabalTestRequest (CabalTestRequest, requestBuildDirectory, requestExtraArguments, requestPluginPackageDb, requestPluginUnitId, requestSessionFile, requestTestWrapper))
 import Infector.Core.CampaignFailure (CampaignFailure (BuildFailedWithStatus, MissingManifests, ModuleInternalError, MutantWithoutStatus, PathNotAbsolute, PathNotUnicode, PluginProvisionFailed, UnexpectedCaptureEntry, UnreadableFile, UnservedToolchain, UnusableRandomBytes))
-import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler), Step (RandomBytes), abortLine)
+import Infector.Core.CampaignProgram (GitCommit (GitCommit), ProjectCompiler (ProjectCompiler), Step (RandomBytes), abortLine)
 import Infector.Core.CaptureProtocol (renderSalt, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, changedRanges, currentHashes, everyLine, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, changedRanges, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
@@ -74,6 +74,9 @@ pipelineTests =
                 changedRanges (unlines ("--- a/src/Layout.hs" : "+++ b/src/Layout.hs" : concat [header before after : content | (before, after, content) <- hunks]))
                     === Right [(start, start + fromMaybe 1 count - 1) | (_, (start, count), _) <- hunks, count /= Just 0]
             ]
+        , testCase "names the commit on the one line that git rev-parse prints, and no commit for none or two lines" $
+            [(\(GitCommit commit) -> commit) <$> namedCommit output | output <- ["0123456789abcdef0123456789abcdef01234567\n", "", "0123456789abcdef\nfedcba9876543210\n"]]
+                @?= [Just "0123456789abcdef0123456789abcdef01234567", Nothing, Nothing]
         , testGroup
             "protocol paths"
             [ testCase "takes an absolute path in Unicode, refuses a path that isn't Unicode before one that isn't absolute, and converts nothing lossily" $ do

@@ -42,6 +42,10 @@ module Infector.Core.Pipeline (
     changedRanges,
     everyLine,
     namedCommit,
+    CompilerSettings (..),
+    PluginLibraryFailure (..),
+    renderPluginLibraryFailure,
+    compilerSettings,
 ) where
 
 import Control.Monad (guard)
@@ -62,7 +66,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
-import Infector.Core.BuildPlan (BuildPlan, LocalTestSuite, decodeBuildPlan, localTestSuites)
+import Infector.Core.BuildPlan (BuildPlan, LocalTestSuite, UnitId (UnitId), decodeBuildPlan, localTestSuites)
 import Infector.Core.CabalInvocation (
     CabalTestRequest (
         CabalTestRequest,
@@ -94,7 +98,7 @@ import Infector.Core.CampaignFailure (
     campaignExitStatus,
     renderCampaignFailure,
  )
-import Infector.Core.CampaignProgram (GitCommit, ProjectCompiler (ProjectCompiler))
+import Infector.Core.CampaignProgram (GitCommit (GitCommit), ProjectCompiler (ProjectCompiler))
 import Infector.Core.CaptureProtocol (CabalEnvironmentFailure (SnapshotWithoutVariables), Salt, Snapshot, cabalEnvironment, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), MinimumScore, PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderMinimumScore, renderUsageError, usageText)
@@ -457,6 +461,42 @@ changedRanges patch = catMaybes <$> traverse changed (filter ("@@ " `isPrefixOf`
 everyLine :: [(Int, Int)]
 everyLine = [(1, maxBound)]
 
--- | Stands in for the reader of the commit that @git rev-parse@ prints, and refuses every output.
+{- | The commit that @git rev-parse --verify@ prints on its one line.
+An output without a line and one with a second line name no commit.
+The one line stands as Git wrote it, and the function doesn't check that it holds an object name.
+-}
 namedCommit :: String -> Maybe GitCommit
-namedCommit _ = Nothing
+namedCommit output = case lines output of
+    [commit] -> Just (GitCommit commit)
+    _ -> Nothing
+
+-- | What the plugin's shared library takes from the settings of a compiler.
+type CompilerSettings :: Type
+data CompilerSettings = CompilerSettings
+    { settingsLibraryDirectory :: FilePath
+    , settingsVersion :: Text
+    -- ^ The version of the compiler's project, such as @9.14.2@, as the names of shared libraries spell it.
+    }
+    deriving stock (Eq, Show)
+
+-- | Why the plugin's registration leads to no shared library.
+type PluginLibraryFailure :: Type
+data PluginLibraryFailure
+    = -- | The compiler failed, or its settings lack the library directory or a version.
+      UnreportedSettings
+    | -- | @ghc-pkg@ failed, or its output isn't the registration of this unit.
+      UnreadableRegistration UnitId
+    | -- | No shared library that the registration of this unit names exists.
+      NoSharedLibrary UnitId
+    deriving stock (Eq, Show)
+
+-- | The detail of a failure as @PluginProvisionFailed@ holds it.
+renderPluginLibraryFailure :: PluginLibraryFailure -> Text
+renderPluginLibraryFailure failure = case failure of
+    UnreportedSettings -> "the selected GHC did not report its library directory and version"
+    UnreadableRegistration (UnitId unit) -> "cannot read the registration for unit " <> unit
+    NoSharedLibrary (UnitId unit) -> "no shared library for registered unit " <> unit
+
+-- | Stands in for the reader of the settings that @ghc --info@ prints, and refuses every output.
+compilerSettings :: String -> Either PluginLibraryFailure CompilerSettings
+compilerSettings _ = Left UnreportedSettings

@@ -5,7 +5,7 @@ import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce), Supervisor, diagnosedText)
 import Infector.Core.CampaignProgram (GitCommit (GitCommit))
-import Infector.Core.Pipeline (changedRanges, everyLine)
+import Infector.Core.Pipeline (changedRanges, everyLine, namedCommit)
 import Infector.Protocol.MutantIdentity (SourcePath, renderSourcePath)
 import System.Exit (ExitCode (ExitSuccess))
 import System.Process (CreateProcess (cwd), proc)
@@ -19,9 +19,7 @@ gitAt supervisor root arguments = diagnosedText supervisor KilledAtOnce ((proc "
 resolveCommit :: Supervisor -> FilePath -> String -> IO (Maybe GitCommit)
 resolveCommit supervisor root reference = do
     (status, output) <- gitAt supervisor root ["rev-parse", "--verify", "--end-of-options", reference <> "^{commit}"]
-    pure $ case (status, lines output) of
-        (ExitSuccess, [commit]) -> Just (GitCommit commit)
-        _ -> Nothing
+    pure (if status == ExitSuccess then namedCommit output else Nothing)
 
 changedLines :: Supervisor -> FilePath -> GitCommit -> [SourcePath] -> IO (Map SourcePath [(Int, Int)])
 changedLines supervisor root (GitCommit commit) paths = Map.fromList <$> traverse rangesFor paths
