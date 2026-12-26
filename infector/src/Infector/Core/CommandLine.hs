@@ -11,6 +11,7 @@ module Infector.Core.CommandLine (
     runJobs,
     runMinimumScore,
     runDeadlinePolicy,
+    runSuites,
     DeadlinePolicy,
     defaultDeadlinePolicy,
     deadlineFactor,
@@ -43,6 +44,8 @@ import Data.Kind (Type)
 import Data.List (isPrefixOf)
 import Data.Maybe (catMaybes, maybeToList)
 import Data.Ratio ((%))
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
@@ -89,14 +92,16 @@ data RunSettings = GatedRunSettings
     -- ^ The threshold from @--min-score@, or 'Nothing' for the default gate.
     , runDeadlinePolicy :: DeadlinePolicy
     -- ^ The factor and the floor of each suite's deadline, which @--timeout-factor@ and @--timeout-floor@ give.
+    , runSuites :: Set Text
+    -- ^ The ids of the suites to run, one from each @--suite@, where the empty set means every suite.
     }
     deriving stock (Eq, Show)
 
--- | Match any settings or construct settings with the default gate and the default deadlines.
+-- | Match any settings or construct settings with the default gate, the default deadlines, and every suite.
 pattern RunSettings :: Grouping -> JournalUse -> Int -> RunSettings
-pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _ _
+pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _ _ _
   where
-    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing defaultDeadlinePolicy
+    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing defaultDeadlinePolicy Set.empty
 
 {-# COMPLETE RunSettings #-}
 
@@ -229,6 +234,7 @@ The first argument selects a campaign or requests help.
 An explicit help flag at an option boundary takes precedence over campaign validation.
 An option takes its value after @=@ in the same argument, or else as the next argument, whatever that argument looks like.
 The two plugin options may be supplied together to override the bundled plugin.
+@--suite@ may appear any number of times, and its value is the id of a test suite, such as @layout:test:layout-test@.
 @--report@ may appear any number of times, and its value is a format, @=@, and a path, where the format is @json@ or @stryker@.
 @--group-duplicates@ and @--fresh@ take no value, and each may appear once.
 @--jobs@ takes a positive decimal value that fits in an 'Int' and defaults to one.
@@ -274,7 +280,7 @@ hasHelpFlag (argument : rest)
 
 -- | An option of @run@.
 type RunOption :: Type
-data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore | TimeoutFactor | TimeoutFloor
+data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Suite | Since | Report | Group | Fresh | Jobs | MinScore | TimeoutFactor | TimeoutFloor
     deriving stock (Bounded, Enum, Eq)
 
 -- | The name of an option on the command line.
@@ -284,6 +290,7 @@ optionName option = case option of
     PluginUnitId -> "--plugin-unit-id"
     Mutant -> "--mutant"
     MutatePackage -> "--mutate-package"
+    Suite -> "--suite"
     Since -> "--since"
     Report -> "--report"
     Group -> "--group-duplicates"
@@ -386,7 +393,7 @@ runCommand values = do
     minimumScore <- traverse minimumScoreOf =<< optionalValue MinScore
     factored <- timeoutOf InvalidTimeoutFactor parseTimeoutFactor defaultDeadlinePolicy =<< optionalValue TimeoutFactor
     policy <- timeoutOf InvalidTimeoutFloor parseTimeoutFloor factored =<< optionalValue TimeoutFloor
-    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore policy) options)
+    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore policy (Set.fromList (map Text.pack (valuesOf Suite)))) options)
   where
     minimumScoreOf :: String -> Either UsageError MinimumScore
     minimumScoreOf value = maybe (Left (InvalidMinimumScore value)) Right (parseMinimumScore value)

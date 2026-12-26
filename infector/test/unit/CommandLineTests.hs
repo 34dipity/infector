@@ -151,6 +151,12 @@ commandLineTests =
             , testCase "refuses a repeated package selector" $
                 parseCommandLine ["run", "--mutate-package=lib", "--mutate-package", "tests"] @?= Left (RepeatedOption "--mutate-package")
             , parses "reads a local package name" (complete <> ["--mutate-package", "containers"]) (runOptions []){optionMutatePackage = Just "containers"}
+            , testCase "collects each --suite once in any order, and refuses a missing and an empty value" $ do
+                parseCommandLine ["run", "--suite"] @?= Left (MissingValue "--suite")
+                parseCommandLine ["run", "--suite="] @?= Left (EmptyValue "--suite")
+                let selected = parseCommandLine (complete <> ["--suite", "layout:test:specs", "--suite=layout:test:doctests"])
+                parseCommandLine (complete <> ["--suite=layout:test:doctests", "--suite=layout:test:specs", "--suite", "layout:test:doctests"]) @?= selected
+                assertBool "the selection is part of the settings" (selected /= parseCommandLine complete)
             , parses "collects native and Stryker reports in the requested order" (complete <> ["--report", "stryker=stryker.json", "--report=json=native.json"]) (runOptions [StrykerReport "stryker.json", JsonReport "native.json"])
             , parses "reads a Git revision" (complete <> ["--since=HEAD~1"]) (runOptions []){optionSince = Just "HEAD~1"}
             , parses "reads no report when no --report appears" ["run", "--plugin-unit-id", "infector-plugin-0-inplace", "--plugin-package-db", "/work/db"] (runOptions [])
