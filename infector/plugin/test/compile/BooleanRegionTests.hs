@@ -192,6 +192,25 @@ booleanRegionTests harness =
                     , "main = mapM_ print [map repeated [False, True], map written [False, True]] >> mapM_ print [map inverse [False, True], map writtenInverse [False, True]]"
                     ]
             certifiesExactly harness (writtenLines source) ["%?|/0[0]/0[0]uu", "?&00ft"] ["[3,2]", "[3,2]", "[True,False]", "[True,False]"]
+        , testCase "proves a mutant over eight names and none over nine" $ do
+            let names, source :: [String]
+                names = map pure ['a' .. 'i']
+                source =
+                    [ "module Main (main) where"
+                    , "eight :: " <> concat (replicate 8 "Bool -> ") <> "Bool"
+                    , "eight " <> unwords (take 8 names) <> " = " <> conjunction (take 8 names <> ["h"])
+                    , "nine :: " <> concat (replicate 9 "Bool -> ") <> "Bool"
+                    , "nine " <> unwords names <> " = (a && i) && (" <> conjunction (take 7 (drop 1 names)) <> ")"
+                    , "sumOfEight :: " <> concat (replicate 8 "Integer -> ") <> "Integer"
+                    , "sumOfEight " <> unwords (take 8 names) <> " = " <> intercalate " + " (take 8 names <> ["0"])
+                    , "sumOfNine :: " <> concat (replicate 9 "Integer -> ") <> "Integer"
+                    , "sumOfNine " <> unwords names <> " = " <> intercalate " + " (names <> ["0"])
+                    , "main :: IO ()"
+                    , "main = mapM_ print [map (eight " <> unwords (replicate 7 "True") <> ") [False, True], map (nine " <> unwords (replicate 8 "True") <> ") [False, True]] >> mapM_ print [sumOfEight " <> unwords (map show [1 :: Int .. 8]) <> ", sumOfNine " <> unwords (map show [1 :: Int .. 9]) <> "]"
+                    ]
+                conjunction :: [String] -> String
+                conjunction = foldr1 (\left right -> left <> " && (" <> right <> ")")
+            certifiesExactly harness (writtenLines source) ["&0&1&2&3&4&5&6&77", "~++++++++01234567[0]"] ["[False,True]", "[False,True]", "36", "45"]
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
