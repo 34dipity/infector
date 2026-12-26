@@ -66,11 +66,11 @@ booleanRegionTests harness =
             equation <- equations [Scaling negated]
             equation @?= ["function0 a b c = (-(b + (-2)))"]
             take 1 (readings (Scaling negated)) @?= ["~-[0]+1-[0][2]"]
-        , testCase "writes the branches of a path as guards and as matches, and reads the guards down to the failure of the last one" $ do
-            equation <- equations [Walking form forked | form <- [Guarded, Matched]]
-            equation @?= ["function0 a b c | (a < b), (b /= c) = if (c >= 1) then (11 + 1) else (12 + 1) | otherwise = case compare a c of { LT -> (211 + 1); EQ -> (212 + 1); GT -> (213 + 1) }", "function1 a b c = case ((a < b) && (b /= c)) of { True -> case (c >= 1) of { False -> (12 + 1); True -> (11 + 1) }; False -> case compare a c of { LT -> (21 + 1); EQ -> (22 + 1); GT -> (23 + 1) } }"]
+        , testCase "writes the branches of a path as guards and as matches with the arms of an order turned by its depth, and reads the guards down to the failure of the last one" $ do
+            equation <- equations ([Walking form forked | form <- [Guarded, Matched]] <> [Walking Conditional (Ordered (Slot 0) (Slot 2) Kept Kept Kept)])
+            equation @?= ["function0 a b c | (a < b), (b /= c) = if (c >= 1) then (11 + 1) else (12 + 1) | otherwise = case compare a c of { LT -> (211 + 1); EQ -> (212 + 1); GT -> (213 + 1) }", "function1 a b c = case ((a < b) && (b /= c)) of { True -> case (c >= 1) of { False -> (12 + 1); True -> (11 + 1) }; False -> case compare a c of { GT -> (23 + 1); LT -> (21 + 1); EQ -> (22 + 1) } }", "function2 a b c = case compare a c of { EQ -> (2 + 1); GT -> (3 + 1); LT -> (1 + 1) }"]
             map (take 1 . readings . (`Walking` forked)) [Guarded, Matched] @?= [["%?&<01/12?g2[1]uu?tCc02uuuPf"], ["%?&<01/12?g2[1]uuCc02uuu"]]
-        , testCase "writes an even literal of Int or Word beyond the range of its machine type and an odd one within it, and reads the value that the type holds" $ do
+        , testCase "writes an even literal of Int or Word beyond the range of its machine type and an odd one within it, and reads the value that the type holds, also where the signed and the unsigned wrap differ" $ do
             let functions = [Ranging domain Conditional (Branch (Relate Less (Slot 0) (Literal 2)) Kept Kept) | domain <- [minBound .. maxBound]]
             equation <- equations functions
             equation @?= ["function0 a b c = if (a < 18446744073709551618) then (1 + 1) else (2 + 1)", "function1 a b c = if (a < 18446744073709551618) then (1 + 1) else (2 + 1)", "function2 a b c = if (a < '\\2') then (1 + 1) else (2 + 1)"]
@@ -78,6 +78,11 @@ booleanRegionTests harness =
             within @?= ["function0 a b c = if (a < 3) then (1 + 1) else (2 + 1)", "function1 a b c = if (a < 3) then (1 + 1) else (2 + 1)", "function2 a b c = if (a < '\\3') then (1 + 1) else (2 + 1)"]
             map (take 1 . readings) functions @?= replicate 3 ["%?<0[2]uu"]
             [[functionLines [function] !! index | function <- functions] | index <- [16, 64]] @?= [["2", "3", "2"], ["2", "2", "3"]]
+            let wrapping = [Ranging domain Conditional (Branch (Relate Less (Slot 0) (wrapped domain)) Kept Kept) | domain <- [minBound .. maxBound]]
+            wraps <- equations wrapping
+            wraps @?= ["function0 a b c = if (a < 18446744073709551614) then (1 + 1) else (2 + 1)", "function1 a b c = if (a < 36893488147419103230) then (1 + 1) else (2 + 1)", "function2 a b c = if (a < '\\5') then (1 + 1) else (2 + 1)"]
+            map (take 1 . readings) wrapping @?= [["%?<0[-2]uu"], ["%?<0[18446744073709551614]uu"], ["%?<0[5]uu"]]
+            [[functionLines [function] !! index | function <- wrapping] | index <- [16, 40]] @?= [["3", "3", "2"], ["3", "2", "2"]]
         , testCase "writes the flag of a path as its third argument alone and reads it as an inequality with 0" $ do
             let functions = [Flagging form (flagged (Relate Less (Slot 0) (Slot 1))) | form <- [Guarded, Matched]]
             equation <- equations functions
@@ -97,13 +102,14 @@ booleanRegionTests harness =
             map snd (proofMembers "peer-replacement" manifest) @?= ["%?g01uu"]
             map (uncurry (==)) paired @?= [True]
             map ((== printing (functionLines functions)) . fst) paired @?= [False]
-        , testCase "proves a mutant of a path beyond 64 tokens in the branch notation, which no reading holds" $ do
+        , testCase "proves a mutant of a path beyond 64 tokens in the branch notation, which no reading holds, and runs each certified mutant to the lines of the original" $ do
             let end = Tested (Relate Less (Slot 0) (Slot 1))
                 order below = Ordered (Slot 0) (Slot 1) below below below
                 long = Walking Conditional (Branch (Truth True) (order (order end)) (order (order end)))
-            (manifest, _, _) <- certifiedRuns harness O1 (`writtenFunctions` [long])
+            (manifest, runs, _) <- certifiedRuns harness O1 (`writtenFunctions` [long])
             filter ((== "@") . take 1) (nub (map (Text.unpack . snd) (proofMembers "original" manifest))) @?= ["@?tuu"]
             filter ((== "@") . take 1) (readings long) @?= []
+            nub runs @?= [printing (functionLines [long])]
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
@@ -215,7 +221,7 @@ genDecided = Gen.resize 6 $ do
 An order relates an argument to a literal, and its lower branch decides the inclusive form of that order.
 The three machine types take the literals 0, 2, and 3, and the arguments of the calls reach each branch of the order.
 No other path of a program orders an argument against one of those literals, so no other function has the notation of this path.
-The branch of equal operands relates the argument to an argument, and the upper branch relates it to the literal 1.
+The branch of equal operands relates the argument to an argument, and the upper branch relates it to the literal 1 and then to the literal of 'wrapped'.
 The program writes an even literal of @Int@ or @Word@ beyond the range of its type and an odd literal within the range.
 The plugin reads the value that the type holds for both, so each program holds both spellings for both types.
 -}
@@ -224,12 +230,20 @@ genRanged domain = do
     (slot, other) <- (,) <$> argument <*> argument
     relation <- Gen.enumBounded
     form <- Gen.enumBounded
-    pure (Ranging domain form (Ordered slot bound (Branch (Relate AtMost slot bound) Kept Kept) (Branch (Relate relation slot other) Kept Kept) (Branch (Relate AtMost slot (Literal 1)) Kept Kept)))
+    pure (Ranging domain form (Ordered slot bound (Branch (Relate AtMost slot bound) Kept Kept) (Branch (Relate relation slot other) Kept Kept) (Branch (Relate AtMost slot (Literal 1)) Kept (Branch (Relate AtMost slot (wrapped domain)) Kept Kept))))
   where
     bound :: Number
     bound = Literal ([0, 2, 3] !! fromEnum domain)
     argument :: Gen Number
     argument = Slot <$> Gen.int (Range.constant 0 2)
+
+{- | A literal whose spelling beyond the range has a residue in the upper half of the 64 bits, so its signed and its unsigned wrap differ.
+@Int@ holds -2 and @Word@ holds 2 ^ 64 - 2 for the spellings that a program writes.
+A reading that wraps either type as the other gives another literal than the model.
+A character has no wrap, so its literal is the code 5.
+-}
+wrapped :: Domain -> Number
+wrapped domain = Literal ([-2, 2 ^ (64 :: Int) - 2, 5] !! fromEnum domain)
 
 -- | A path with a flag over a comparison of the first two arguments, in one form.
 genFlagged :: Gen Function
@@ -568,7 +582,9 @@ writtenFunctions workspace functions = do
         Branch test yes no
             | Matched <- form -> "case " <> condition spelled test <> " of { " <> intercalate "; " ((if even (length taken) then id else reverse) ["True -> " <> below 0 yes, "False -> " <> below 1 no]) <> " }"
             | otherwise -> "if " <> condition spelled test <> " then " <> below 0 yes <> " else " <> below 1 no
-        Ordered left right lower equal upper -> "case compare " <> spelled left <> " " <> spelled right <> " of { LT -> " <> below 0 lower <> "; EQ -> " <> below 1 equal <> "; GT -> " <> below 2 upper <> " }"
+        Ordered left right lower equal upper -> "case compare " <> spelled left <> " " <> spelled right <> " of { " <> intercalate "; " (turned ["LT -> " <> below 0 lower, "EQ -> " <> below 1 equal, "GT -> " <> below 2 upper]) <> " }"
         _ -> numeral (ending taken)
       where
         below index = walk spelled form (taken <> [index])
+        turned :: [String] -> [String]
+        turned arms = uncurry (flip (<>)) (splitAt ((length taken + 1) `mod` 3) arms)
