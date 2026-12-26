@@ -28,6 +28,7 @@ module Infector.Adapter.Supervisor (
     newGuardedSupervisor,
     GuardFailure (GuardFailure),
     commandGuard,
+    clockReading,
     recordSignal,
     endChildren,
     Interruption (Interruption),
@@ -90,6 +91,7 @@ import Infector.Adapter.GuardProtocol (
     startedReply,
     terminateRequest,
  )
+import Infector.Core.Duration (Nanoseconds (Nanoseconds))
 import Infector.Core.ExitStatus (ExitStatus (Interrupted), ProcessEnd (EndBySignal, ExitWithStatus), ProcessPlace, processEnd, processPlace)
 import Infector.Core.Interruption (Delivery (SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), RecordedSignal (recordedSignal), recordDelivery)
 import Infector.Core.Pipeline (relayedError, relayedErrorLimit)
@@ -114,7 +116,7 @@ data Supervisor = Supervisor
     , supervisorGrace :: Int
     -- ^ The microseconds that a building child gets after @SIGTERM@ before its group gets @SIGKILL@.
     , supervisorClock :: IO MonotonicTime
-    -- ^ The monotonic clock, which the record, the grace, and the wait for a late record read.
+    -- ^ The monotonic clock, which the record, the grace, the wait for a late record, and a run's deadline read.
     , supervisorGuard :: Maybe (IO FilePath)
     -- ^ How to locate the guard executable, or nothing for a supervisor that starts commands directly.
     }
@@ -144,6 +146,10 @@ The grace leaves room for a loaded machine and still bounds the delay of an inte
 -}
 buildingGrace :: Int
 buildingGrace = 2000000
+
+-- | A reading of the supervisor's clock.
+clockReading :: Supervisor -> IO Nanoseconds
+clockReading supervisor = (\(MonotonicTime reading) -> Nanoseconds (toInteger reading)) <$> supervisorClock supervisor
 
 -- | How the supervisor ends a child's group for the record or a failure of the wait.
 type Ending :: Type

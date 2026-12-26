@@ -8,9 +8,9 @@ Each run has a deadline, so a stand-in that never ends fails its test.
 -}
 module InterpreterRunContract (interpreterRunTests) where
 
-import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (IOException, bracket, finally, try)
+import Control.Exception (IOException, SomeException, bracket, try)
 import Control.Monad (mfilter, unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
@@ -25,28 +25,26 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Text.Read (decimal)
 import Data.Typeable (Typeable, typeOf)
-import Infector.Adapter.CampaignInterpreter (perform)
+import Infector.Adapter.CampaignInterpreter (perform, performWithin)
+import Infector.Adapter.Supervisor (newSupervisorWithGrace)
 import Infector.Core.CampaignProgram (ScheduledRun (ScheduledRun), Step (AwaitRun, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput))
 import Infector.Core.Duration (Microseconds (Microseconds))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Result (RunEnding (ExceededOutputLimit, Passed, TimedOut))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
-import InterpreterTree (answer, answered, expectedBytes, namesIn, superuser, withBase)
+import InterpreterTree (answer, answered, expectedBytes, namesIn, newCaseClock, readCaseClock, readFiveTimesMore, setCaseClock, superuser, withBase)
 import ProcessLock (exclusively)
-import StandInPipes (endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
+import StandInPipes (blockingLines, endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
-import System.IO (IOMode (ReadWriteMode), hPutStrLn, withFile)
-import System.IO.Error (isEOFError, isFullError)
-import System.Posix.Files (createNamedPipe, fileSize, getFileStatus, setFileMode)
-import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (nonBlock), OpenMode (ReadOnly), closeFd, createPipe, defaultFileFlags, dup, dupTo, fdToHandle, openFd, setFdOption, stdInput)
-import System.Posix.IO.ByteString qualified as Posix
+import System.Posix.Files (fileSize, getFileStatus, setFileMode)
+import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, dup, dupTo, fdToHandle, setFdOption, stdInput)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.Posix.Types (ProcessID)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase, (@?=))
 
 interpreterRunTests :: TestTree
 interpreterRunTests =
@@ -62,7 +60,7 @@ interpreterRunTests =
         , testCase "answers the status of a suite that exited with 0 and with 3, and the signal of a suite that killed itself" endings
         , testCase "answers that a suite didn't start for each failure before the process exists, and no process ran" notStarted
         , testCase "ends the suite's process when an exception interrupts the wait, and passes the exception on" interruptedWait
-        , testCase "a deadline ends the suite and its child" deadlineEndsChild
+        , testCase "ends a suite and its children once the supervisor's clock reaches the run's deadline and not a nanosecond sooner" deadlineEndsChild
         , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
         , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
         , testCase "counts an output file that the suite removed by its path as its first action, and ends the suite and its children at the output cap" removedOutputCap
@@ -123,36 +121,33 @@ runWithin input run standardOutput standardError =
         SharedInput -> id
         OpenPipe -> withOpenStandardInput
 
--- | The child holds a pipe open until the deadline ends it or the test releases it.
+{- | Runs the action in a thread of its own.
+It gives the thread and the wait for the action's result, which holds an exception as its text, or nothing once the bound of 'within' passed.
+-}
+inOwnThread :: IO a -> IO (ThreadId, IO (Maybe (Either String a)))
+inOwnThread action = do
+    result <- newEmptyMVar
+    thread <- forkIO (try @SomeException action >>= putMVar result . either (Left . show) Right)
+    pure (thread, within (takeMVar result))
+
+{- | A suite that blocks with two children, under a deadline of two seconds on a clock that the case sets.
+The first readings include the run's start, which can follow the suite's start line.
+The supervisor goes on reading its clock while the clock stands a nanosecond before the deadline, and it reads the clock no more once it ended the run.
+-}
 deadlineEndsChild :: Assertion
-deadlineEndsChild = withBase $ \base -> do
+deadlineEndsChild = withBase $ \base -> withStandInPipes base "timed" $ \pipes -> exclusively $ do
     let suite = base </> "timed-suite"
-        held = base </> "held"
-        release = base </> "release"
-        started = base </> "started"
-    mapM_ (`createNamedPipe` 0o600) [held, release]
-    standIn
-        suite
-        [ "(: > " <> quoted started
-        , "read -r line) 3>" <> quoted held <> " <" <> quoted release <> " &"
-        , "exec /bin/sleep 5"
-        ]
-    let reader = openFd held ReadOnly defaultFileFlags{nonBlock = True}
-        run = RunWithDeadline 2000000 (plainRun base suite []) (outputsIn base) id
-        waitForClose descriptor = do
-            bytes <- try (Posix.fdRead descriptor 1)
-            case bytes of
-                Left err
-                    | isFullError err -> threadDelay 10000 >> waitForClose descriptor
-                    | isEOFError err -> pure True
-                    | otherwise -> ioError err
-                Right _ -> pure False
-    bracket reader closeFd $ \descriptor -> withFile release ReadWriteMode $ \control ->
-        flip finally (hPutStrLn control "") $ do
-            ending <- answered =<< answer run
-            childStarted <- doesFileExist started
-            closed <- timeout 1000000 (waitForClose descriptor)
-            (ending, childStarted, closed) @?= (Just (RunEndedAs TimedOut), True, Just True)
+    standIn suite (blockingLines "timed" pipes)
+    clock <- newCaseClock
+    supervisor <- newSupervisorWithGrace (readCaseClock clock)
+    (_, result) <- inOwnThread (performWithin supervisor (RunWithDeadline 2000000 (plainRun base suite []) (outputsIn base) id))
+    startedWithin pipes >>= (@?= Just "timed")
+    readFiveTimesMore clock >>= assertEqual "five more readings of the clock from the run's start" True
+    setCaseClock clock 1999999999
+    readFiveTimesMore clock >>= assertEqual "five more readings of the clock a nanosecond before the deadline" True
+    setCaseClock clock 2000000000
+    result >>= (@?= Just (Right (Right (Answered (Just (RunEndedAs TimedOut))))))
+    endedWithin pipes >>= assertBool "expected the suite's children to end with the suite"
 
 {- | The cap in bytes on the two output files of one run together, as its decision record states it.
 The case restates the value, so a change of the cap fails here until this line follows it.
