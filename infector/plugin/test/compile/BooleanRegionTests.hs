@@ -214,6 +214,11 @@ booleanRegionTests harness =
         , testCase "proves a mutant of a sum of 63 tokens and none of a sum of 65" $ do
             let sums = [Calculating (Quantity (Plus (foldl1 Plus (replicate count (Slot 0))) (Literal 0))) | count <- [31, 32]]
             certifiesExactly harness (`writtenFunctions` sums) ["#" <> replicate 31 '+' <> replicate 31 'x' <> "[0]"] (functionLines sums)
+        , testCase "writes the guards of a multi-way if and proves a mutant under all of them" $ do
+            let functions = [Walking Gated (Branch (Both (Relate Less (Slot 0) (Slot 1)) (Relate AtMost (Slot 0) (Slot 1))) Kept (Branch (Relate Less (Slot 0) (Slot 1)) Kept Kept))]
+            equation <- equations functions
+            equation @?= ["function0 a b c = if | (a < b), (a <= b) -> (1 + 1) | (a < b) -> (21 + 1) | otherwise -> (221 + 1)"]
+            certifiesExactly harness (`writtenFunctions` functions) ["%?&<01l01u?<01u?tuPf"] (functionLines functions)
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
@@ -283,12 +288,12 @@ writtenLines source workspace = Program (workspaceRoot workspace) ["Main.hs"] []
 type Run :: Type
 type Run = (ExitCode, String, String)
 
-{- | The plugin's proof inputs for a generated program over the integers, whose last ten functions always have a certified mutant.
+{- | The plugin's proof inputs for a generated program over the integers, whose last eleven functions always have a certified mutant.
 Four free functions come before them in every program: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 A program holds each of the four with probability 1, so no kind of free function depends on the draw of the eight programs.
-A free path takes one of the three forms, and the last ten functions hold each form.
+A free path takes one of the four forms, and the last eleven functions hold each form.
 Three of the last four functions take arguments of @Int@, of @Word@, and of @Char@, and the last function takes a truth value.
-The manifest holds the notation of each of the last ten functions.
+The manifest holds the notation of each of the last eleven functions.
 The replacement of one input in the guard path notation holds a changed end, since a mutant of the sum at an end that no argument reaches keeps every result.
 The original term of each input is a reading of a part of one function, up to the names of the slots.
 The comparison leaves out an original in the branch notation, which the plugin takes for a free path of more than 64 tokens.
@@ -312,13 +317,14 @@ numericProjection harness = withTests 8 . withShrinks 0 . property $ do
     for_ (filter ((/= "@") . take 1) originals) $ \original -> assert (original `elem` map canonical (concatMap readings functions))
     runs === map (const (printing (functionLines functions))) runs
 
-{- | Six functions with a mutant that the plugin certifies under the whole function.
+{- | Seven functions with a mutant that the plugin certifies under the whole function.
 The integer and the scalar notation have one function each, and the guard path notation has a path that ends at sums and a path that ends at conditions.
 No integer makes twice a number equal to 1, so the inclusive comparison of both is the strict one.
 A sum with 0 is the difference with 0, and the scalar function holds that sum over the negation of its first argument.
 The lower branch of an order decides the inclusive form of that order.
-The last two functions hold guards and matches on the truth values, in which an equation or its failure decides a comparison below it.
+The next two functions hold guards and matches on the truth values, in which an equation or its failure decides a comparison below it.
 The second guard is a conjunction, and the guards end at @otherwise@.
+The last function holds a multi-way @if@, whose first two guards leave no argument for its @otherwise@.
 The sizes keep each whole function within the 64 tokens of a notation.
 -}
 genDecided :: Gen [Function]
@@ -334,6 +340,7 @@ genDecided = Gen.resize 6 $ do
         , Walking Conditional (Ordered left right (Tested (Relate AtMost left right)) (Tested (Truth False)) (Tested (Truth True)))
         , Walking Guarded (Branch (Relate Equal left right) Kept (Branch (Both (Relate Unequal left right) (Relate AtMost left right)) Kept rest))
         , Walking Matched (Branch (Relate Equal left right) (Branch (Relate AtMost left right) Kept Kept) (Branch (Relate Unequal left right) Kept Kept))
+        , Walking Gated (Branch (Relate Greater left right) Kept (Branch (Relate AtMost left right) Kept Kept))
         ]
 
 {- | A path over a machine type with a mutant that the plugin certifies under the whole function.
@@ -575,18 +582,18 @@ placed domain value = case domain of
     Unsigned -> value `mod` 2 ^ (64 :: Int)
     Lettered -> value + 2
 
--- | How a program writes the branches of a path: as conditionals, as matches on the two truth values, or as the guards of the function.
+-- | How a program writes the branches of a path: as conditionals, as matches on the two truth values, as the guards of the function, or as those of a multi-way @if@.
 type Form :: Type
-data Form = Conditional | Matched | Guarded
-    deriving stock (Bounded, Enum, Show)
+data Form = Conditional | Matched | Guarded | Gated
+    deriving stock (Bounded, Enum, Eq, Show)
 
 {- | The path that the plugin reads from a function in this form.
-The guards of a function end at the failure of the last guard, which the plugin reads as a false condition below the guard @otherwise@.
+The guards of a function or a multi-way @if@ end at the failure of the last guard, which the plugin reads as a false condition below the guard @otherwise@.
 A path without a branch at its root has no guard, so its function holds an expression alone.
 -}
 route :: Form -> Path -> Path
-route form path = case (form, path) of
-    (Guarded, Branch test yes no) -> Branch test yes (rest no)
+route form path = case path of
+    Branch test yes no | form `elem` [Guarded, Gated] -> Branch test yes (rest no)
     _ -> path
   where
     rest :: Path -> Path
@@ -635,7 +642,7 @@ equations functions = withWorkspace $ \workspace -> do
 writtenFunctions :: Workspace -> [Function] -> IO Program
 writtenFunctions workspace functions = do
     writeFile (workspaceRoot workspace </> "Main.hs") . unlines $
-        ["module Main (main) where", "import Control.Exception (ErrorCall (ErrorCall), evaluate, try)"]
+        ["{-# LANGUAGE MultiWayIf #-}", "module Main (main) where", "import Control.Exception (ErrorCall (ErrorCall), evaluate, try)"]
             <> concat [[name <> " :: " <> concatMap (<> " -> ") (argumentTypes function) <> result function, name <> " a b c" <> body function] | (name, function) <- zip names functions]
             <> [ "main :: IO ()"
                , "main = mapM_ observe [shown (pick 0 x) (pick 1 y) (pick 2 z) | shown <- [" <> intercalate ", " ["\\a b c -> show (" <> name <> concatMap (passed function) ['a', 'b', 'c'] <> ")" | (name, function) <- zip names functions] <> "], (x, y, z) <- " <> show [(x, y, z) | [x, y, z] <- integerArguments] <> "]"
@@ -677,15 +684,16 @@ writtenFunctions workspace functions = do
         Ranging domain form path -> shaped (operand domain) form path
         Flagging form path -> Text.unpack (Text.replace "(c /= 0)" "c" (Text.pack (shaped numeral form path)))
     shaped spelled form path = case (form, path) of
-        (Guarded, Branch{}) -> guards spelled [] path
+        (Guarded, Branch{}) -> guards spelled " = " [] path
+        (Gated, Branch{}) -> " = if" <> guards spelled " -> " [] path
         _ -> " = " <> walk spelled form [] path
     operand domain number = case (domain, number) of
         (Lettered, Literal value) -> "'\\" <> show value <> "'"
         (_, Literal value) | even value -> show (value + 2 ^ (64 :: Int))
         _ -> numeral number
-    guards spelled taken path = case path of
-        Branch test yes no -> " | " <> intercalate ", " (map (condition spelled) (conjuncts test)) <> " = " <> walk spelled Guarded (taken <> [0]) yes <> guards spelled (taken <> [1]) no
-        _ -> " | otherwise = " <> walk spelled Guarded (taken <> [0]) path
+    guards spelled mark taken path = case path of
+        Branch test yes no -> " | " <> intercalate ", " (map (condition spelled) (conjuncts test)) <> mark <> walk spelled Guarded (taken <> [0]) yes <> guards spelled mark (taken <> [1]) no
+        _ -> " | otherwise" <> mark <> walk spelled Guarded (taken <> [0]) path
     conjuncts predicate = case predicate of
         Both left right -> conjuncts left <> [right]
         _ -> [predicate]
