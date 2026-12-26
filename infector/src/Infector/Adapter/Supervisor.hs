@@ -154,13 +154,14 @@ data Ending
       TerminatedFirst
 
 {- | Records the signal with the clock's reading unless the record already holds one.
-It answers the signal when the process has to end by it at once, which 'recordDelivery' decides for a second signal alone.
+For a second signal, as 'recordDelivery' decides, it ends every child's group and answers the signal, by which the process then has to end.
+For any other signal it answers nothing.
 -}
 recordSignal :: Supervisor -> InterruptingSignal -> IO (Maybe InterruptingSignal)
 recordSignal supervisor signal = do
     now <- supervisorClock supervisor
     delivery <- atomicModifyIORef' (supervisorRecord supervisor) (recordDelivery now signal)
-    pure (signal <$ guard (delivery == SecondSignal))
+    if delivery == SecondSignal then Just signal <$ endChildren supervisor else pure Nothing
 
 {- | Ends the group of every child that the supervisor hasn't reaped with @SIGKILL@, for a second signal just before the process ends.
 A building child's group in its grace gets @SIGKILL@ too.
@@ -519,7 +520,6 @@ installInterruptHandlers supervisor = forUnignoredInterruptions $ \signal -> do
 
     endAtOnce :: InterruptingSignal -> IO ()
     endAtOnce signal = do
-        endChildren supervisor
         place <- currentPlace
         -- The handler runs in a thread of its own, where 'exitWith' would end only that thread.
         case processEnd place Nothing (Interrupted signal) of

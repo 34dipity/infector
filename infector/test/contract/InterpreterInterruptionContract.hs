@@ -60,7 +60,7 @@ interpreterInterruptionTests =
         , testCase "ends a suite whose group ignores SIGTERM, though the clock of a building child's grace stands still" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
         , testCase "gives a building child's group that outlives SIGTERM one SIGTERM, and SIGKILL once the supervisor's clock shows two seconds and not a nanosecond sooner" buildingAfterGrace
-        , testCase "ends a building child's group that outlives SIGTERM for a second signal, though the clock of its grace stands still" buildingSecondSignal
+        , testCase "leaves a building child's group in its grace alone for a signal less than a second after the first, and ends it at once for one a second after the first" buildingSecondSignal
         , testCase "ends the reads of a failed command's standard error a second on its clock after their start, while a process outside the command's group keeps the pipe filled, and relays what they took" filledError
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
         , testCase "ends the process by a signal a second after the first, and by none for the first, for one less than a second after it, and for one before its reading" deliveryWindow
@@ -230,20 +230,27 @@ buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipe
     noted <- notedWithin marker
     (result, noted) @?= ((Just "builder", Right (Just Hangup), True), Just ["term"])
 
-{- | A building stand-in whose group outlives @SIGTERM@, under a supervisor whose clock stands still.
-Once the marker shows the first signal's @SIGTERM@, ending every child's group as a second signal does ends the group, since no grace passes on that clock.
+{- | A building stand-in whose group outlives @SIGTERM@, under the product's grace on a clock that the case sets.
+A signal a nanosecond less than a second after the first ends nothing, so the supervisor goes on reading its clock, as 'buildingAfterGrace' explains.
+A signal a second after the first ends the group, since the clock never reaches the end of the grace.
+Its record returns while the grace goes on, so the wait for the child holds no lock that the record needs.
 -}
 buildingSecondSignal :: Assertion
 buildingSecondSignal = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
     let executable = base </> "stand-in"
         marker = base </> "terminated"
     standIn executable (outlivingLines marker "builder" pipes)
-    supervisor <- newSupervisorOnStillClock
+    clock <- newCaseClock
+    supervisor <- newSupervisorWithGrace (readCaseClock clock)
     result <-
         blockedWait (buildingWait supervisor executable) pipes $ do
             _ <- recordSignal supervisor Terminate
             notedWithin marker >>= (@?= Just ["term"])
-            endChildren supervisor
+            setCaseClock clock 999999999
+            recordSignal supervisor Interrupt >>= (@?= Nothing)
+            readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on after a signal of the same interruption"
+            setCaseClock clock 1000000000
+            within (recordSignal supervisor Interrupt) >>= (@?= Just (Just Interrupt))
     result @?= (Just "builder", Right (Just Terminate), True)
 
 {- | Each blocking request: the test waits for the stand-in's line, sets the record, and expects the signal as the answer and the end of the liveness pipe.
@@ -369,8 +376,8 @@ deliveryWindow :: Assertion
 deliveryWindow = do
     now <- newIORef (MonotonicTime 5000000000)
     supervisor <- newSupervisorWith 0 (readIORef now)
-    let endingAt :: Word64 -> InterruptingSignal -> IO String
-        endingAt reading signal = writeIORef now (MonotonicTime reading) >> show <$> recordSignal supervisor signal
+    let endingAt :: Word64 -> InterruptingSignal -> IO (Maybe InterruptingSignal)
+        endingAt reading signal = writeIORef now (MonotonicTime reading) >> recordSignal supervisor signal
     endings <-
         sequence
             [ endingAt 5000000000 Terminate
@@ -380,7 +387,7 @@ deliveryWindow = do
             ]
     recorded <- try @Interruption (interruptIfRecorded supervisor)
     (endings, either (\(Interruption signal) -> Just signal) (const Nothing) recorded)
-        @?= (["Nothing", "Nothing", "Nothing", "Just Quit"], Just Terminate)
+        @?= ([Nothing, Nothing, Nothing, Just Quit], Just Terminate)
 
 {- | Waits for a stand-in that ends itself by a signal while the record is empty, under a clock that the test sets.
 A child that @SIGTERM@ ended gets a wait for a late record, and a record set during that wait makes the answer the signal.
