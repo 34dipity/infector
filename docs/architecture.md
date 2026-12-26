@@ -1491,7 +1491,7 @@ A suite that fails the check runs alone for the rest of the campaign.
 A run's deadline is the larger of a floor and a factor times that suite's baseline duration, measured on a monotonic clock.
 The runner uses a factor of 3 and a floor of 5 seconds.
 A deadline counts microseconds, and the clock counts nanoseconds.
-`Infector.Core.Duration` gives each unit a type of its own and holds every conversion between them.
+`Infector.Core.Duration` defines `Microseconds` and `Nanoseconds` and holds every conversion between the two types.
 The native report counts a mutant under `timeout` if a run expired in isolation and no suite killed the mutant.
 
 ### Process supervision
