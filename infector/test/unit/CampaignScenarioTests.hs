@@ -69,7 +69,7 @@ import Infector.Core.CampaignFailure (
         UnwritableFile
     ),
  )
-import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request, temporaryPath)
+import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), capturedBytes, request, temporaryPath)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, runIdOf, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
@@ -155,6 +155,9 @@ campaignScenarioTests =
             , testCase "appends to a file and creates a missing one, answers false for a directory and an unwritable path, and refuses a missing parent" worldAppends
             , testCase "stops a program after this many requests with the world at that point, and finishes one that makes fewer" worldStop
             , testCase "ends a run with a deadline and without an active mutant at the output cap once its two output files together pass it by one byte" cappedRuns
+            , testCase "refuses the size of an output file that no suite run wrote" $ do
+                values <- either assertFailure pure fixture
+                assertRefused "which no suite run wrote" (interpret (layoutWorld values) (capturedBytes (outputsBeside (root </> "run"))))
             ]
         , testGroup
             "completed campaigns"

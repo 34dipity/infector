@@ -10,6 +10,7 @@ The world resolves @.@ and @..@ segments lexically before it follows links, so s
 
 The world is stricter than the interpreter in a few places, and the interpreter answers those requests as their documentation says.
 It refuses a read of a path that no scenario prepared, and a write, an append, or a suite's output file below a directory that doesn't exist.
+It also refuses the size of an output file that no suite run wrote, which the interpreter counts as none.
 A correct program never asks for those, so a program that does has a defect that the tests catch.
 It also refuses a symbolic link in the middle of a path, as in a directory made, listed, or checked below a link.
 When a link is the last part of a listed or checked directory's path, the world answers an empty list or set instead.
