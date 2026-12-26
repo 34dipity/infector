@@ -22,6 +22,7 @@ import Harness.Observation (
     comparisonDeadline,
     firstDifference,
     observeRun,
+    observeRuns,
  )
 import Harness.Session (Harness, Optimisation)
 import Harness.Workspace (Workspace (workspaceUnitId), copyFixture, withWorkspace)
@@ -110,7 +111,24 @@ runTests =
         , testCase "observes a run that outlives its deadline as past it within a bound, and the child's process is gone afterwards" endlessRun
         , testCase "observes a run under a deadline of zero as past it at once, and the child's process is gone afterwards" (nonPositiveDeadline 0)
         , testCase "observes a run under a negative deadline as past it at once, and the child's process is gone afterwards" (nonPositiveDeadline (-1))
+        , testCase "observes runs at the same time, so runs that wait for each other all finish, and gives the observations in their order" simultaneousRuns
         ]
+
+{- | Scripts that each create a file of its own name and then wait until the files of all three exist.
+An observer that starts one run after the end of another waits for the first one until its deadline, which comes after the bound.
+-}
+simultaneousRuns :: Assertion
+simultaneousRuns = withSystemTempDirectory "infector-observation" $ \directory -> do
+    observed <- timeout bound (observeRuns comparisonDeadline [("/bin/sh", ["-c", script, "sh", directory, name]) | name <- names] searchPath)
+    case observed of
+        Just observations -> zipWith firstDifference observations [Finished ExitSuccess (Char8.pack name) "" | name <- names] @?= [Nothing, Nothing, Nothing]
+        Nothing -> assertFailure "the observer didn't return within the bound, so it started one run after another"
+  where
+    names :: [String]
+    names = ["first", "second", "third"]
+
+    script :: String
+    script = "cd \"$1\"; : > \"$2\"; until [ -e first ] && [ -e second ] && [ -e third ]; do sleep 0.1; done; printf '%s' \"$2\""
 
 {- | A script that prints its argument, a variable of its environment, and the word @set@ when the environment holds the home directory.
 It also writes to standard error and exits with status 3.

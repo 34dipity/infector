@@ -9,14 +9,15 @@ module Harness.Observation (
     Deadline (..),
     comparisonDeadline,
     observeRun,
+    observeRuns,
     RunInPair (..),
     Difference (..),
     firstDifference,
 ) where
 
 import Control.Concurrent (ThreadId, forkFinally, killThread)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (SomeException, throwIO)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar)
+import Control.Exception (SomeException, onException, throwIO)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (traverse_)
@@ -71,7 +72,7 @@ observeRun (Deadline limit) executable arguments environment =
                 errorReader <- readToEnd errorHandle
                 ended <-
                     if limit > 0
-                        then timeout limit (Finished <$> waitForProcess process <*> awaitBytes outputReader <*> awaitBytes errorReader)
+                        then timeout limit (Finished <$> waitForProcess process <*> awaitThread outputReader <*> awaitThread errorReader)
                         else pure Nothing
                 case ended of
                     Just observation -> pure observation
@@ -82,18 +83,31 @@ observeRun (Deadline limit) executable arguments environment =
                         pure PassedDeadline
             _ -> ioError (userError "the observer got no pipe to the child")
 
-{- | A thread that reads the bytes of a handle to its end with no decoding, with the variable that receives the bytes or the reader's exception.
+{- | Runs each executable with its arguments as 'observeRun' does, all at the same time, and gives the observations in the order of the runs.
+Each run has the whole deadline from its own start, so runs that pass it cost the observer one deadline together, whatever their count.
+An exception ends every child that still runs before it reaches the caller.
+-}
+observeRuns :: Deadline -> [(FilePath, [String])] -> [(String, String)] -> IO [Observation]
+observeRuns deadline runs environment = do
+    observers <- traverse (\(executable, arguments) -> inThread (observeRun deadline executable arguments environment)) runs
+    traverse awaitThread observers `onException` traverse_ (\(thread, result) -> killThread thread *> readMVar result) observers
+
+{- | A thread that reads the bytes of a handle to its end with no decoding.
 Each stream gets a reader of its own, so a child that fills one pipe can't block the reading of the other.
 -}
 readToEnd :: Handle -> IO (ThreadId, MVar (Either SomeException ByteString))
-readToEnd handle = do
+readToEnd = inThread . ByteString.hGetContents
+
+-- | A thread that runs the action, with the variable that receives the action's result or its exception.
+inThread :: IO a -> IO (ThreadId, MVar (Either SomeException a))
+inThread action = do
     result <- newEmptyMVar
-    thread <- forkFinally (ByteString.hGetContents handle) (putMVar result)
+    thread <- forkFinally action (putMVar result)
     pure (thread, result)
 
--- | The bytes that a reader read, or its exception again.
-awaitBytes :: (ThreadId, MVar (Either SomeException ByteString)) -> IO ByteString
-awaitBytes (_, result) = takeMVar result >>= either throwIO pure
+-- | The result of the thread's action, or its exception again.
+awaitThread :: (ThreadId, MVar (Either SomeException a)) -> IO a
+awaitThread (_, result) = readMVar result >>= either throwIO pure
 
 -- | One of the two runs that 'firstDifference' compares, in the order of its arguments.
 type RunInPair :: Type
