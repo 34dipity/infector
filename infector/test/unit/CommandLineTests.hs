@@ -159,6 +159,13 @@ commandLineTests =
                 parseCommandLine (complete <> ["--suite=layout:test:doctests", "--suite=layout:test:specs", "--suite", "layout:test:doctests"]) @?= selected
                 fmap runSuites (settingsOf selected) @?= Just (Set.fromList ["layout:test:doctests", "layout:test:specs"])
                 fmap runSuites (settingsOf (parseCommandLine complete)) @?= Just Set.empty
+            , testCase "help lists --suite after --mutate-package with the form of its value" $ do
+                let listed :: [Text]
+                    listed =
+                        [ "[--mutate-package PACKAGE] [--suite NAME]... [--mutant ID]"
+                        , "\n  --suite NAME             run only the test suite with this id (package:test:name), once for each option\n"
+                        ]
+                filter (`Text.isInfixOf` usageText) listed @?= listed
             , parses "collects native and Stryker reports in the requested order" (complete <> ["--report", "stryker=stryker.json", "--report=json=native.json"]) (runOptions [StrykerReport "stryker.json", JsonReport "native.json"])
             , parses "reads a Git revision" (complete <> ["--since=HEAD~1"]) (runOptions []){optionSince = Just "HEAD~1"}
             , parses "reads no report when no --report appears" ["run", "--plugin-unit-id", "infector-plugin-0-inplace", "--plugin-package-db", "/work/db"] (runOptions [])

@@ -533,7 +533,7 @@ versionLine = "infector " <> Text.pack (showVersion version)
 usageText :: Text
 usageText =
     Text.unlines
-        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
+        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--suite NAME]... [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
         , "       infector --version"
         , ""
         , "Find changes to Haskell source that the project's tests miss."
@@ -544,6 +544,7 @@ usageText =
         , "  --plugin-package-db DIR  the package database that holds the plugin's package"
         , "  --plugin-unit-id ID      the unit id of the plugin's package"
         , "  --mutate-package PACKAGE select mutable sources from this local Cabal package"
+        , "  --suite NAME             run only the test suite with this id (package:test:name), once for each option"
         , "  --mutant ID              run only this mutant against the current tests"
         , "  --group-duplicates       measure one representative of proven duplicate edits"
         , "  --timeout-factor X       end a run after X times its suite's baseline (a decimal number of at least 1, default 3)"
