@@ -175,7 +175,7 @@ wholeRunTests infector =
         , testCase "ends the suite's group after SIGKILL to infector alone and repeats only the interrupted mutant once" (killedCampaign infector)
         , testGroup
             "--jobs"
-            [ testCase "runs two mutants of one suite at once and never three, replaces a finished run while the first still waits, and keeps the serial report, the journal, and each run's files" (parallelRuns infector)
+            [ testCase "runs two mutants of one suite at once and never three for as long as the test holds them, replaces a finished run while the first still waits, and keeps the serial report, the journal, and each run's files" (parallelRuns infector)
             , testCase "runs the mutants of a suite whose concurrent baselines interfere one at a time after the concurrent check" (interferingBaselines infector)
             ]
         ]
@@ -638,9 +638,12 @@ suiteRecord project name = do
             )
         )
 
--- | The command line of a campaign with its report at the project's report path.
+{- | The command line of a campaign with its report at the project's report path.
+Its floor of an hour keeps the deadline of a held run out of reach, however long the test takes to release the run.
+The report and the floor come last, so a case can replace both by its own reports.
+-}
 campaignArguments :: Project -> [String]
-campaignArguments project = ["run", "--plugin-package-db", "/work/db", "--plugin-unit-id", "infector-plugin-0-inplace", "--report", "json=" <> projectReport project]
+campaignArguments project = ["run", "--plugin-package-db", "/work/db", "--plugin-unit-id", "infector-plugin-0-inplace", "--report", "json=" <> projectReport project, "--timeout-floor", "3600"]
 
 -- | The exit status and standard error of a run, with standard error cut to its last 4000 characters, for a failure message.
 describeEnd :: Run -> String
@@ -934,7 +937,7 @@ closedStandardError infector = withProject $ \project -> do
 
 {- | The standard scenario, whose suite waits in each run for the test to read the line that infector wrote before the run.
 The baselines wait for the line before them, the first mutant's run for the count, and the second mutant's run for the first mutant's line.
-A line that sat in a buffer until infector ended would keep its gate shut, so the suite would give 118, or its deadline would end a mutant's run.
+A line that sat in a buffer until infector ended would keep its gate shut, so the suite would give 118.
 -}
 streamedProgress :: FilePath -> Assertion
 streamedProgress infector = withProject $ \project -> do
@@ -1370,7 +1373,7 @@ finishes held key = do
 {- | The opening of a campaign with @--jobs 2@ on 'parallelScenario', where the runs of these three mutants wait for the test.
 The first two start together, in the order of a serial campaign.
 The second finishes while the first still waits, its record is then in the journal, and the third starts in its place.
-A serial campaign starts the second only once the first's deadline ended it, and the first then waits no more, so the case fails.
+A serial campaign starts the second only once the first ended, so the wait for the second's start passes its bound, and the case fails.
 -}
 openParallel :: Project -> Held -> String -> String -> String -> Assertion
 openParallel project held first second third = do
