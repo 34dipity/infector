@@ -9,7 +9,6 @@ import Data.Text (Text)
 import Data.Typeable (typeOf)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
-    ScheduledRun (ScheduledRun),
     Step (
         AppendDurably,
         AwaitRun,
@@ -35,12 +34,15 @@ import Infector.Core.CampaignProgram (
         RemoveRuns,
         RemoveTemporary,
         RunCabal,
-        RunSuite,
         WriteFileAtomically,
         WriteFileDurably,
         WriteProgress
     ),
+    SuiteOutputPaths (SuiteOutputPaths),
     abortLine,
+    deadlineRunStep,
+    scheduledSuiteRun,
+    suiteRunStep,
     temporaryPath,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
@@ -91,8 +93,16 @@ campaignProgramTests =
         , (RegularFilesBelow "/work/layout/dist-infector/build" (const ()), "infector: can't walk /work/layout/dist-infector/build")
         , (RegularFilesInSubtrees "/work/build" mempty (const ()), "infector: can't walk /work/build")
         , (RefreshCabalRegistration "/work/dist" "ghc" (UnitId "example") "/work/dist/build/example" (), "infector: can't refresh the Cabal registration for /work/dist/build/example")
-        , (RunSuite (SuiteRun "/work/layout/layout-test" [] "/work/layout" Map.empty "/work/run/baseline/1") "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr" (const ()), "infector: can't run the suite /work/layout/layout-test")
-        , (AwaitRun (ScheduledRun 5000000 (SuiteRun "/work/suite" [] "/work" Map.empty "/work/trace") "/work/out" "/work/err" (\_ _ _ -> ()) :| []), "infector: can't run suites concurrently")
-        , (RunSuite (SuiteRun "/work/a\nb" [] "/work/layout" Map.empty "/work/run/baseline/1") "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr" (const ()), "infector: can't run the suite /work/a<U+000A>b")
+        , (suiteRunStep (suiteAt "/work/layout/layout-test") outputs (const ()), "infector: can't run the suite /work/layout/layout-test")
+        , (MonotonicNanoseconds (const ()), "infector: can't read the monotonic clock")
+        , (deadlineRunStep 5000000 (suiteAt "/work/layout/layout-test") outputs (const ()), "infector: can't run the suite /work/layout/layout-test")
+        , (AwaitRun (scheduledSuiteRun 5000000 (suiteAt "/work/suite") outputs (\_ _ _ -> ()) :| []), "infector: can't run suites concurrently")
+        , (suiteRunStep (suiteAt "/work/a\nb") outputs (const ()), "infector: can't run the suite /work/a<U+000A>b")
         , (WriteProgress ["infector: checking the build's mutants"] (), "infector: can't write to standard error")
         ]
+
+    suiteAt :: FilePath -> SuiteRun
+    suiteAt executable = SuiteRun executable [] "/work/layout" Map.empty "/work/run/baseline/1"
+
+    outputs :: SuiteOutputPaths
+    outputs = SuiteOutputPaths "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr"

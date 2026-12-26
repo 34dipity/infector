@@ -69,7 +69,7 @@ import Infector.Core.CampaignFailure (
         UnwritableFile
     ),
  )
-import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), request, temporaryPath)
+import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal), SuiteOutputPaths (SuiteOutputPaths), request, suiteRunStep, temporaryPath)
 import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
@@ -463,6 +463,10 @@ cabalBeforeSession = do
         program = void $ request (RunCabal (cabalTestArguments (CabalTestRequest (root </> "dist-infector") "/work/db" (UnitId "x") (sessionFile values) "/work/bin/infector" [])) Map.empty root id)
     assertRefused "the session file doesn't exist" (interpret (layoutWorld values) program)
 
+-- | Runs a suite whose two output files sit beside this trace directory.
+suiteBeside :: FilePath -> SuiteRun -> Program ()
+suiteBeside trace run = void $ request (suiteRunStep run (SuiteOutputPaths (trace <> ".stdout") (trace <> ".stderr")) id)
+
 reusedTraceDirectory :: Assertion
 reusedTraceDirectory = do
     values <- either assertFailure pure fixture
@@ -473,12 +477,12 @@ reusedTraceDirectory = do
         twice :: MutantId -> Program ()
         twice mutant = do
             request (MakeDirectories [trace] ())
-            _ <- request (RunSuite (runOf mutant) (trace <> ".stdout") (trace <> ".stderr") id)
-            void $ request (RunSuite (runOf killed) (trace <> ".stdout") (trace <> ".stderr") id)
+            suiteBeside trace (runOf mutant)
+            suiteBeside trace (runOf killed)
         stray :: Program ()
         stray = do
             request (MakeDirectories [trace] ())
-            void $ request (RunSuite (runOf killed) (trace <> ".stdout") (trace <> ".stderr") id)
+            suiteBeside trace (runOf killed)
     -- The run of the not-activated mutant leaves its trace directory empty, and the world still refuses the second run there.
     mapM_ (assertRefused "an earlier suite run used" . interpret (layoutWorld values) . twice) [killed, notActivated]
     assertRefused "isn't empty when its suite starts" (interpret (withEntry (trace </> "stray") (Just (RegularFile "")) (layoutWorld values)) stray)
@@ -562,7 +566,7 @@ mismatchedRun = do
         programOf :: SuiteRun -> Program ()
         programOf suiteRun = do
             request (MakeDirectories [trace] ())
-            void $ request (RunSuite suiteRun (trace <> ".stdout") (trace <> ".stderr") id)
+            suiteBeside trace suiteRun
     mapM_ (assertRefused "other arguments or another working directory" . interpret (layoutWorld values) . programOf) [runWith (suiteArguments <> ["--extra"]) root, runWith suiteArguments "/work"]
 
 mismatchedTrace :: Assertion
@@ -573,7 +577,7 @@ mismatchedTrace = do
         program :: Program ()
         program = do
             request (MakeDirectories [trace, trace <> "-other"] ())
-            void $ request (RunSuite suiteRun (trace <> ".stdout") (trace <> ".stderr") id)
+            suiteBeside trace suiteRun
     assertRefused "differs from its INFECTOR_TRACE" (interpret (layoutWorld values) program)
 
 missingListing :: Assertion

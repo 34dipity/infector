@@ -23,8 +23,9 @@ import Data.Word (Word64)
 import Infector.Adapter.CampaignInterpreter (interpret, interpretProjectWithin, performWithin)
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, diagnosedText, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
-import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), request)
+import Infector.Core.CampaignProgram (Program, ScheduledRun, Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), deadlineRunStep, request, scheduledSuiteRun, suiteRunStep)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
+import Infector.Core.Duration (Microseconds (Microseconds, microsecondsCount))
 import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
 import Infector.Core.Result (RunEnding (Passed))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
@@ -75,28 +76,36 @@ data AnyStep = forall a. AnyStep (Step (Waited a))
 waitingSteps :: FilePath -> FilePath -> [AnyStep]
 waitingSteps directory executable =
     [ suiteStep directory executable
-    , AnyStep (RunWithDeadline unreachedDeadline (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") id)
+    , AnyStep (deadlineRunStep unreachedDeadline (suiteRun directory executable) (outputsIn directory) id)
     , AnyStep (InterfaceUsesManifest executable (directory </> "Module.hi.infector.json") "edits" id)
     , AnyStep (ReadInterfaceEvidence executable (directory </> "Module.hi") Nothing id)
     , AnyStep (RegisteredPluginLibrary directory executable (PluginLocation (directory </> "db") (UnitId "infector-plugin-0-inplace")) id)
-    , AnyStep (AwaitRun (ScheduledRun unreachedDeadline (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") (\_ _ -> id) :| []))
+    , AnyStep (AwaitRun (scheduledSuiteRun unreachedDeadline (suiteRun directory executable) (outputsIn directory) (\_ _ -> id) :| []))
     ]
 
-{- | A deadline in microseconds that no wait of the suite reaches: an hour, where each wait ends after 'patience'.
+{- | A deadline that no wait of the suite reaches: an hour, where each wait ends after 'patience'.
 A run that a defect leaves alone thus gives no answer, and its case fails at the wait.
 -}
-unreachedDeadline :: Int
-unreachedDeadline = 30 * patience
+unreachedDeadline :: Microseconds
+unreachedDeadline = Microseconds (30 * patience)
 
 {- | A supervisor whose clock stands still, so the grace of a building child never passes.
 The grace is an hour, so it passes on no other clock either before a wait of the suite ends.
 -}
 newSupervisorOnStillClock :: IO Supervisor
-newSupervisorOnStillClock = newSupervisorWith unreachedDeadline (pure (MonotonicTime 0))
+newSupervisorOnStillClock = newSupervisorWith (microsecondsCount unreachedDeadline) (pure (MonotonicTime 0))
 
 -- | The run of the suite at this path in this directory, as 'RunSuite' starts it.
 suiteStep :: FilePath -> FilePath -> AnyStep
-suiteStep directory executable = AnyStep (RunSuite (suiteRun directory executable) (directory </> "stdout") (directory </> "stderr") id)
+suiteStep directory executable = AnyStep (suiteRunStep (suiteRun directory executable) (outputsIn directory) id)
+
+-- | The output files @stdout@ and @stderr@ of a run in this directory.
+outputsIn :: FilePath -> SuiteOutputPaths
+outputsIn directory = SuiteOutputPaths{suiteStandardOutput = directory </> "stdout", suiteStandardError = directory </> "stderr"}
+
+-- | The output files of the concurrent run with this name in this directory.
+outputsOf :: FilePath -> FilePath -> SuiteOutputPaths
+outputsOf directory name = SuiteOutputPaths{suiteStandardOutput = directory </> name <.> "out", suiteStandardError = directory </> name <.> "err"}
 
 -- | A run of the stand-in at this path in this directory, with a trace directory beside it.
 suiteRun :: FilePath -> FilePath -> SuiteRun
@@ -263,7 +272,7 @@ oneCompletion = withBase $ \base -> withStandInPipes base "held" $ \pipes -> exc
     let scheduled :: FilePath -> ScheduledRun (FilePath, Bool, Waited (Maybe DeadlineRunEnding))
         scheduled name =
             let suite = SuiteRun (base </> name) [] base Map.empty (base </> name <.> "trace")
-             in ScheduledRun unreachedDeadline suite (base </> name <.> "out") (base </> name <.> "err") (\start end reply -> (name, start <= end, reply))
+             in scheduledSuiteRun unreachedDeadline suite (outputsOf base name) (\start end reply -> (name, start <= end, reply))
     standIn (base </> "held") (blockingLines "held" pipes)
     standIn (base </> "done") ["read -r key < " <> quoted (pipesStart pipes), "[ \"$key\" = held ]"]
     supervisor <- newSupervisor
@@ -283,7 +292,7 @@ oneCompletion = withBase $ \base -> withStandInPipes base "held" $ \pipes -> exc
 -- | The interpreter can lose its own thread in the middle of a wait.
 cancelledWait :: Assertion
 cancelledWait = withBase $ \base -> withStandInPipes base "left" $ \left -> withStandInPipes base "right" $ \right -> exclusively $ do
-    let scheduled name = ScheduledRun unreachedDeadline (suiteRun (base </> name) (base </> name </> "suite")) (base </> name <.> "out") (base </> name <.> "err") (\_ _ _ -> ())
+    let scheduled name = scheduledSuiteRun unreachedDeadline (suiteRun (base </> name) (base </> name </> "suite")) (outputsOf base name) (\_ _ _ -> ())
         prepare name pipes = do
             createDirectory (base </> name)
             standIn (base </> name </> "suite") (blockingLines name pipes)
@@ -531,7 +540,7 @@ linkedLibrary = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> ex
         location = PluginLocation (base </> "db") (UnitId "infector-plugin-0-inplace")
         program :: Waited (Either Text.Text FilePath) -> Program (Maybe InterruptingSignal)
         program linked = case linked of
-            Answered (Right path) -> waited Just (const Nothing) <$> request (RunSuite (SuiteRun suite [path] base Map.empty (base </> "trace")) (base </> "stdout") (base </> "stderr") id)
+            Answered (Right path) -> waited Just (const Nothing) <$> request (suiteRunStep (SuiteRun suite [path] base Map.empty (base </> "trace")) (outputsIn base) id)
             _ -> pure Nothing
     createDirectory library
     ByteString.writeFile (library </> "libHSinfector-plugin-0-inplace-ghc9.14.2" <.> (if os == "darwin" then "dylib" else "so")) ""
