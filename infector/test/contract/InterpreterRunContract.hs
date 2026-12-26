@@ -26,7 +26,7 @@ import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Text.Read (decimal)
 import Data.Typeable (Typeable, typeOf)
 import Infector.Adapter.CampaignInterpreter (perform)
-import Infector.Core.CampaignProgram (ScheduledRun (ScheduledRun), Step (AwaitRun, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), deadlineRunStep, scheduledSuiteRun, suiteRunStep)
+import Infector.Core.CampaignProgram (ScheduledRun (ScheduledRun), Step (AwaitRun, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput))
 import Infector.Core.Duration (Microseconds (Microseconds))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
@@ -115,7 +115,7 @@ The run holds the process-wide lock, and it swaps the test's own standard input 
 runWithin :: ParentInput -> SuiteRun -> FilePath -> FilePath -> IO (Maybe ProcessEnding)
 runWithin input run standardOutput standardError =
     exclusively . parent $
-        timeout (20 * 1000000) (answer (suiteRunStep run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteStandardError = standardError} id))
+        timeout (20 * 1000000) (answer (RunSuite run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteStandardError = standardError} id))
             >>= maybe (assertFailure "the run passed its deadline of 20 seconds") answered
   where
     parent :: IO a -> IO a
@@ -138,7 +138,7 @@ deadlineEndsChild = withBase $ \base -> do
         , "exec /bin/sleep 5"
         ]
     let reader = openFd held ReadOnly defaultFileFlags{nonBlock = True}
-        run = deadlineRunStep 2000000 (plainRun base suite []) (outputsIn base) id
+        run = RunWithDeadline 2000000 (plainRun base suite []) (outputsIn base) id
         waitForClose descriptor = do
             bytes <- try (Posix.fdRead descriptor 1)
             case bytes of
@@ -167,13 +167,13 @@ A run that the cap leaves alone gives no answer before the wait's bound, and the
 The stand-in writes a bounded amount, since an endless write would fill the disk of a host whose interpreter has no cap.
 -}
 outputCapEndsGroup :: Assertion
-outputCapEndsGroup = floodedBy (const []) (\run outputs -> deadlineRunStep unreachedDeadline run outputs id)
+outputCapEndsGroup = floodedBy (const []) (\run outputs -> RunWithDeadline unreachedDeadline run outputs id)
 
 {- | The same stand-in as the one run of a concurrent request, which the campaign sends for its check of interference.
 The worker that waits for the run ends its group at the cap and answers as the single request does.
 -}
 scheduledOutputCap :: Assertion
-scheduledOutputCap = floodedBy (const []) (\run outputs -> AwaitRun (scheduledSuiteRun unreachedDeadline run outputs (\_ _ reply -> reply) :| []))
+scheduledOutputCap = floodedBy (const []) (\run outputs -> AwaitRun (ScheduledRun unreachedDeadline run outputs (\_ _ reply -> reply) :| []))
 
 {- | The stand-in removes its standard output file by its path as its first action, before it starts its children.
 It then floods both streams, and its standard output goes through the descriptor that it got at its start.
@@ -182,7 +182,7 @@ The interpreter opened both files for reading before the process existed, so the
 An interpreter that reads the sizes by the two paths fails the request at its first poll after the removal.
 -}
 removedOutputCap :: Assertion
-removedOutputCap = floodedBy removingOutput (\run outputs -> deadlineRunStep unreachedDeadline run outputs id)
+removedOutputCap = floodedBy removingOutput (\run outputs -> RunWithDeadline unreachedDeadline run outputs id)
 
 {- | An output file that the interpreter can write and can't read, first as the standard output and then as the standard error.
 Each request answers that the suite didn't start, since the interpreter opens both files for reading before the process exists.
@@ -196,7 +196,7 @@ unreadableOutput = withBase $ \base -> do
     let suite = base </> "sentinel-suite"
         sentinel = base </> "sentinel"
         unreadable = [base </> "stdout-1", base </> "stderr-2"]
-        request (output, errors) = deadlineRunStep (Microseconds patience) (plainRun base suite []) SuiteOutputPaths{suiteStandardOutput = output, suiteStandardError = errors} id
+        request (output, errors) = RunWithDeadline (Microseconds patience) (plainRun base suite []) SuiteOutputPaths{suiteStandardOutput = output, suiteStandardError = errors} id
     standIn suite [": > " <> quoted sentinel, "exit 0"]
     traverse_ (\path -> ByteString.writeFile path "earlier" >> setFileMode path 0o200) unreadable
     results <- traverse (exclusively . perform . request) [(base </> "stdout-1", base </> "stderr-1"), (base </> "stdout-2", base </> "stderr-2")]
@@ -251,8 +251,8 @@ namedOutputs :: Assertion
 namedOutputs = withBase $ \base -> do
     let suite = base </> "naming-suite"
         run = plainRun base suite []
-        single outputs = deadlineRunStep unreachedDeadline run outputs id
-        concurrent outputs = AwaitRun (scheduledSuiteRun unreachedDeadline run outputs (\_ _ reply -> reply) :| [])
+        single outputs = RunWithDeadline unreachedDeadline run outputs id
+        concurrent outputs = AwaitRun (ScheduledRun unreachedDeadline run outputs (\_ _ reply -> reply) :| [])
     standIn suite ["echo output", "echo error 1>&2"]
     observed <- traverse (observe base) [("single", single), ("concurrent", concurrent)]
     observed @?= replicate 2 (Just (Right (Answered (Just (RunEndedAs Passed)))), "output\n", "error\n")
@@ -406,7 +406,7 @@ interruptedWait = withBase $ \base -> do
     let suite = base </> "sleeping-suite"
         processFile = base </> "suite-process"
     standIn suite ["echo $$ > " <> quoted processFile, "exec /bin/sleep 600"]
-    result <- exclusively (timeout (2 * 1000000) (perform (suiteRunStep (plainRun base suite []) (outputsIn base) id)))
+    result <- exclusively (timeout (2 * 1000000) (perform (RunSuite (plainRun base suite []) (outputsIn base) id)))
     written <- expectedBytes processFile
     process <- maybe (assertFailure "expected the stand-in's process id above 1") (pure . fromIntegral) (mfilter (> 1) (processId (decodeUtf8Lenient written)))
     gone <- goneWithin process (50 :: Int)
@@ -445,7 +445,7 @@ noOtherDescriptor = withBase $ \base -> exclusively $ do
     (readEnd, writeEnd) <- createPipe
     reader <- fdToHandle readEnd
     finished <- newEmptyMVar
-    _ <- forkIO (try (perform (suiteRunStep (plainRun base suite []) (outputsIn base) id)) >>= putMVar finished)
+    _ <- forkIO (try (perform (RunSuite (plainRun base suite []) (outputsIn base) id)) >>= putMVar finished)
     running <- waitFor started (30 :: Int)
     closeFd writeEnd
     ended <- timeout 1000000 (ByteString.hGetContents reader)
