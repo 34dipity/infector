@@ -162,6 +162,7 @@ wholeRunTests infector =
             , testCase "relays the end of a failed plugin build's standard error, which is more than a pipe holds, before the provision's line" (failedPluginBuild infector)
             , testCase "relays the standard error of a failed cabal path before the fixed line of the compiler" (failedCabalPath infector)
             , testCase "relays the standard error of a failed git diff under --since before the fixed line of the changes" (failedGitDiff infector)
+            , testCase "ends a git diff whose hunk header holds a negative count with the fixed line of the changes and the status 5" (negativeHunkCount infector)
             , testCase "relays the standard error of a failed ghc --info and of a failed ghc-pkg before the line of the registration" (failedRegistrationHelpers infector)
             , testCase "ends a failed baseline with the status 3, naming its output files, which hold the suite's output" (failedBaseline infector)
             , testCase "counts a suite that died of a signal in a witnessed mutant's run as killing the mutant" (killedBySignal infector)
@@ -1031,6 +1032,18 @@ failedGitDiff infector = withProject $ \project -> do
     run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
     (runStandardError run, runExitCode run)
         @?= ("infector: checking the build's mutants\nfatal: the diff stand-in read no object\n" <> standardErrorBytes [abortLine (ReadChangedLines (projectDirectory project) (GitCommit standInCommit) [] id)], ExitFailure 5)
+
+{- | The standard scenario with @--since@, whose Git stand-in ends its @diff@ command with 0 after a hunk header with a negative count.
+No patch holds such a count, so the run ends with the fixed line of the request for the changes instead of a selection.
+-}
+negativeHunkCount :: FilePath -> Assertion
+negativeHunkCount infector = withProject $ \project -> do
+    (scenario, _) <- standardScenario project
+    _ <- prepare infector project scenario
+    gitStandIn project "printf '@@ -1 +1,-2 @@\\n'"
+    run <- runInfector infector (projectRoot project) (projectDirectory project) (campaignArguments project <> ["--since", "HEAD"]) (scenarioEnvironment scenario)
+    (runStandardError run, runExitCode run)
+        @?= ("infector: checking the build's mutants\n" <> standardErrorBytes [abortLine (ReadChangedLines (projectDirectory project) (GitCommit standInCommit) [] id)], ExitFailure 5)
 
 {- | The standard scenario with a compiler that fails, and then with a @ghc-pkg@ that fails, each after a line on standard error.
 Each line reaches the user before the line of the plugin's registration that the failure leads to.

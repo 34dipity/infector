@@ -4,24 +4,19 @@ module Infector.Adapter.PluginBuild (readProjectCompiler, provisionPlugin, regis
 
 import Control.Exception (IOException, mask, onException, try, tryJust)
 import Control.Monad (filterM, forM_, guard, void)
-import Data.Aeson (eitherDecodeStrict, withObject, (.:), (.:?))
-import Data.Aeson.Types (Parser, Value, parseEither)
+import Data.Bifunctor (first)
 import Data.ByteString qualified as ByteString
+import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import Distribution.InstalledPackageInfo (hsLibraries, installedUnitId, libraryDynDirs, parseInstalledPackageInfo)
-import Distribution.Parsec (simpleParsec)
-import Distribution.Pretty (prettyShow)
-import Distribution.Types.UnitId (unUnitId)
-import Distribution.Types.Version (Version)
 import GHC.IO.Handle.Lock (LockMode (ExclusiveLock), hTryLock)
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, diagnosedText, retryUntil)
 import Infector.BundledPlugin (bundledPluginBuild, pluginSources)
-import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan)
-import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
+import Infector.Core.BuildPlan (UnitId (UnitId))
+import Infector.Core.CampaignProgram (ProjectCompiler)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
-import Infector.Core.Toolchain (Toolchain (Toolchain))
+import Infector.Core.Pipeline (CompilerSettings (settingsLibraryDirectory), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), bundledPluginUnit, candidateLibraries, compilerSettings, renderPluginLibraryFailure, reportedCompiler)
 import Infector.Core.Workspace (buildDirectory)
 import Infector.Protocol.Digest (digestOf, renderDigest)
 import System.Directory (XdgDirectory (XdgCache), canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, findExecutablesInDirectories, getXdgDirectory, removeDirectoryRecursive, renameFile)
@@ -32,38 +27,31 @@ import System.IO.Error (isDoesNotExistError)
 import System.Info (os)
 import System.Posix.Temp (mkdtemp)
 import System.Process (CreateProcess (cwd, new_session), proc)
-import Text.Read (readMaybe)
 
 {- | Locate the shared object of the exact registered unit, expanding any package database variables.
 The end of the standard error of a compiler or a @ghc-pkg@ that failed reaches the user, as 'diagnosedText' says.
 -}
 registeredPluginLibrary :: Supervisor -> FilePath -> FilePath -> PluginLocation -> IO (Either Text FilePath)
-registeredPluginLibrary supervisor root compiler (PluginLocation database (UnitId unit)) = do
-    (status, output) <- diagnosedText supervisor KilledAtOnce (proc compiler ["--info"]){cwd = Just root}
-    case (status, readMaybe @[(String, String)] output) of
-        (ExitSuccess, Just settings)
-            | Just libDir <- lookup "LibDir" settings
-            , Just version <- lookup "Project version" settings >>= simpleParsec @Version ->
-                locate libDir version
-        _ -> pure (Left "the selected GHC did not report its library directory and version")
+registeredPluginLibrary supervisor root compiler (PluginLocation database unit@(UnitId registered)) =
+    first renderPluginLibraryFailure <$> do
+        info <- outputOf UnreportedSettings compiler ["--info"]
+        either (pure . Left) locate (info >>= compilerSettings)
   where
-    locate :: FilePath -> Version -> IO (Either Text FilePath)
-    locate libDir version = do
-        tools <- findExecutablesInDirectories [takeDirectory libDir </> "bin", takeDirectory compiler] "ghc-pkg"
+    outputOf :: PluginLibraryFailure -> FilePath -> [String] -> IO (Either PluginLibraryFailure String)
+    outputOf failure program arguments = do
+        (status, output) <- diagnosedText supervisor KilledAtOnce (proc program arguments){cwd = Just root}
+        pure (if status == ExitSuccess then Right output else Left failure)
+
+    locate :: CompilerSettings -> IO (Either PluginLibraryFailure FilePath)
+    locate settings = do
+        tools <- findExecutablesInDirectories [takeDirectory (settingsLibraryDirectory settings) </> "bin", takeDirectory compiler] "ghc-pkg"
         let packageTool = case tools of
                 tool : _ -> tool
                 [] -> "ghc-pkg"
-        (status, output) <- diagnosedText supervisor KilledAtOnce (proc packageTool ["--no-user-package-db", "--package-db=" <> database, "--ipid", "--expand-pkgroot", "describe", Text.unpack unit]){cwd = Just root}
-        case (status, parseInstalledPackageInfo (encodeUtf8 (Text.pack output))) of
-            (ExitSuccess, Right (_, info)) | unUnitId (installedUnitId info) == Text.unpack unit -> do
-                let extension :: String
-                    extension = if os == "darwin" then "dylib" else "so"
-                    candidates = [directory </> ("lib" <> name <> "-ghc" <> prettyShow version) <.> extension | directory <- libraryDynDirs info, name <- hsLibraries info]
-                found <- filterM doesFileExist candidates
-                pure $ case found of
-                    path : _ -> Right path
-                    [] -> Left ("no shared library for registered unit " <> unit)
-            _ -> pure (Left ("cannot read the registration for unit " <> unit))
+        description <- outputOf (UnreadableRegistration unit) packageTool ["--no-user-package-db", "--package-db=" <> database, "--ipid", "--expand-pkgroot", "describe", Text.unpack registered]
+        case description >>= candidateLibraries (OperatingSystem os) settings unit of
+            Left failure -> pure (Left failure)
+            Right candidates -> maybe (Left (NoSharedLibrary unit)) Right . listToMaybe <$> filterM doesFileExist candidates
 
 {- | Read the compiler once for plugin loading and interface verification.
 Cabal runs in a session of its own and ends as a building child does, as every cabal that infector starts.
@@ -74,7 +62,7 @@ readProjectCompiler supervisor root = do
     result <- tryJust (guard . isDoesNotExistError) $ diagnosedText supervisor TerminatedFirst (proc "cabal" ["path", "--compiler-info", "--output-format=json", "--builddir=" <> buildDirectory root, "--project-dir=."]){cwd = Just root, new_session = True}
     case result of
         Left () -> pure Nothing
-        Right (ExitSuccess, output) -> either fail (pure . Just) (eitherDecodeStrict (encodeUtf8 (Text.pack output)) >>= parseEither compilerInfo)
+        Right (ExitSuccess, output) -> either fail (pure . Just) (reportedCompiler output)
         Right _ -> fail "cabal path did not identify a compiler"
 
 {- | The registration of the bundled plugin for this compiler and the tag of its binary interface, built offline once into infector's cache and reused afterward.
@@ -107,12 +95,6 @@ provisionPlugin supervisor compiler abi = do
     discard :: FilePath -> IO ()
     discard attempt = void (try @IOException (removeDirectoryRecursive attempt))
 
-compilerInfo :: Value -> Parser ProjectCompiler
-compilerInfo = withObject "cabal path" $ \info -> do
-    compiler <- info .: "compiler"
-    toolchain <- Toolchain <$> compiler .: "id" <*> info .: "cabal-version"
-    ProjectCompiler <$> compiler .: "path" <*> pure toolchain <*> compiler .:? "abi-tag"
-
 {- | Builds the bundled plugin offline into the directory with cabal, which runs in a session of its own and ends as a building child does.
 The end of a failed build's standard error reaches the user, as 'diagnosedText' says.
 -}
@@ -134,11 +116,9 @@ buildPlugin supervisor compiler directory = do
 registration :: FilePath -> IO (Either Text PluginLocation)
 registration dist = do
     bytes <- ByteString.readFile (dist </> "cache" </> "plan.json")
-    case decodeBuildPlan bytes of
-        Right plan
-            | [unit] <- [unitId u | u <- planUnits plan, unitPackageName u == "infector-plugin", unitStyle u == Just "local", any ((== LibraryComponent) . componentName) (unitComponents u)] -> do
-                let db = dist </> "packagedb" </> Text.unpack (planCompilerId plan)
-                    UnitId name = unit
-                registered <- and <$> traverse doesFileExist [db </> Text.unpack name <.> "conf", db </> "package.cache"]
-                pure $ if registered then Right (PluginLocation db unit) else Left "missing plugin package registration"
-        _ -> pure (Left "the offline build plan did not identify one plugin library")
+    case bundledPluginUnit bytes of
+        Left failure -> pure (Left failure)
+        Right (compilerId, unit@(UnitId name)) -> do
+            let db = dist </> "packagedb" </> Text.unpack compilerId
+            registered <- and <$> traverse doesFileExist [db </> Text.unpack name <.> "conf", db </> "package.cache"]
+            pure $ if registered then Right (PluginLocation db unit) else Left "missing plugin package registration"
