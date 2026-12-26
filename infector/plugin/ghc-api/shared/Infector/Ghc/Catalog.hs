@@ -21,7 +21,7 @@ import GHC.Core.TyCon (TyCon, isEnumerationTyCon, tyConArity, tyConDataCons)
 import GHC.Types.Name (getOccName, nameModule)
 import GHC.Types.Name.Occurrence (OccName, isSymOcc, mkDataOcc, mkVarOcc)
 import GHC.Unit.Types (Module, ghcInternalUnit, mkModule)
-import Infector.Protocol.OperatorCatalog (OperatorFamily (Arithmetic, EnumerationConstructor), OperatorSwap (swapBinding, swapOriginal, swapReplacement, swapVariant), PreludeBinding (BooleanConstructor, BooleanFunction, BoundedMethod, EqMethod, FoldableFunction, IntegralMethod, ListFunction, NumMethod, OrdMethod), familyName, familySwaps)
+import Infector.Protocol.OperatorCatalog (OperatorFamily (Arithmetic, BooleanConnective, BooleanConstant, ComparisonBoundary, ComparisonNegation, ConditionNegation, EnumerationConstructor, Extremum, FoldMonoid, IntegralDivision, ListSlice), OperatorSwap (swapBinding, swapOriginal, swapReplacement, swapVariant), PreludeBinding (BooleanConstructor, BooleanFunction, BoundedMethod, EqMethod, FoldableFunction, IntegralMethod, ListFunction, NumMethod, OrdMethod), familyName, familySwaps)
 import Language.Haskell.Syntax.Module.Name (mkModuleName)
 
 {- | One operator with the variants that the plugin embeds for it.
@@ -69,7 +69,16 @@ productCatalog declarations = map entry [minBound .. maxBound]
   where
     entry family = case family of
         EnumerationConstructor -> (catalogFor family){catalogVariants = alternatives}
-        _ -> catalogFor family
+        ConditionNegation -> catalogFor family
+        Arithmetic -> catalogFor family
+        ComparisonBoundary -> catalogFor family
+        ComparisonNegation -> catalogFor family
+        BooleanConnective -> catalogFor family
+        FoldMonoid -> catalogFor family
+        ListSlice -> catalogFor family
+        IntegralDivision -> catalogFor family
+        BooleanConstant -> catalogFor family
+        Extremum -> catalogFor family
     alternatives =
         [ CatalogVariant "swap" (constructorName original) (constructorName replacement)
         | declaration <- declarations

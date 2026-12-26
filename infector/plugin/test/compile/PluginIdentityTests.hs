@@ -35,6 +35,9 @@ pluginIdentityTests =
             files <- sourceTree
             [path | (path, bytes) <- Map.toList files, line <- Char8.lines bytes, "condition-negation" `ByteString.isInfixOf` line]
                 @?= ["protocol/Infector/Protocol/OperatorCatalog.hs"]
+        , testCase "gives no operator its catalog entry through a wildcard, so a new operator stops the compilation" $ do
+            catalog <- ByteString.readFile "ghc-api/shared/Infector/Ghc/Catalog.hs"
+            filter ("_ ->" `ByteString.isInfixOf`) (Char8.lines catalog) @?= []
         ]
 
 -- | The value of the top-level @version@ field of the package description.

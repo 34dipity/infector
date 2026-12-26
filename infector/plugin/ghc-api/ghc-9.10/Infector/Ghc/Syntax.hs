@@ -1,6 +1,6 @@
 {- | The syntax that GHC 9.10 spells differently from GHC 9.12 or GHC 9.14, read into the forms and values that the shared modules match on.
 Each case over an expression or a statement names every constructor, so a constructor that a later GHC adds stops the compilation until this module reads it into a form.
-A form names what a node is and holds its children, and the shared module "Infector.Ghc.ExpressionForm" decides what the traversal does with each shape.
+A form names what a node is and holds the children that the traversal can enter, and the shared module "Infector.Ghc.ExpressionForm" decides what the traversal does with each shape.
 The extension constructor of a typechecked statement has a strict field without values.
 GHC 9.10 reports an alternative for that constructor as redundant, so the case over statements leaves the constructor out.
 -}
@@ -101,8 +101,9 @@ import GHC.Unit.Module.Env (moduleEnvKeys)
 import GHC.Unit.Module.Imported (ImportedMods)
 import GHC.Unit.Types (Module)
 import Infector.Ghc.ExpressionForm (
+    ChildlessShape (ApplicativeStatement, ArrowProcedure, Hole, Literal, MultiWayIfWithoutAlternatives, OverloadedLiteral, ParallelStatementWithoutBlocks, RecordSelector, RecursiveStatement, TypedSplice, UntypedQuote),
+    EnclosingShape (BinaryTick, Negation, Pragma, StaticPointer, Tick, TypedQuote, UnboxedSum),
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
-    Shape (ApplicativeStatement, ArrowProcedure, BinaryTick, Hole, Literal, MultiWayIfWithoutAlternatives, Negation, OverloadedLiteral, ParallelStatementWithoutBlocks, Pragma, RecordSelector, RecursiveStatement, StaticPointer, Tick, TypedQuote, TypedSplice, UnboxedSum, UntypedQuote),
     StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, NamedStatement, ParallelStatement, TransformStatement),
     TypedForm (Application, Around, Case, Conditional, ConstructorUse, Do, Expansion, Lambda, Let, List, MultiWayIf, Named, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
  )
