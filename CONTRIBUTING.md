@@ -65,6 +65,178 @@ Run `mise run test:distribution-ghc-9.10` to install the CLI from its source arc
 `mise run test:compilers` runs `mise run test:compatibility` and then those two tasks.
 The table `vars` of `mise.toml` names each of those compilers with its cabal-install once, and the tasks read the pair from there.
 
+## Keep the user guide equal to the code
+
+The [user guide](docs/README.md) holds three fenced blocks that the fast suites render from the code.
+A case of `infector:test:infector-test` compares the block of the usage text under `Look up an option`.
+A case of `infector-plugin:test:infector-plugin-compile-test` compares the operator IDs and the rows of replacements under `Look up an operator`.
+After a change to the usage text or to the operator catalog, paste the expected blocks of the failing case into the guide.
+Each case reads `docs/README.md` from its package directory, and both packages ship the guide.
+
+## Verify the source distributions
+
+From the checkout, run `mise run test:distribution` to build both archives and test them outside the source tree.
+The check installs the CLI from its own archive and exercises a surviving mutation before and after adding a boundary assertion.
+
+## Build the API reference
+
+From the checkout, generate the documentation archives for Hackage with the following command.
+
+```sh
+cabal run docs/haddock-links.hs -- build --project-file=cabal.project.haddock --haddock-for-hackage infector:lib:infector infector-plugin:lib:infector-plugin
+```
+
+The renderer supplies its absolute executable path so Cabal can use it in dependency build directories.
+Cabal writes both archives to `dist-newstyle`.
+Run `mise run test:docs` to check the module pages, source listings, assets, and Quick Jump entries from fresh source distributions.
+Run `mise run test:links` to check the links in the Markdown documentation, including external sites.
+After publishing each source package, pass its documentation archive to `cabal upload --documentation --publish`.
+The user guide gives the [command for an unpacked source distribution](docs/README.md#build-the-api-reference).
+
+## Verify upstream suites
+
+From the Infector checkout, run `mise run test:upstream` to fetch the pinned Parsec and containers commits over HTTPS with Git.
+The task runs the public suites before checking each mutation and Infector's regression cases.
+The checker uses QuickCheck replay seed `42` for plain builds, instrumented builds, and builds with a source patch.
+On failure, the checker prints the path to the temporary workspace and keeps the test output.
+Use the commands below to replay a single change in the corresponding repository.
+For a failing QuickCheck property, inspect its counterexample in the reported output before starting another campaign.
+
+### Replay the containers tests
+
+At the root of haskell/containers at 953428ad, run all suites on the selected library.
+
+`set-properties` detects the changed rank in `lookupIndex`.
+
+```sh
+infector run --mutate-package containers --mutant e5d9e7a1ce0d0fb8
+```
+
+`intset-properties` detects the change in `isProperSubsetOf` on two empty sets.
+
+```sh
+infector run --mutate-package containers --mutant c00e12371d7dc3e6
+```
+
+`seq-properties` detects a lost element when `chunksOf` splits a singleton sequence into chunks of size 2.
+
+```sh
+infector run --mutate-package containers --mutant d361c8b7cdfaabf2
+```
+
+Changing the unsigned bound in `splitAt` splits `[1,2]` at index 2 into `[1]` and `[2]`.
+
+```sh
+infector run --mutate-package containers --mutant acaa852ddd1fcc3f
+```
+
+Changing `takeWhile` to `dropWhile` in `Data.Tree.levels` makes `tree-properties` time out.
+
+```sh
+infector run --mutate-package containers --mutant e36e5d1645d2d0a1
+```
+
+Reading up to four levels gives `[[1],[2,3],[4]]` in the original and `[[],[],[],[]]` in the mutant.
+
+```sh
+ghc -ignore-dot-ghci -e 'import Data.Tree' -e 'take 4 (levels (Node (1 :: Int) [Node 2 [], Node 3 [Node 4 []]]))'
+```
+
+Changing the second term of the bit queue's display range removes its high word.
+
+```sh
+infector run --mutate-package containers --mutant 1d4ccec3b765d736
+```
+
+The public `prop_bcc` property detects a change from `min` to `max` in `Data.Graph.bcc`.
+The triangle test supplies the edges `[(1,2),(2,1),(2,3),(3,2),(3,1),(1,3)]`.
+Its sorted components change from `[[1,2,3]]` to `[[1,3],[2,3]]`.
+
+```sh
+TASTY_QUICKCHECK_REPLAY=42 infector run --mutate-package containers --mutant 702af28e0fcdce24
+```
+
+No public suite reaches the addition in `Data.Graph.indegree`.
+
+```sh
+infector run --mutate-package containers --mutant 26ee2fcdf952ff6d
+```
+
+Infector checks incoming edge counts `[0,2,1,0]` for edges `[(0,1),(0,1),(1,2)]` on vertices 0 through 3.
+
+`graph-properties` still finds the right vertex after changing the binary search midpoint.
+
+```sh
+infector run --mutate-package containers --mutant 42e88709453bf3ac
+```
+
+Looking up the last of 1,023 keys takes 10 comparisons with `div` and 512 with `mod`.
+
+### Parsec
+
+At the root of haskell/parsec at 6845fdd1, replay each change alone.
+
+No public suite reaches the character literal boundary.
+
+```sh
+infector run --mutant 0af8b3a0b1adbef2
+```
+
+Quoted U+001A survives the public suites.
+
+```sh
+infector run --mutant 9a3c62599530446c
+```
+
+`Bug35` detects the subtraction in the numeric parser.
+
+```sh
+infector run --mutant 98f8c20725cac426
+```
+
+No public suite reaches the equality method for `ParseError`.
+
+```sh
+infector run --mutant 1c1c3c6d89fc01e7
+```
+
+The mutant compares the error positions with `/=`.
+
+```sh
+infector run --mutant 9c4242eb3f987805
+```
+
+The mutant compares the error messages with `/=`.
+
+```sh
+infector run --mutant 8cb7ef2505a2c3aa
+```
+
+Infector's equality test detects all three changes using errors with matching and differing positions and messages.
+
+No public suite reaches the tab stop calculation.
+
+```sh
+infector run --mutant 5aae69bc199c75b6
+```
+
+After one letter and a tab, `sourceColumn` returns 9 with `mod` and 10 with `div`.
+
+The mutant makes `javaStyle` match reserved words case-sensitively.
+
+```sh
+infector run --mutant 08849344d88d0305
+```
+
+The mutant makes `emptyDef` match reserved words case-insensitively.
+
+```sh
+infector run --mutant f5101a1b8246d83e
+```
+
+The public suites reach neither setting.
+Infector checks how each parser handles `"class"`, `"CLASS"`, and `"className"`.
+
 ## Prepare a GitHub release
 
 Release Please opens or updates one pull request for the CLI and the bundled plugin when release-worthy Conventional Commits reach `main`.
@@ -144,7 +316,7 @@ mise x -- cabal upload --publish "infector-plugin-$version.tar.gz" &&
 
 When resuming an interrupted release, open `https://hackage.haskell.org/package/infector-plugin-$version` and publish the CLI after the page exists.
 
-Then upload both documentation archives as described in [Build the API reference](docs/README.md#build-the-api-reference).
+Then upload both documentation archives as described in [Build the API reference](#build-the-api-reference).
 Authenticate with a Hackage API token through `--token` or the `token` field of the Cabal configuration.
 
 ## Verify the release assets

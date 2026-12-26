@@ -3,7 +3,7 @@
 {- | The fresh trees and the checks that the contract tests of the campaign interpreter share.
 Each test works in a fresh root from the system, and every path that a request names sits at least two levels below that root.
 A wrong removal or write thus stays inside the test's own root.
-The tests perform only requests that read or change that tree and requests that run a suite.
+The tests perform only requests that read or change that tree, requests that run a suite, and the requests for Git on a repository in that tree.
 They never perform a request for the environment, the working directory, the executable's path, or cabal.
 The cases follow the branches of the model world's answers, so the interpreter answers as the world does wherever both can.
 -}
