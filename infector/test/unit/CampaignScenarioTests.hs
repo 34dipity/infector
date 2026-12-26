@@ -208,6 +208,7 @@ campaignScenarioTests =
             , testCase "names the suite whose executable changed and runs a mutant only in that suite" changedSuite
             , testCase "measures the requested mutant whatever the journal holds, journals its run, and lets a later campaign take that record" requestedMutant
             , testCase "takes every record in a campaign that selects the project's only package, since the selection is no input" selectedPackage
+            , testCase "keeps the records of every suite across the selections of --suite" selectionsShareJournal
             , testCase "takes a torn last line as absent, skips a line it can't decode, and rewrites the journal with the records it keeps" damagedJournal
             , testCase "starts another journal after a line when the journal can't be read" unreadableJournal
             , testCase "ends a campaign whose journal can't be written with the status 5 and the journal's path" unwritableJournal
@@ -1112,6 +1113,21 @@ selectedPackage = do
     mutantRuns afterSecond @?= []
     [line | line <- progressLog afterSecond, any (`Text.isPrefixOf` line) ["infector: the ", "infector: these", "infector: ["]] @?= ["infector: the journal decides 3 of the 3 mutants to measure"]
     [() | RemovedRuns{} <- worldLog afterSecond] @?= []
+
+{- | Four campaigns that alternate between the second suite alone and both suites.
+The second campaign runs only the mutants that lack a record of the first suite, and the last two take every result from the journal.
+-}
+selectionsShareJournal :: Assertion
+selectionsShareJournal = do
+    values <- either assertFailure pure fixture
+    (killed, _, _, notActivated) <- mutantIds values
+    let selected = arguments <> ["--suite", Text.unpack suiteId]
+    (alone, afterAlone) <- campaign (twoSuiteScenario values) selected
+    (both, afterBoth) <- campaign (nextCampaign 17 afterAlone) arguments
+    (aloneAgain, afterAloneAgain) <- campaign (nextCampaign 33 afterBoth) selected
+    (bothAgain, afterBothAgain) <- campaign (nextCampaign 49 afterAloneAgain) arguments
+    (aloneAgain, bothAgain) @?= (alone, both)
+    map mutantRuns [afterBoth, afterAloneAgain, afterBothAgain] @?= [[(doctestsId, digits mutant) | mutant <- sort [killed, notActivated]], [], []]
 
 {- | A journal with a line that isn't JSON, a record of another format, and a last line without its line feed, among the first campaign's records.
 Before anything else changes, the campaign cuts off the incomplete last line and keeps every byte before it.
