@@ -1496,6 +1496,7 @@ A deadline counts microseconds, and the monotonic clock counts nanoseconds.
 A run's deadline is the larger of a floor and a factor times that suite's baseline duration, measured on a monotonic clock.
 The factor defaults to 3 and the floor to 5 seconds, and `--timeout-factor X` and `--timeout-floor SECONDS` replace them for one campaign.
 The CLI rounds the product up to a whole microsecond, and the largest `Int` of microseconds caps the deadline.
+The run expires once the [supervisor's clock](#interruption) reaches the deadline, counted from the start of the wait.
 The native report counts a mutant under `timeout` if a run expired in isolation and no suite killed the mutant.
 
 ### Output cap
@@ -1551,7 +1552,7 @@ On Linux an ignored `SIGCHLD` survives the exec, and the kernel then reaps every
 The first of them only sets the record of the supervisor in `Infector.Adapter.Supervisor` with the reading of the supervisor's monotonic clock.
 A signal less than a second after the first is the same interruption and changes nothing, as `recordDelivery` of `Infector.Core.Interruption` decides.
 That covers a signal that reaches infector twice, such as a terminal's `SIGINT` that a wrapper forwards as well.
-A test sets the clock, since the supervisor reads it through a capability of its own.
+A test sets the clock for that second, for cabal's grace, and for a run's deadline, since the supervisor reads it through a capability of its own.
 The supervisor is an explicit capability of `interpretProjectWithin` and `performWithin`, and no exception reaches the pure program.
 The project's lock waits, and so do eleven requests.
 They include Cabal, a suite's run with or without a deadline, `AwaitRun` for concurrent runs, the two reads of an interface, and the plugin's provision and registration.
@@ -2327,7 +2328,8 @@ The contract suite checks the interpreter itself on real temporary trees with re
 Each test works in a fresh root, and every path that a request names sits at least two levels below it.
 The tests never perform the four requests that read the process's own state inside the test's process, since those would read or change that process's state.
 Suite stand-ins are shell scripts that only check, take synthetic expectations, and give their verdict by their exit status.
-Each run of a stand-in has a deadline, and the test's own standard input is a pipe that stays open while the run checks its standard input.
+Each wait for a stand-in has a bound of two minutes.
+The test's own standard input is a pipe that stays open while the run checks its standard input.
 One process-wide lock covers every start of a child process and every swap of that standard input, so test threads can't interleave them.
 A hard link to the old file shows that an atomic write replaces the file by a rename.
 
@@ -2385,6 +2387,7 @@ Others start infector as the leader of a process group and send each interruptin
 They interrupt the wait for the project's lock, cabal's build, a baseline, a mutant's run, and the time between two runs of mutants.
 A held stand-in and two children of its own keep a liveness pipe open, so the pipe's end shows that the stand-in's whole group ended.
 Only one of those children reads the pipe that releases them, since a second reader of a named pipe on macOS once stayed blocked after the pipe's end.
+The campaign of a held run has a deadline floor of an hour, so a delay of the host can't turn that run into a timeout.
 Between two runs, the test fills infector's standard error, so infector waits to write the first run's line after its record reached the journal.
 The test connects standard error to one end of an `AF_UNIX` stream socket pair.
 It writes in nonblocking mode until even one byte would block and restores blocking mode before releasing the held suite.
@@ -2394,23 +2397,26 @@ The next run's stand-in thus waits as well, and the record then ends that run.
 Each run must end by its signal with the core's lines and keep the journal's records of the runs before the signal.
 Its standard error must reach its end, which shows that no process still writes to it.
 The same command then completes with the report of a campaign that nothing interrupted.
-Further runs pin a repeated delivery, a second signal, both reports with `pending` mutants, and a signal after the last run.
-An interrupt right after a termination signal is the same interruption, so infector still writes its lines and both reports and ends by the termination signal.
+Further runs pin a second signal, both reports with `pending` mutants, and a signal after the last run.
 The second signal follows a termination signal, whose default action would end infector before the held group, so the group's end shows that infector recorded the first signal.
-It comes one second after the group's end and ends infector at once.
+It comes a second or more after the group's end and ends infector at once.
 The test drains infector's standard error only after infector ended.
 An earlier drain could let infector end by the first signal before the second signal's handler ran.
 A signal after the last run lets infector write the lines and the report of a completed campaign, and infector then ends by that signal.
 Two runs hold a cabal stand-in whose group outlives `SIGTERM` and whose leader notes each `SIGTERM` in a file.
-After the first signal, the note appears and the group ends no sooner than two seconds later.
-After a second signal one second after the note, infector ends by the second signal and the group ends with it.
+After the first signal, the note appears and the group ends.
+The note races infector's own grace of two seconds, since the executable reads only the system's clock.
+A stand-in whose shell stalls for the whole grace thus writes no note and fails a correct run.
+After a second signal a second or more after the note, infector ends by the second signal and no process of the group stays.
+Infector's standard error is full there, so infector still waits when its grace ends before the second signal.
 A Git stand-in leaves a process of another group holding its output, and infector still ends at the first signal.
 A plugin's build whose unfinished attempt resists its removal still ends by the signal that interrupted it.
 Other runs pin a hang-up and a termination signal that infector started with ignored, and a campaign that started with `SIGCHLD` ignored.
 On macOS that run passed without the reset as well, since macOS gives an ignored `SIGCHLD` its default action at the exec.
 Only a run on Linux can thus show the reset.
-The contract of the supervisor pins the same three endings with a grace of its own, and a suite whose group ignores `SIGTERM` still ends at once.
-On a clock that the test sets, it also pins the second that makes a signal the same interruption and the twentieth of a second of a late record.
+The contract of the supervisor pins the same three endings, and a suite whose group ignores `SIGTERM` still ends at once.
+On a clock that the test sets, it also pins cabal's grace of two seconds and the second that makes a signal the same interruption.
+The same contract pins the twentieth of a second of a late record there, and the contract of a suite's run pins the deadline.
 A process outside a compiler's group may hold the compiler's output, and the contract pins that the wait still ends at the record.
 That process's next write then fails.
 The exact report of the first whole run checks the expectation that parent and wrapper hold the same `__CF_USER_TEXT_ENCODING`, since the name would otherwise appear among cabal's changes.

@@ -28,6 +28,7 @@ module Infector.Adapter.Supervisor (
     newGuardedSupervisor,
     GuardFailure (GuardFailure),
     commandGuard,
+    clockReading,
     recordSignal,
     endChildren,
     Interruption (Interruption),
@@ -90,6 +91,7 @@ import Infector.Adapter.GuardProtocol (
     startedReply,
     terminateRequest,
  )
+import Infector.Core.Duration (Nanoseconds (Nanoseconds))
 import Infector.Core.ExitStatus (ExitStatus (Interrupted), ProcessEnd (EndBySignal, ExitWithStatus), ProcessPlace, processEnd, processPlace)
 import Infector.Core.Interruption (Delivery (SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), RecordedSignal (recordedSignal), recordDelivery)
 import Infector.Core.Pipeline (relayedError, relayedErrorLimit)
@@ -114,18 +116,18 @@ data Supervisor = Supervisor
     , supervisorGrace :: Int
     -- ^ The microseconds that a building child gets after @SIGTERM@ before its group gets @SIGKILL@.
     , supervisorClock :: IO MonotonicTime
-    -- ^ The monotonic clock, which the record, the grace, and the wait for a late record read.
+    -- ^ The monotonic clock, which the record, the grace, the wait for a late record, and a run's deadline read.
     , supervisorGuard :: Maybe (IO FilePath)
     -- ^ How to locate the guard executable, or nothing for a supervisor that starts commands directly.
     }
 
 -- | A supervisor with an empty record, no child, a grace of two seconds for a building child, and the system's monotonic clock.
 newSupervisor :: IO Supervisor
-newSupervisor = newSupervisorWithGrace buildingGrace
+newSupervisor = newSupervisorWithGrace (MonotonicTime <$> getMonotonicTimeNSec)
 
--- | A supervisor with an empty record, no child, this grace in microseconds for a building child, and the system's monotonic clock.
-newSupervisorWithGrace :: Int -> IO Supervisor
-newSupervisorWithGrace grace = newSupervisorWith grace (MonotonicTime <$> getMonotonicTimeNSec)
+-- | A supervisor with an empty record, no child, a grace of two seconds for a building child, and this monotonic clock.
+newSupervisorWithGrace :: IO MonotonicTime -> IO Supervisor
+newSupervisorWithGrace = newSupervisorWith buildingGrace
 
 -- | A supervisor with an empty record, no child, this grace in microseconds for a building child, and this monotonic clock.
 newSupervisorWith :: Int -> IO MonotonicTime -> IO Supervisor
@@ -145,6 +147,10 @@ The grace leaves room for a loaded machine and still bounds the delay of an inte
 buildingGrace :: Int
 buildingGrace = 2000000
 
+-- | A reading of the supervisor's clock.
+clockReading :: Supervisor -> IO Nanoseconds
+clockReading supervisor = (\(MonotonicTime reading) -> Nanoseconds (toInteger reading)) <$> supervisorClock supervisor
+
 -- | How the supervisor ends a child's group for the record or a failure of the wait.
 type Ending :: Type
 data Ending
@@ -153,11 +159,15 @@ data Ending
     | -- | @SIGTERM@ first and @SIGKILL@ only after the supervisor's grace, for cabal, which writes into a build directory that a later build trusts.
       TerminatedFirst
 
--- | Records the signal with the clock's reading unless the record already holds one, and answers what the signal means, as 'recordDelivery' decides.
-recordSignal :: Supervisor -> InterruptingSignal -> IO Delivery
+{- | Records the signal with the clock's reading unless the record already holds one.
+For a second signal, as 'recordDelivery' decides, it ends every child's group and answers the signal, by which the process then has to end.
+For any other signal it answers nothing.
+-}
+recordSignal :: Supervisor -> InterruptingSignal -> IO (Maybe InterruptingSignal)
 recordSignal supervisor signal = do
     now <- supervisorClock supervisor
-    atomicModifyIORef' (supervisorRecord supervisor) (recordDelivery now signal)
+    delivery <- atomicModifyIORef' (supervisorRecord supervisor) (recordDelivery now signal)
+    if delivery == SecondSignal then Just signal <$ endChildren supervisor else pure Nothing
 
 {- | Ends the group of every child that the supervisor hasn't reaped with @SIGKILL@, for a second signal just before the process ends.
 A building child's group in its grace gets @SIGKILL@ too.
@@ -512,15 +522,15 @@ installInterruptHandlers supervisor = forUnignoredInterruptions $ \signal -> do
     throwErrnoIfMinus1_ "sigaction" (noteArrivals (platformSignal signal))
   where
     onSignal :: InterruptingSignal -> IO ()
-    onSignal signal = do
-        delivery <- recordSignal supervisor signal
-        when (delivery == SecondSignal) $ do
-            endChildren supervisor
-            place <- currentPlace
-            -- The handler runs in a thread of its own, where 'exitWith' would end only that thread.
-            case processEnd place Nothing (Interrupted signal) of
-                ExitWithStatus code -> exitImmediately (ExitFailure code)
-                EndBySignal ending -> endBySignal ending
+    onSignal signal = recordSignal supervisor signal >>= traverse_ endAtOnce
+
+    endAtOnce :: InterruptingSignal -> IO ()
+    endAtOnce signal = do
+        place <- currentPlace
+        -- The handler runs in a thread of its own, where 'exitWith' would end only that thread.
+        case processEnd place Nothing (Interrupted signal) of
+            ExitWithStatus code -> exitImmediately (ExitFailure code)
+            EndBySignal ending -> endBySignal ending
 
 {- | Runs the action for each interrupting signal, except @SIGHUP@ and @SIGTERM@ when the process started with them ignored, as 'installInterruptHandlers' says.
 The check of an ignored signal leaves the signal ignored.
