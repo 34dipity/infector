@@ -554,7 +554,7 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
     reported <- decided (reportedFiles selected statuses)
     let finished = campaignReport chosen reported
         verdicts = fmap (fmap (\(SuiteExecution observation _) -> observationStatus observation)) executions
-        terminal = terminalReportUnder (runDeadlinePolicy settings) reasons options executions sources reach finished
+        terminal = terminalReportUnder settings reasons options executions sources reach finished
         -- An interruption takes precedence over the partial score.
         gate = (`scoredExitStatus` summarize statuses) <$> runMinimumScore settings
     writeReports duplicates reasons baselineStatus (maybe gate (Just . Interrupted . fst) cut) verdicts finished

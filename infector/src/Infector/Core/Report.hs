@@ -40,7 +40,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Infector.Core.CommandLine (DeadlinePolicy, RunOptions (RunOptions, optionMutant), defaultDeadlinePolicy, replayCommandUnder)
+import Infector.Core.CommandLine (Grouping (MeasureIndividually), JournalUse (ReuseJournal), RunOptions (RunOptions, optionMutant), RunSettings (RunSettings), replayCommandUnder)
 import Infector.Core.Duration (Microseconds, Nanoseconds (nanosecondsCount), inNanoseconds)
 import Infector.Core.EnvironmentChange (
     VariableChange (ComposedOf, Removed, SetTo),
@@ -109,11 +109,11 @@ terminalReportForRun = terminalReportWithReasons Map.empty
 
 -- | Give the reason of a requested ignored mutant instead of its reach.
 terminalReportWithReasons :: Map MutantId Text -> RunOptions -> SuiteExecutions -> Map SourcePath SourceText -> Map MutantId (Map Text suite) -> Report -> [Text]
-terminalReportWithReasons = terminalReportUnder defaultDeadlinePolicy
+terminalReportWithReasons = terminalReportUnder (RunSettings MeasureIndividually ReuseJournal 1)
 
--- | Repeat in each replay command the timeout options that the campaign's deadline policy got from the command line.
-terminalReportUnder :: DeadlinePolicy -> Map MutantId Text -> RunOptions -> SuiteExecutions -> Map SourcePath SourceText -> Map MutantId (Map Text suite) -> Report -> [Text]
-terminalReportUnder policy reasons options executions sources reach report =
+-- | Repeat in each replay command the suites and the timeout options that the campaign's settings got from the command line.
+terminalReportUnder :: RunSettings -> Map MutantId Text -> RunOptions -> SuiteExecutions -> Map SourcePath SourceText -> Map MutantId (Map Text suite) -> Report -> [Text]
+terminalReportUnder settings reasons options executions sources reach report =
     concat
         [ details path record status
         | (path, mutants) <- Map.toAscList (reportFiles report)
@@ -138,7 +138,7 @@ terminalReportUnder policy reasons options executions sources reach report =
                 , observationStatus observation == status
                 ]
             <> concat [exampleLines swap | status == Survived, Just swap <- [swapForPatch (renderOperatorId (mutantOperator record)) (mutantVariant record) original replacement]]
-            <> [replayCommandUnder policy options mutant]
+            <> [replayCommandUnder settings options mutant]
       where
         pathText = inertText EscapeLineFeeds
         site = mutantSpan record

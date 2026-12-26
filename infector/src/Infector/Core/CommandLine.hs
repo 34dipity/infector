@@ -308,16 +308,16 @@ runOptionNames = [(optionName option, option) | option <- [minBound .. maxBound]
 valuelessOptions :: [RunOption]
 valuelessOptions = [Group, Fresh]
 
--- | Replay one reported mutant with the campaign's local package and plugin, under the default deadlines.
+-- | Replay one reported mutant with the campaign's local package and plugin, in every suite and under the default deadlines.
 replayCommand :: RunOptions -> MutantId -> Text
-replayCommand = replayCommandUnder defaultDeadlinePolicy
+replayCommand = replayCommandUnder (RunSettings MeasureIndividually ReuseJournal 1)
 
-{- | Replay one reported mutant with the campaign's local package and plugin, under the deadlines of the campaign's policy.
-Both timeout options change a mutant's verdict, so the command repeats each one that the policy got from the command line.
-It gives the option its spelling there, and the factor comes before the floor.
+{- | Replay one reported mutant with the campaign's local package and plugin, in the campaign's suites and under its deadlines.
+The suites and both timeout options change a mutant's verdict, so the command repeats each of these options that the command line gave.
+The suites come in ascending order, and a timeout option keeps its spelling, with the factor before the floor.
 -}
-replayCommandUnder :: DeadlinePolicy -> RunOptions -> MutantId -> Text
-replayCommandUnder (DeadlinePolicy (_, factor) (_, floorSeconds)) options identifier = case catMaybes bindings of
+replayCommandUnder :: RunSettings -> RunOptions -> MutantId -> Text
+replayCommandUnder settings options identifier = case catMaybes bindings of
     [] -> command
     setup ->
         let script = Text.intercalate " && " (setup <> ["exec " <> command <> " \"$@\""])
@@ -325,7 +325,9 @@ replayCommandUnder (DeadlinePolicy (_, factor) (_, floorSeconds)) options identi
   where
     command = Text.unwords (["infector", "run"] <> arguments)
     (bindings, arguments) = unzip (map flag flags)
-    flags = package <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options) <> timeouts
+    flags = package <> suites <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options) <> timeouts
+    suites = [(Suite, Text.unpack name) | name <- Set.toAscList (runSuites settings)]
+    DeadlinePolicy (_, factor) (_, floorSeconds) = runDeadlinePolicy settings
     timeouts = [(option, spelling) | (option, Just spelling) <- [(TimeoutFactor, factor), (TimeoutFloor, floorSeconds)]]
     package = [(MutatePackage, Text.unpack name) | name <- maybeToList (optionMutatePackage options)]
     plugin (PluginLocation database (UnitId unit)) = [(PluginPackageDb, database), (PluginUnitId, Text.unpack unit)]

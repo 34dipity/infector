@@ -169,6 +169,7 @@ campaignScenarioTests =
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
             , testCase "bounds each run by the larger of the floor and the factor times the longer baseline, which default to five seconds and 3" optionDeadlines
             , testCase "repeats each named timeout option with its spelling in a replay command, and neither for a campaign without them" replayedTimeouts
+            , testCase "repeats each --suite in a replay command" replayedSuites
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
             , testCase "reports a mutant whose run floods its output as output-limit, with the status 2 and one such result in the report's summary" floodedMutant
@@ -790,6 +791,25 @@ replayedTimeouts = do
             ]
     commands <- traverse (replayed . fst) cases
     commands @?= [["infector run --mutant " <> renderMutantId survived <> " --plugin-package-db /work/db --plugin-unit-id infector-plugin-0-inplace" <> named] | (_, named) <- cases]
+
+{- | The replay command of the survived mutant in a campaign of one named suite and in one of both.
+The other suite could detect a mutant that the campaign reports, so the command repeats the campaign's suites in ascending order.
+-}
+replayedSuites :: Assertion
+replayedSuites = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let replayed :: [String] -> IO [Text]
+        replayed options = do
+            (outcome, _) <- campaign (twoSuiteScenario values) (["run", "--mutate-package=layout"] <> drop 1 arguments <> options <> ["--mutant", digits survived])
+            pure (filter ("infector run " `Text.isPrefixOf`) (fst (outcomeExit outcome)))
+        cases :: [([String], Text)]
+        cases =
+            [ (["--suite", Text.unpack suiteId], "--suite 'layout:test:layout-test' ")
+            , (["--suite", Text.unpack suiteId, "--suite", Text.unpack doctestsId], "--suite 'layout:test:layout-doctests' --suite 'layout:test:layout-test' ")
+            ]
+    commands <- traverse (replayed . fst) cases
+    commands @?= [["infector run --mutate-package layout " <> named <> "--mutant " <> renderMutantId survived <> " --plugin-package-db /work/db --plugin-unit-id infector-plugin-0-inplace"] | (_, named) <- cases]
 
 allKilled :: Assertion
 allKilled = do
