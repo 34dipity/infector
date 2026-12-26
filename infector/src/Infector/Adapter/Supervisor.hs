@@ -121,11 +121,11 @@ data Supervisor = Supervisor
 
 -- | A supervisor with an empty record, no child, a grace of two seconds for a building child, and the system's monotonic clock.
 newSupervisor :: IO Supervisor
-newSupervisor = newSupervisorWithGrace buildingGrace
+newSupervisor = newSupervisorWithGrace (MonotonicTime <$> getMonotonicTimeNSec)
 
--- | A supervisor with an empty record, no child, this grace in microseconds for a building child, and the system's monotonic clock.
-newSupervisorWithGrace :: Int -> IO Supervisor
-newSupervisorWithGrace grace = newSupervisorWith grace (MonotonicTime <$> getMonotonicTimeNSec)
+-- | A supervisor with an empty record, no child, a grace of two seconds for a building child, and this monotonic clock.
+newSupervisorWithGrace :: IO MonotonicTime -> IO Supervisor
+newSupervisorWithGrace = newSupervisorWith buildingGrace
 
 -- | A supervisor with an empty record, no child, this grace in microseconds for a building child, and this monotonic clock.
 newSupervisorWith :: Int -> IO MonotonicTime -> IO Supervisor
