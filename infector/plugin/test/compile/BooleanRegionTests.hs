@@ -56,7 +56,7 @@ booleanRegionTests harness =
         , testCase "prints what the reference evaluators give for a written program over the integers" $ do
             let order = Ordered (Slot 0) (Slot 1) (Branch (Relate Less (Slot 1) (Slot 2)) Kept Kept) Kept Kept
                 guarded = Branch (OneOf (Complement (Relate Equal (Slot 0) (Literal 1))) (Truth False)) (Tested (Both (Relate AtLeast (Slot 1) (Slot 2)) (Relate Unequal (Slot 2) (Slot 0)))) (Tested (Truth True))
-                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking Conditional order, Scaling negated] <> [Walking form path | form <- [minBound .. maxBound], path <- [guarded, forked]] <> [Ranging domain form path | domain <- [minBound .. maxBound], (form, path) <- [(Matched, guarded), (Guarded, forked)]] <> [Flagging form (flagged (Relate AtLeast (Slot 0) (Slot 1))) | form <- [minBound .. maxBound]]
+                functions = [Calculating (Compare AtMost (Plus (Slot 0) (Slot 0)) (Literal 1)), Calculating (Quantity (Minus (Slot 0) (Literal 2))), Scaling (Minus (Plus (Slot 0) (Slot 1)) (Slot 2)), Walking Conditional order, Scaling negated] <> [Walking form path | form <- [minBound .. maxBound], path <- [guarded, forked]] <> [Ranging domain form path | domain <- [minBound .. maxBound], (form, path) <- [(Matched, guarded), (Guarded, forked)]] <> [Flagging domain form (flagged (Relate AtLeast (Slot 0) (Slot 1))) | (domain, form) <- zip comparable [minBound .. maxBound]]
             observed <- withWorkspace $ \workspace -> do
                 program <- writtenFunctions workspace functions
                 buildPlain harness workspace O1 program
@@ -84,7 +84,7 @@ booleanRegionTests harness =
             map (take 1 . readings) wrapping @?= [["%?<0[-2]uu"], ["%?<0[18446744073709551614]uu"], ["%?<0[5]uu"]]
             [[functionLines [function] !! index | function <- wrapping] | index <- [16, 40]] @?= [["3", "3", "2"], ["3", "2", "2"]]
         , testCase "writes the flag of a path as its third argument alone and reads it as an inequality with 0" $ do
-            let functions = [Flagging form (flagged (Relate Less (Slot 0) (Slot 1))) | form <- [Guarded, Matched]]
+            let functions = [Flagging Nothing form (flagged (Relate Less (Slot 0) (Slot 1))) | form <- [Guarded, Matched]]
             equation <- equations functions
             equation @?= ["function0 a b c | c, (a < b) = (1 + 1) | not (c) = (21 + 1) | (a < b) = (221 + 1) | otherwise = (2221 + 1)", "function1 a b c = case (c && (a < b)) of { True -> (1 + 1); False -> case not (c) of { False -> case (a < b) of { True -> (221 + 1); False -> (222 + 1) }; True -> (21 + 1) } }"]
             map (take 1 . readings) functions @?= [["%?&/2[0]<01u?!/2[0]u?<01u?tuPf"], ["%?&/2[0]<01u?!/2[0]u?<01uu"]]
@@ -219,6 +219,9 @@ booleanRegionTests harness =
             equation <- equations functions
             equation @?= ["function0 a b c = if | (a < b), (a <= b) -> (1 + 1) | (a < b) -> (21 + 1) | otherwise -> (221 + 1)"]
             certifiesExactly harness (`writtenFunctions` functions) ["%?&<01l01u?<01u?tuPf"] (functionLines functions)
+        , testCase "proves a mutant of a path with a flag beside arguments of Integer, Int, Word, and Char" $ do
+            let functions = [Flagging domain Conditional (flagged (Relate relation (Slot 0) (Slot 1))) | (domain, relation) <- zip comparable [Less, AtMost, Greater, AtLeast]]
+            certifiesExactly harness (`writtenFunctions` functions) ["%?&/2[0]" <> [symbol] <> "01u?!/2[0]u?" <> [symbol] <> "01uu" | symbol <- ['<', 'l', '>', 'g']] (functionLines functions)
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
@@ -371,9 +374,9 @@ A character has no wrap, so its literal is the code 5.
 wrapped :: Domain -> Number
 wrapped domain = Literal ([-2, 2 ^ (64 :: Int) - 2, 5] !! fromEnum domain)
 
--- | A path with a flag over a comparison of the first two arguments, in one form.
+-- | A path with a flag over a comparison of the first two arguments, of one type and in one form.
 genFlagged :: Gen Function
-genFlagged = Flagging <$> Gen.enumBounded <*> (flagged . (\relation -> Relate relation (Slot 0) (Slot 1)) <$> Gen.enumBounded)
+genFlagged = Flagging <$> Gen.element comparable <*> Gen.enumBounded <*> (flagged . (\relation -> Relate relation (Slot 0) (Slot 1)) <$> Gen.enumBounded)
 
 {- | A path with a flag and an end that no argument reaches, so the plugin certifies a mutant of that end under the whole function.
 The end lies where the conjunction of the flag and the condition fails while both of them hold.
@@ -438,7 +441,7 @@ readings function = case function of
     Scaling number -> numberReadings number
     Walking form path -> concatMap pathReadings (paths (route form path)) <> concatMap numberReadings (ends [] (route form path))
     Ranging _ form path -> readings (Walking form path)
-    Flagging form path -> readings (Walking form path)
+    Flagging _ form path -> readings (Walking form path)
   where
     ends :: [Int] -> Path -> [Number]
     ends taken path = case path of
@@ -556,10 +559,10 @@ written workspace terms = do
 {- | A function of a program over the integers: a calculation over its first argument, a number, or a guard path in one form.
 Each function takes three integers, and a path ends either at sums of two literals alone or at conditions alone.
 A path over a machine type takes three arguments of that type, and its conditions relate an argument to an argument or a literal.
-A path with a flag takes two integers and a truth value, and it holds the third argument in the condition 'flag' alone.
+A path with a flag takes two integers or two arguments of a machine type, and a truth value that it holds in the condition 'flag' alone.
 -}
 type Function :: Type
-data Function = Calculating Calculation | Scaling Number | Walking Form Path | Ranging Domain Form Path | Flagging Form Path
+data Function = Calculating Calculation | Scaling Number | Walking Form Path | Ranging Domain Form Path | Flagging (Maybe Domain) Form Path
     deriving stock (Show)
 
 {- | The condition that the third argument of a path with a flag holds.
@@ -572,6 +575,10 @@ flag = Relate Unequal (Slot 2) (Literal 0)
 type Domain :: Type
 data Domain = Signed | Unsigned | Lettered
     deriving stock (Bounded, Enum, Show)
+
+-- | The types that a path with a flag compares: the integers and each machine type.
+comparable :: [Maybe Domain]
+comparable = Nothing : map Just [minBound .. maxBound]
 
 {- | The value that an argument of this type holds for an integer of a call, on a platform of 64 bits.
 A word wraps the integer, and a character has the integer plus 2 as its code, since no character has a negative code.
@@ -615,7 +622,7 @@ functionLines functions = [line function (choice !!) | function <- functions, ch
         Scaling number -> either show show (quantity inputs number)
         Walking form path -> either show (\(taken, mark) -> if mark == "u" then either show show (quantity (const Nothing) (ending taken)) else mark) (destination (route form path) inputs)
         Ranging domain form path -> line (Walking form path) (fmap (placed domain) . inputs)
-        Flagging form path -> line (Walking form path) (\slot -> (if slot == 2 then toInteger . fromEnum . (> 0) else id) <$> inputs slot)
+        Flagging domain form path -> line (Walking form path) (\slot -> (if slot == 2 then toInteger . fromEnum . (> 0) else maybe id placed domain) <$> inputs slot)
 
 {- | The sum at a closed end of a path, whose first literal encodes the branches that lead to the end.
 A sum holds an operator, so a mutant can change the end, and no such mutant keeps the value of the sum.
@@ -659,7 +666,7 @@ writtenFunctions workspace functions = do
         Calculating Compare{} -> "Bool"
         Walking _ path | tested path -> "Bool"
         Ranging _ _ path | tested path -> "Bool"
-        Flagging _ path | tested path -> "Bool"
+        Flagging _ _ path | tested path -> "Bool"
         _ -> "Integer"
     tested path = case path of
         Tested _ -> True
@@ -668,21 +675,28 @@ writtenFunctions workspace functions = do
         _ -> False
     argumentTypes :: Function -> [String]
     argumentTypes function = case function of
-        Ranging domain _ _ -> replicate 3 (["Int", "Word", "Char"] !! fromEnum domain)
-        Flagging{} -> ["Integer", "Integer", "Bool"]
+        Ranging domain _ _ -> replicate 3 (typeName domain)
+        Flagging domain _ _ -> replicate 2 (maybe "Integer" typeName domain) <> ["Bool"]
         _ -> replicate 3 "Integer"
+    typeName :: Domain -> String
+    typeName domain = ["Int", "Word", "Char"] !! fromEnum domain
     passed function variable = case function of
         Flagging{} | variable == 'c' -> " (c > 0)"
-        Ranging Lettered _ _ -> " (toEnum (fromInteger " <> [variable] <> " + 2))"
-        Ranging{} -> " (fromInteger " <> [variable] <> ")"
+        Flagging (Just domain) _ _ -> converted domain variable
+        Ranging domain _ _ -> converted domain variable
         _ -> [' ', variable]
+    converted domain variable = case domain of
+        Lettered -> " (toEnum (fromInteger " <> [variable] <> " + 2))"
+        _ -> " (fromInteger " <> [variable] <> ")"
     body function = case function of
         Calculating (Quantity number) -> " = " <> numeral number
         Calculating (Compare relation left right) -> " = " <> condition numeral (Relate relation left right)
         Scaling number -> " = " <> numeral number
         Walking form path -> shaped numeral form path
         Ranging domain form path -> shaped (operand domain) form path
-        Flagging form path -> Text.unpack (Text.replace "(c /= 0)" "c" (Text.pack (shaped numeral form path)))
+        Flagging domain form path ->
+            let spelled = maybe numeral operand domain
+             in Text.unpack (Text.replace (Text.pack (condition spelled flag)) "c" (Text.pack (shaped spelled form path)))
     shaped spelled form path = case (form, path) of
         (Guarded, Branch{}) -> guards spelled " = " [] path
         (Gated, Branch{}) -> " = if" <> guards spelled " -> " [] path
