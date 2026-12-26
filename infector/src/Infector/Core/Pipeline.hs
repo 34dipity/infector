@@ -49,9 +49,12 @@ module Infector.Core.Pipeline (
     OperatingSystem (..),
     candidateLibraries,
     reportedCompiler,
+    bundledPluginUnit,
 ) where
 
 import Control.Monad (guard)
+import Data.Aeson (Value, eitherDecodeStrict, withObject, (.:), (.:?))
+import Data.Aeson.Types (Parser, parseEither)
 import Data.Bifunctor (first)
 import Data.Bits (toIntegralSized, (.&.))
 import Data.ByteString (ByteString)
@@ -117,7 +120,7 @@ import Infector.Core.Interruption (InterruptingSignal, Waited, signalName, waite
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Report (summaryLine)
 import Infector.Core.Result (MutantStatus (Pending), Summary, summaryCount, summaryScore)
-import Infector.Core.Toolchain (Toolchain (toolchainCompiler), servedToolchains, servesToolchain)
+import Infector.Core.Toolchain (Toolchain (Toolchain, toolchainCompiler), servedToolchains, servesToolchain)
 import Infector.Core.Workspace (buildDirectory, pathIn, projectPath, reportPath, sessionFilePath)
 import Infector.Protocol.Digest (Digest, parseDigest)
 import Infector.Protocol.Manifest (Manifest, MutantRecord)
@@ -542,6 +545,20 @@ candidateLibraries (OperatingSystem system) settings unit@(UnitId registered) de
         | "/" `isSuffixOf` directory = directory <> file
         | otherwise = pathIn directory file
 
--- | Stands in for the reader of the answer of @cabal path@, and refuses every answer.
+{- | The compiler that @cabal path --compiler-info --output-format=json@ prints.
+The object must hold @cabal-version@ and the object @compiler@ with an @id@ and a @path@, each of them a string.
+The member @abi-tag@ of @compiler@ is a string, and a missing one and a @null@ give no tag.
+A text that isn't JSON, a missing member, and a member of another type fail with the message of the JSON reader.
+-}
 reportedCompiler :: String -> Either String ProjectCompiler
-reportedCompiler _ = Left "unread answer of cabal path"
+reportedCompiler answer = eitherDecodeStrict (encodeUtf8 (Text.pack answer)) >>= parseEither compilerInfo
+  where
+    compilerInfo :: Value -> Parser ProjectCompiler
+    compilerInfo = withObject "cabal path" $ \info -> do
+        compiler <- info .: "compiler"
+        toolchain <- Toolchain <$> compiler .: "id" <*> info .: "cabal-version"
+        ProjectCompiler <$> compiler .: "path" <*> pure toolchain <*> compiler .:? "abi-tag"
+
+-- | Stands in for the reader of the plan of the plugin's build, and refuses every plan.
+bundledPluginUnit :: ByteString -> Either Text (Text, UnitId)
+bundledPluginUnit _ = Left "the offline build plan did not identify one plugin library"

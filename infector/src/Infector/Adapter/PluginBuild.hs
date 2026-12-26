@@ -4,8 +4,6 @@ module Infector.Adapter.PluginBuild (readProjectCompiler, provisionPlugin, regis
 
 import Control.Exception (IOException, mask, onException, try, tryJust)
 import Control.Monad (filterM, forM_, guard, void)
-import Data.Aeson (eitherDecodeStrict, withObject, (.:), (.:?))
-import Data.Aeson.Types (Parser, Value, parseEither)
 import Data.Bifunctor (first)
 import Data.ByteString qualified as ByteString
 import Data.Maybe (listToMaybe)
@@ -16,10 +14,9 @@ import GHC.IO.Handle.Lock (LockMode (ExclusiveLock), hTryLock)
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), Supervisor, diagnosedText, retryUntil)
 import Infector.BundledPlugin (bundledPluginBuild, pluginSources)
 import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan)
-import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
+import Infector.Core.CampaignProgram (ProjectCompiler)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
-import Infector.Core.Pipeline (CompilerSettings (settingsLibraryDirectory), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), candidateLibraries, compilerSettings, renderPluginLibraryFailure)
-import Infector.Core.Toolchain (Toolchain (Toolchain))
+import Infector.Core.Pipeline (CompilerSettings (settingsLibraryDirectory), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), candidateLibraries, compilerSettings, renderPluginLibraryFailure, reportedCompiler)
 import Infector.Core.Workspace (buildDirectory)
 import Infector.Protocol.Digest (digestOf, renderDigest)
 import System.Directory (XdgDirectory (XdgCache), canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, findExecutablesInDirectories, getXdgDirectory, removeDirectoryRecursive, renameFile)
@@ -65,7 +62,7 @@ readProjectCompiler supervisor root = do
     result <- tryJust (guard . isDoesNotExistError) $ diagnosedText supervisor TerminatedFirst (proc "cabal" ["path", "--compiler-info", "--output-format=json", "--builddir=" <> buildDirectory root, "--project-dir=."]){cwd = Just root, new_session = True}
     case result of
         Left () -> pure Nothing
-        Right (ExitSuccess, output) -> either fail (pure . Just) (eitherDecodeStrict (encodeUtf8 (Text.pack output)) >>= parseEither compilerInfo)
+        Right (ExitSuccess, output) -> either fail (pure . Just) (reportedCompiler output)
         Right _ -> fail "cabal path did not identify a compiler"
 
 {- | The registration of the bundled plugin for this compiler and the tag of its binary interface, built offline once into infector's cache and reused afterward.
@@ -97,12 +94,6 @@ provisionPlugin supervisor compiler abi = do
   where
     discard :: FilePath -> IO ()
     discard attempt = void (try @IOException (removeDirectoryRecursive attempt))
-
-compilerInfo :: Value -> Parser ProjectCompiler
-compilerInfo = withObject "cabal path" $ \info -> do
-    compiler <- info .: "compiler"
-    toolchain <- Toolchain <$> compiler .: "id" <*> info .: "cabal-version"
-    ProjectCompiler <$> compiler .: "path" <*> pure toolchain <*> compiler .:? "abi-tag"
 
 {- | Builds the bundled plugin offline into the directory with cabal, which runs in a session of its own and ends as a building child does.
 The end of a failed build's standard error reaches the user, as 'diagnosedText' says.
