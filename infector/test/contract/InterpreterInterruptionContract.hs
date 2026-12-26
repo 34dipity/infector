@@ -26,7 +26,7 @@ import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
 import Infector.Core.Duration (Microseconds (Microseconds, microsecondsCount))
-import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
 import Infector.Core.Result (RunEnding (Passed))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
 import InterpreterTree (newCaseClock, readCaseClock, readFiveTimesMore, setCaseClock, withBase)
@@ -63,7 +63,7 @@ interpreterInterruptionTests =
         , testCase "ends a building child's group that outlives SIGTERM for a second signal, though the clock of its grace stands still" buildingSecondSignal
         , testCase "ends the reads of a failed command's standard error a second on its clock after their start, while a process outside the command's group keeps the pipe filled, and relays what they took" filledError
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
-        , testCase "takes a signal less than a second after the first or before its reading as the same interruption, and one a second after it as the second signal" deliveryWindow
+        , testCase "ends the process by a signal a second after the first, and by none for the first, for one less than a second after it, and for one before its reading" deliveryWindow
         , testCase "answers a child that SIGTERM ended with the signal that the record gets within a twentieth of a second, and a child that SIGKILL ended at once" lateRecord
         , testCase "keeps the signal of a program that ran below a linked plugin library when the link's temporary directory can't go" linkedLibrary
         ]
@@ -361,26 +361,26 @@ secondSignal = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> exc
     (line, ended) @?= (Just "suite", True)
 
 {- | Signals recorded under a clock that the test sets.
-The record takes the first one, and a later one less than a second after it or before its reading changes nothing.
-One a second or more after the first one is the second signal.
+The first one interrupts, and a later one less than a second after it or before its reading changes nothing, so neither ends the process.
+One a second or more after the first one ends the process, and the answer names it.
 The record keeps the first signal throughout.
 -}
 deliveryWindow :: Assertion
 deliveryWindow = do
     now <- newIORef (MonotonicTime 5000000000)
     supervisor <- newSupervisorWith 0 (readIORef now)
-    let deliveredAt :: Word64 -> InterruptingSignal -> IO Delivery
-        deliveredAt reading signal = writeIORef now (MonotonicTime reading) >> recordSignal supervisor signal
-    deliveries <-
+    let endingAt :: Word64 -> InterruptingSignal -> IO String
+        endingAt reading signal = writeIORef now (MonotonicTime reading) >> show <$> recordSignal supervisor signal
+    endings <-
         sequence
-            [ deliveredAt 5000000000 Terminate
-            , deliveredAt 5999999999 Interrupt
-            , deliveredAt 4000000000 Hangup
-            , deliveredAt 6000000000 Quit
+            [ endingAt 5000000000 Terminate
+            , endingAt 5999999999 Interrupt
+            , endingAt 4000000000 Hangup
+            , endingAt 6000000000 Quit
             ]
     recorded <- try @Interruption (interruptIfRecorded supervisor)
-    (deliveries, either (\(Interruption signal) -> Just signal) (const Nothing) recorded)
-        @?= ([FirstSignal, SameInterruption, SameInterruption, SecondSignal], Just Terminate)
+    (endings, either (\(Interruption signal) -> Just signal) (const Nothing) recorded)
+        @?= (["Nothing", "Nothing", "Nothing", "Just Quit"], Just Terminate)
 
 {- | Waits for a stand-in that ends itself by a signal while the record is empty, under a clock that the test sets.
 A child that @SIGTERM@ ended gets a wait for a late record, and a record set during that wait makes the answer the signal.

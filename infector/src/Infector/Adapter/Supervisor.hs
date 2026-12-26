@@ -153,11 +153,14 @@ data Ending
     | -- | @SIGTERM@ first and @SIGKILL@ only after the supervisor's grace, for cabal, which writes into a build directory that a later build trusts.
       TerminatedFirst
 
--- | Records the signal with the clock's reading unless the record already holds one, and answers what the signal means, as 'recordDelivery' decides.
-recordSignal :: Supervisor -> InterruptingSignal -> IO Delivery
+{- | Records the signal with the clock's reading unless the record already holds one.
+It answers the signal when the process has to end by it at once, which 'recordDelivery' decides for a second signal alone.
+-}
+recordSignal :: Supervisor -> InterruptingSignal -> IO (Maybe InterruptingSignal)
 recordSignal supervisor signal = do
     now <- supervisorClock supervisor
-    atomicModifyIORef' (supervisorRecord supervisor) (recordDelivery now signal)
+    delivery <- atomicModifyIORef' (supervisorRecord supervisor) (recordDelivery now signal)
+    pure (signal <$ guard (delivery == SecondSignal))
 
 {- | Ends the group of every child that the supervisor hasn't reaped with @SIGKILL@, for a second signal just before the process ends.
 A building child's group in its grace gets @SIGKILL@ too.
@@ -512,15 +515,16 @@ installInterruptHandlers supervisor = forUnignoredInterruptions $ \signal -> do
     throwErrnoIfMinus1_ "sigaction" (noteArrivals (platformSignal signal))
   where
     onSignal :: InterruptingSignal -> IO ()
-    onSignal signal = do
-        delivery <- recordSignal supervisor signal
-        when (delivery == SecondSignal) $ do
-            endChildren supervisor
-            place <- currentPlace
-            -- The handler runs in a thread of its own, where 'exitWith' would end only that thread.
-            case processEnd place Nothing (Interrupted signal) of
-                ExitWithStatus code -> exitImmediately (ExitFailure code)
-                EndBySignal ending -> endBySignal ending
+    onSignal signal = recordSignal supervisor signal >>= traverse_ endAtOnce
+
+    endAtOnce :: InterruptingSignal -> IO ()
+    endAtOnce signal = do
+        endChildren supervisor
+        place <- currentPlace
+        -- The handler runs in a thread of its own, where 'exitWith' would end only that thread.
+        case processEnd place Nothing (Interrupted signal) of
+            ExitWithStatus code -> exitImmediately (ExitFailure code)
+            EndBySignal ending -> endBySignal ending
 
 {- | Runs the action for each interrupting signal, except @SIGHUP@ and @SIGTERM@ when the process started with them ignored, as 'installInterruptHandlers' says.
 The check of an ignored signal leaves the signal ignored.
