@@ -742,12 +742,12 @@ None reads a negation over `Int` or `Word`, or a sum or a difference over `Int`,
 None reads a literal of `Int` or `Word` at 2 to the power 256, a term with nine names, or an integer term of 65 tokens.
 A proof also keeps the failure of a last guard apart from the result `False`.
 No written program gives a proof the literal node `HsInt`.
-GHC builds that node in derived code, in the witness of an overloaded literal, and as the length for `fromListN`.
+GHC builds that node in derived code, in the bindings of type representations, in the witness of an overloaded literal, and as the length for `fromListN`.
 Derived code compares such a node with an `Int`, but the plugin passes over the bindings that GHC generates.
 A copy of the sources whose checker read the strict relation of a guard path as the inclusive one failed the guard path property.
 A copy that read `l` of an integer comparison as the strict relation failed the integer property.
 A copy whose projection wrote a tested end, or a changed end, as a kept end failed the program property.
-A copy that read a pattern guard as a plain guard certified a mutant that prints other lines, and it failed the case of that form.
+A copy that ignored a pattern guard certified a mutant that prints other lines, and it failed the case of that form.
 The same happened to a copy that read machine arithmetic as that of the integers and to one that gave a ninth name the slot of another.
 Tests compare the parallel schedule with the serial model across every completion order of small generated campaigns.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
