@@ -2826,7 +2826,7 @@ It times ordinary and instrumented `ghc -O1 -c -fforce-recomp` builds of the sam
 Every instrumented build must report one addition-to-subtraction mutation on each expected line.
 The benchmark fails if the manifest lists rejected candidates or skipped regions.
 After warming both builds, the benchmark alternates which runs first across three measured pairs.
-The median ratio of instrumented to ordinary elapsed time must be at most three.
+The median ratio of instrumented to ordinary elapsed time must be at most three for this module.
 On macOS arm64 with GHC 9.14.1, the median fell from 3.44 to 2.86 when guards shared the IO runner and id decoder.
 For primitive `Int` and `Word` arithmetic with a constant, an optimized build can select a signed offset before evaluating the operand.
 GHC emits one arithmetic operation for both alternatives, as described in [Select machine offsets after GHC simplifies arithmetic](adr/select-machine-offsets-after-ghc-simplifies-arithmetic.md).
@@ -2840,6 +2840,11 @@ The three ratios with GHC 9.14.2 were 2.475, 2.447, and 2.508.
 The caller allocated 5,080 bytes at both iteration counts with GHC 9.14.2.
 Experiment 2 measured such a module at 2.2 times the plain compile time at `-O1` and 4.5 times at `-O0`, with an object file about four times as large.
 The design accepts the cost at `-O0` as known and records it.
+
+After the ratio and the allocation passed their limits, the same benchmark measures a second module, which turns on `CPP` and holds 200 functions of the same form.
+The plugin replays the preprocessor over that module for each candidate.
+The checks of the manifests apply to the second module too, but its ratio has no budget.
+The last line of the output gives both median ratios, each with its count of candidates.
 
 Proof search timings compare the extracted checker at `2538a7a` with the reachable decision checker on macOS arm64 using GHC 9.14.1 at `-O1`.
 Elapsed times include process startup.
