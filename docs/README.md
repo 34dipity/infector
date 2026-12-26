@@ -248,8 +248,8 @@ The library exposes the module `Infector` alone, and its version bounds cover th
 
 <!-- x-release-please-start-version -->
 ```cabal
-build-depends: base, directory, filepath, infector ^>=0.1.0
-build-tool-depends: infector:infector ^>=0.1.0
+build-depends: base, directory, filepath, infector ^>=0.2.0
+build-tool-depends: infector:infector ^>=0.2.0
 ```
 <!-- x-release-please-end -->
 
@@ -294,7 +294,7 @@ selectMutation token options = do
 ```
 
 <!-- x-release-please-start-version -->
-To inspect the linked plugin, add `infector-plugin ^>=0.1.0` to `build-depends` and import `Infector.Plugin` qualified as `Plugin`.
+To inspect the linked plugin, add `infector-plugin ^>=0.2.0` to `build-depends` and import `Infector.Plugin` qualified as `Plugin`.
 <!-- x-release-please-end -->
 Read its version with `Plugin.pluginVersion Plugin.identity`.
 Read its build fingerprint with `Plugin.renderDigest (Plugin.pluginBuild Plugin.identity)`.
