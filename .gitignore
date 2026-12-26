@@ -1,5 +1,6 @@
 dist-newstyle/
 dist-infector/
+dist-self-mutation/
 cabal.project.local
 cabal.project.local~
 .DS_Store
