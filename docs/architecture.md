@@ -919,6 +919,8 @@ It depends only on GHC boot packages.
 The internal library `ghc-api` is the only library that depends on the `ghc` library, and it also depends on `ghc-boot` for the names of the language extensions.
 It holds the traversal in `Infector.Ghc.Ast`, the synthesis in `Infector.Ghc.Switch`, the decision in `Infector.Ghc.CandidateDecision`, and the catalog in `Infector.Ghc.Catalog`.
 A catalog names each operator and identifies the original and replacement names by defining module, spelling, and namespace.
+The closed type `OperatorFamily` of the library `protocol` holds every operator of the built-in catalog, and `familyName` gives the id of each one.
+The plugin looks for conditions to negate when a catalog holds an entry of the family `ConditionNegation`.
 The built-in catalog records the Prelude binding for each pair.
 The `extremum` operator resolves its three pairs through the `Ord`, `Foldable`, and `Bounded` classes.
 Each replacement keeps the type arguments and dictionaries of the original occurrence.
