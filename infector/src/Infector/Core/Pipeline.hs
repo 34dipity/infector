@@ -3,7 +3,7 @@
 {-# LANGUAGE PatternSynonyms #-}
 
 {- | The decisions that the adapter of @infector run@ would otherwise make on its own, each a pure function.
-The adapter only reads, writes, and starts processes, and these functions decide what it reads and writes.
+The adapter only reads, writes, and starts processes, and these functions decide what it reads and writes and what the output of a process says.
 -}
 module Infector.Core.Pipeline (
     CaptureEntries (..),
@@ -38,24 +38,46 @@ module Infector.Core.Pipeline (
     usableManifest,
     reportTargets,
     reportRequests,
+    MalformedHunkHeader (..),
+    changedRanges,
+    everyLine,
+    namedCommit,
+    CompilerSettings (..),
+    PluginLibraryFailure (..),
+    renderPluginLibraryFailure,
+    compilerSettings,
+    OperatingSystem (..),
+    candidateLibraries,
+    reportedCompiler,
+    bundledPluginUnit,
 ) where
 
+import Control.Monad (guard)
+import Data.Aeson (Value, eitherDecodeStrict, withObject, (.:), (.:?))
+import Data.Aeson.Types (Parser, parseEither)
 import Data.Bifunctor (first)
-import Data.Bits ((.&.))
+import Data.Bits (toIntegralSized, (.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.Char (isDigit)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (isRight)
 import Data.Kind (Type)
-import Data.List (sort)
+import Data.List (isPrefixOf, isSuffixOf, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
-import Infector.Core.BuildPlan (BuildPlan, LocalTestSuite, decodeBuildPlan, localTestSuites)
+import Distribution.InstalledPackageInfo (hsLibraries, installedUnitId, libraryDynDirs, parseInstalledPackageInfo)
+import Distribution.Parsec (simpleParsec)
+import Distribution.Pretty (prettyShow)
+import Distribution.Types.UnitId (unUnitId)
+import Distribution.Types.Version (Version)
+import Infector.Core.BuildPlan (BuildPlan (planCompilerId, planUnits), ComponentName (LibraryComponent), LocalTestSuite, PlanComponent (componentName), PlanUnit (unitComponents, unitId, unitPackageName, unitStyle), UnitId (UnitId), decodeBuildPlan, localTestSuites)
 import Infector.Core.CabalInvocation (
     CabalTestRequest (
         CabalTestRequest,
@@ -87,7 +109,7 @@ import Infector.Core.CampaignFailure (
     campaignExitStatus,
     renderCampaignFailure,
  )
-import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
+import Infector.Core.CampaignProgram (GitCommit (GitCommit), ProjectCompiler (ProjectCompiler))
 import Infector.Core.CaptureProtocol (CabalEnvironmentFailure (SnapshotWithoutVariables), Salt, Snapshot, cabalEnvironment, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), MinimumScore, PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderMinimumScore, renderUsageError, usageText)
@@ -98,13 +120,14 @@ import Infector.Core.Interruption (InterruptingSignal, Waited, signalName, waite
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Report (summaryLine)
 import Infector.Core.Result (MutantStatus (Pending), Summary, summaryCount, summaryScore)
-import Infector.Core.Toolchain (Toolchain (toolchainCompiler), servedToolchains, servesToolchain)
-import Infector.Core.Workspace (buildDirectory, projectPath, reportPath, sessionFilePath)
+import Infector.Core.Toolchain (Toolchain (Toolchain, toolchainCompiler), servedToolchains, servesToolchain)
+import Infector.Core.Workspace (buildDirectory, pathIn, projectPath, reportPath, sessionFilePath)
 import Infector.Protocol.Digest (Digest, parseDigest)
 import Infector.Protocol.Manifest (Manifest, MutantRecord)
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath)
 import Infector.Protocol.Path (AbsolutePath, parseAbsolutePath)
 import Infector.Protocol.Session (Session, SessionDigest, mutableSourcePath, session)
+import Text.Read (readMaybe)
 
 -- | The entries of a run's capture directory, each kind in ascending order of the names.
 type CaptureEntries :: Type
@@ -409,3 +432,140 @@ reportTargets root reports = nubOrd (map reportDestination (reportRequests root 
 -- | Resolve report paths from the project root and keep their requested formats.
 reportRequests :: FilePath -> [ReportRequest] -> [ReportRequest]
 reportRequests root reports = nubOrd [entry{reportDestination = reportPath root (reportDestination entry)} | entry <- reports]
+
+-- | A hunk header that holds no two ranges of lines, as the patch wrote it.
+type MalformedHunkHeader :: Type
+newtype MalformedHunkHeader = MalformedHunkHeader String
+    deriving stock (Eq, Show)
+
+{- | The ranges of lines that a patch changed on the working tree side, each as its first and its last line, in the order of the patch.
+The patch is what @git diff@ writes without color for one commit and the working tree, and each line that starts with two at signs and a space is a hunk header.
+Git starts a line of file content with a plus sign, a minus sign, or a space and its note on a missing line feed with a backslash, so no content reads as a header.
+A header holds a minus sign and a range, a plus sign and a range, two more at signs, and then any text.
+A range is its first line and, after a comma, its count of lines, where a missing count is one line.
+A count of zero on the working tree side belongs to a hunk that only deletes lines, so it gives no range.
+Any other header fails with that header, as does one whose number holds anything but ASCII digits and one whose line or count is beyond 'Int'.
+A text without a header, such as an empty patch, gives no range.
+-}
+changedRanges :: String -> Either MalformedHunkHeader [(Int, Int)]
+changedRanges patch = catMaybes <$> traverse changed (filter ("@@ " `isPrefixOf`) (lines patch))
+  where
+    changed :: String -> Either MalformedHunkHeader (Maybe (Int, Int))
+    changed header = case words header of
+        "@@" : ('-' : before) : ('+' : after) : "@@" : _ | Just _ <- linesOf before, Just range <- linesOf after -> Right range
+        _ -> Left (MalformedHunkHeader header)
+
+    linesOf :: String -> Maybe (Maybe (Int, Int))
+    linesOf range = do
+        let (start, afterStart) = break (== ',') range
+        firstLine <- number start
+        count <- if null afterStart then Just 1 else number (drop 1 afterStart)
+        guard (count - 1 <= maxBound - firstLine)
+        pure (if count == 0 then Nothing else Just (firstLine, firstLine + count - 1))
+
+    number :: String -> Maybe Int
+    number digits
+        | all isDigit digits = readMaybe @Integer digits >>= toIntegralSized
+        | otherwise = Nothing
+
+-- | The ranges of a file that Git doesn't track, whose every line is a change.
+everyLine :: [(Int, Int)]
+everyLine = [(1, maxBound)]
+
+{- | The commit that @git rev-parse --verify@ prints on its one line.
+An output without a line and one with a second line name no commit.
+The one line stands as Git wrote it, and the function doesn't check that it holds an object name.
+-}
+namedCommit :: String -> Maybe GitCommit
+namedCommit output = case lines output of
+    [commit] -> Just (GitCommit commit)
+    _ -> Nothing
+
+-- | What the plugin's shared library takes from the settings of a compiler.
+type CompilerSettings :: Type
+data CompilerSettings = CompilerSettings
+    { settingsLibraryDirectory :: FilePath
+    , settingsVersion :: Text
+    -- ^ The version of the compiler's project, such as @9.14.2@, as the names of shared libraries spell it.
+    }
+    deriving stock (Eq, Show)
+
+-- | Why the plugin's registration leads to no shared library.
+type PluginLibraryFailure :: Type
+data PluginLibraryFailure
+    = -- | The compiler failed, or its settings lack the library directory or a version.
+      UnreportedSettings
+    | -- | @ghc-pkg@ failed, or its output isn't the registration of this unit.
+      UnreadableRegistration UnitId
+    | -- | No shared library that the registration of this unit names exists.
+      NoSharedLibrary UnitId
+    deriving stock (Eq, Show)
+
+-- | The detail of a failure as @PluginProvisionFailed@ holds it.
+renderPluginLibraryFailure :: PluginLibraryFailure -> Text
+renderPluginLibraryFailure failure = case failure of
+    UnreportedSettings -> "the selected GHC did not report its library directory and version"
+    UnreadableRegistration (UnitId unit) -> "cannot read the registration for unit " <> unit
+    NoSharedLibrary (UnitId unit) -> "no shared library for registered unit " <> unit
+
+{- | The settings that @ghc --info@ prints, a list of pairs of strings in the syntax of Haskell.
+They come from the first entries @LibDir@ and @Project version@.
+Another output than such a list, a list without one of the two entries, and a version that Cabal can't read fail with @UnreportedSettings@.
+-}
+compilerSettings :: String -> Either PluginLibraryFailure CompilerSettings
+compilerSettings output = maybe (Left UnreportedSettings) Right $ do
+    settings <- readMaybe @[(String, String)] output
+    libraryDirectory <- lookup "LibDir" settings
+    version <- lookup "Project version" settings >>= simpleParsec @Version
+    pure (CompilerSettings libraryDirectory (Text.pack (prettyShow version)))
+
+-- | The name of an operating system as @System.Info@ spells it, such as @darwin@.
+type OperatingSystem :: Type
+newtype OperatingSystem = OperatingSystem String
+    deriving stock (Eq, Show)
+
+{- | The files that may hold the shared library of this unit, from the registration that @ghc-pkg describe@ prints.
+Each directory of the registration gives one file for each of its libraries, both in the order of the registration.
+A file's name holds the library and the compiler's version, and it ends in @.dylib@ on @darwin@ and in @.so@ on every other operating system.
+An output that Cabal can't read as a registration and the registration of another unit fail with @UnreadableRegistration@.
+A registration without a directory or without a library gives no file.
+-}
+candidateLibraries :: OperatingSystem -> CompilerSettings -> UnitId -> String -> Either PluginLibraryFailure [FilePath]
+candidateLibraries (OperatingSystem system) settings unit@(UnitId registered) description = case parseInstalledPackageInfo (encodeUtf8 (Text.pack description)) of
+    Right (_, info)
+        | unUnitId (installedUnitId info) == Text.unpack registered ->
+            Right [directory `holding` ("lib" <> library <> suffix) | directory <- libraryDynDirs info, library <- hsLibraries info]
+    _ -> Left (UnreadableRegistration unit)
+  where
+    suffix :: String
+    suffix = "-ghc" <> Text.unpack (settingsVersion settings) <> (if system == "darwin" then ".dylib" else ".so")
+
+    holding :: FilePath -> FilePath -> FilePath
+    holding directory file
+        | "/" `isSuffixOf` directory = directory <> file
+        | otherwise = pathIn directory file
+
+{- | The compiler that @cabal path --compiler-info --output-format=json@ prints.
+The object must hold @cabal-version@ and the object @compiler@ with an @id@ and a @path@, each of them a string.
+The member @abi-tag@ of @compiler@ is a string, and a missing one and a @null@ give no tag.
+A text that isn't JSON, a missing member, and a member of another type fail with the message of the JSON reader.
+-}
+reportedCompiler :: String -> Either String ProjectCompiler
+reportedCompiler answer = eitherDecodeStrict (encodeUtf8 (Text.pack answer)) >>= parseEither compilerInfo
+  where
+    compilerInfo :: Value -> Parser ProjectCompiler
+    compilerInfo = withObject "cabal path" $ \info -> do
+        compiler <- info .: "compiler"
+        toolchain <- Toolchain <$> compiler .: "id" <*> info .: "cabal-version"
+        ProjectCompiler <$> compiler .: "path" <*> pure toolchain <*> compiler .:? "abi-tag"
+
+{- | The id of the compiler and the unit of the plugin's library from the plan of the bundled plugin's build.
+The unit belongs to the package @infector-plugin@, has the style @local@, and holds the package's main library.
+A plan that doesn't decode, a plan without such a unit, and a plan with more than one of them fail with one detail, as @PluginProvisionFailed@ holds it.
+-}
+bundledPluginUnit :: ByteString -> Either Text (Text, UnitId)
+bundledPluginUnit bytes = case decodeBuildPlan bytes of
+    Right plan
+        | [unit] <- [unitId unit | unit <- planUnits plan, unitPackageName unit == "infector-plugin", unitStyle unit == Just "local", LibraryComponent `elem` map componentName (unitComponents unit)] ->
+            Right (planCompilerId plan, unit)
+    _ -> Left "the offline build plan did not identify one plugin library"

@@ -1074,6 +1074,12 @@ They sit beside the baseline's trace directory and never inside it, since every 
 The suites there have numbers from 1 in the ascending order of their ids.
 
 `Infector.Core.Pipeline` holds the decisions that the adapter of `infector run` would otherwise make on its own.
+It reads the changed lines from the hunk headers of a patch and the commit from the output of `git rev-parse`.
+A hunk header with a negative count or a number beyond `Int` fails the request for the changed lines.
+It reads the compiler from the answer of `cabal path`, and the library directory and the version from the settings of `ghc --info`.
+For one operating system, it names the candidate files of the plugin's shared library from the registration that `ghc-pkg describe` prints.
+It selects the plugin's unit from the plan of the bundled plugin's build.
+The adapter starts each process, checks its exit status, and tests which candidate file exists.
 The one cabal request comes from the run options, the project root, the session digest, and the path of the infector executable.
 The workspace supplies the build directory and session file.
 The bundled plugin supplies the package database and unit ID by default, and the executable serves as the test wrapper.
