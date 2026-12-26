@@ -13,6 +13,7 @@ import Infector.Core.CampaignProgram (
     Step (
         AppendDurably,
         CanonicalPath,
+        CapturedBytes,
         DirectoriesIn,
         DirectoryEntries,
         ExistingRegularFiles,
@@ -69,6 +70,8 @@ interpreterFileTests =
             , testCase "walks only selected output directories through real directories below the build root" selectedOutputs
             , testCase "gives the bytes of a run's two output files together, where a missing file and a dangling link count none" bytesOfOutputs
             , testCase "gives the bytes of an output file without read permission, since it takes the size alone" bytesOfUnreadableOutput
+            , testCase "gives the fixed line instead of a size for an output file whose name is longer than the file system takes" $
+                withBase (\base -> abortsWithItsLine (CapturedBytes SuiteOutputPaths{suiteStandardOutput = base, suiteStandardError = base </> replicate 300 'a'} id))
             ]
         , testGroup
             "changes"

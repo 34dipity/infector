@@ -70,7 +70,7 @@ import Infector.Core.CampaignFailure (
     ),
  )
 import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request, temporaryPath)
-import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
+import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, runIdOf, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
@@ -234,6 +234,7 @@ campaignScenarioTests =
             , testCase "writes only the line after cabal for a campaign that starts no suite" progressWithoutSuites
             , testCase "writes the phase lines before a baseline that fails" progressBeforeFailedBaseline
             , testCase "names a suite whose larger baseline passes the output cap right after its baseline line, and goes on" baselineBeyondCap
+            , testCase "names a suite beyond the output cap once per campaign, before the interference check and beside the journal's line" floodingSuite
             ]
         , testGroup
             "ignore directives"
@@ -1646,6 +1647,30 @@ baselineBeyondCap = do
         let world = (layoutWorld values){worldOutputBytes = Map.fromList (written (runDirectoryOf values) first <> written (runDirectoryOf values </> "repeat") second)}
         (flooded, after) <- campaign world arguments
         (flooded, progressLog after) @?= (outcome, [shown | line <- progressLog silent, shown <- line : [beyond | named, "infector: baseline" `Text.isPrefixOf` line]])
+
+{- | The project of two suites, whose second suite passes the output cap in a baseline of each of two campaigns and in its first probe for interference.
+The second campaign takes every mutant's result from the journal.
+-}
+floodingSuite :: Assertion
+floodingSuite = do
+    values <- either assertFailure pure fixture
+    laterRun <- maybe (assertFailure "16 bytes make no salt") (pure . runDirectory root . runIdOf) (saltFromBytes (ByteString.pack [17 .. 32]))
+    let flooded = [baselineOutputPaths (runDirectoryOf values) 2, baselineOutputPaths (runDirectoryOf values </> "concurrent") 3, baselineOutputPaths laterRun 2]
+        world = (twoSuiteScenario values){worldOutputBytes = Map.fromList [(output, outputLimitBytes + 1) | BaselineOutputPaths output _ <- flooded]}
+        afterBaselines :: World -> [Text]
+        afterBaselines after = drop 2 [line | line <- progressLog after, "infector: " `Text.isPrefixOf` line, not ("infector: [" `Text.isPrefixOf` line)]
+        shared :: [Text]
+        shared =
+            [ "infector: baseline layout:test:layout-doctests 0.0 s, deadline 5.0 s"
+            , "infector: baseline layout:test:layout-test 0.0 s, deadline 5.0 s"
+            , "infector: baseline layout:test:layout-test wrote 67108865 bytes, beyond the output cap of 67108864 bytes, so its later runs can end as output-limit"
+            , "infector: 4 mutants selected: 3 to measure, 1 not-reached"
+            ]
+    (_, first) <- campaign world (arguments <> ["--jobs=2"])
+    afterBaselines first @?= shared <> ["infector: checking 2 suites for interference with up to 2 runs at once", "infector: running layout:test:layout-test alone after a failed interference check"]
+    (_, second) <- campaign (nextCampaign 17 first) arguments
+    mutantRuns second @?= []
+    afterBaselines second @?= shared <> ["infector: the journal decides 3 of the 3 mutants to measure"]
 
 usageErrors :: Assertion
 usageErrors = do
