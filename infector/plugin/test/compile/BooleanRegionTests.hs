@@ -133,6 +133,20 @@ booleanRegionTests harness =
                     , "  where observe result = try (evaluate result) >>= putStrLn . either (\\(PatternMatchFail _) -> \"none\") show"
                     ]
             certifiesExactly harness (writtenLines source) ["%?&/0[0]/0[0]Pt?/1[0]Pfu", "?00?t0f"] (concat [["True", "True", "True", "False"], ["True", "True", "True", "False"], ["none", "none", "True", "False"], ["True", "False", "True", "True"], ["True", "True", "True", "False"], ["False", "False", "True", "True"]])
+        , testCase "proves no mutant under one guarded alternative, a pattern guard, or a let guard" $ do
+            let source :: [String]
+                source =
+                    [ "module Main (main) where"
+                    , "single, matched, bound, control :: Integer -> Integer -> Integer"
+                    , "single _ c | (c < 4) = if (c <= 4) then (1 + 1) else (2 + 1)"
+                    , "single _ _ = (3 + 1)"
+                    , "matched a c | Just True <- Just (a < c), (c <= 2) = (1 + 1) | (c < 2) = (2 + 1) | otherwise = (3 + 1)"
+                    , "bound a c | let { d = a }, (c <= 3) = (d + 1) | (c < 3) = (2 + 1) | otherwise = (3 + 1)"
+                    , "control _ c | (c <= 1) = (1 + 1) | (c < 1) = (2 + 1) | otherwise = (3 + 1)"
+                    , "main :: IO ()"
+                    , "main = mapM_ print [[function a c | a <- [0, 3], c <- [1 .. 4]] | function <- [single, matched, bound, control]]"
+                    ]
+            certifiesExactly harness (writtenLines source) ["%?l0[1]u?<0[1]u?tuPf"] ["[2,2,2,4,2,2,2,4]", "[2,2,4,4,3,4,4,4]", "[1,1,1,4,4,4,4,4]", "[2,4,4,4,2,4,4,4]"]
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
