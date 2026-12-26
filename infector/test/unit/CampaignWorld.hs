@@ -371,8 +371,8 @@ answer world step = case step of
     ResolveGitCommit _ _ continue -> waitFor "ResolveGitCommit" continue (Left "the scenario supplied no Git revision")
     ReadChangedLines _ _ _ continue -> waitFor "ReadChangedLines" continue (Left "the scenario supplied no Git changes")
     MonotonicNanoseconds continue -> case worldClock world of
-        [] -> pure (continue (toInteger (length (worldLog world)) + worldElapsed world), world)
-        now : later -> pure (continue now, world{worldClock = later})
+        [] -> pure (continue (fromInteger (toInteger (length (worldLog world)) + worldElapsed world)), world)
+        now : later -> pure (continue (fromInteger now), world{worldClock = later})
     RunWithDeadline deadline run stdout stderr continue -> waitFor "RunWithDeadline" continue (timedRun world deadline run stdout stderr)
     AwaitRun (first@(ScheduledRun deadline run stdout stderr continue) :| others) -> do
         let traces = [runTraceDirectory suite | ScheduledRun _ suite _ _ _ <- first : others]
