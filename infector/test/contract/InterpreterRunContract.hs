@@ -28,9 +28,9 @@ import Infector.Adapter.CampaignInterpreter (perform)
 import Infector.Core.CampaignProgram (ScheduledRun (ScheduledRun), Step (AwaitRun, RunSuite, RunWithDeadline))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
-import Infector.Core.Result (RunEnding (ExceededOutputLimit, TimedOut))
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, Passed, TimedOut))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
-import InterpreterTree (answer, answered, expectedBytes, namesIn, withBase)
+import InterpreterTree (answer, answered, expectedBytes, namesIn, superuser, withBase)
 import ProcessLock (exclusively)
 import StandInPipes (endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
@@ -60,7 +60,7 @@ interpreterRunTests =
         , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
         , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
         , testCase "counts an output file that the suite removed by its path as its first action, and ends the suite and its children at the output cap" removedOutputCap
-        , testCase "answers that a suite didn't start for an output file that the interpreter can write and can't read, and no process ran" unreadableOutput
+        , testCase "answers that a suite didn't start for an output file that the user can write and can't read, and no process ran" unreadableOutput
         , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
 
@@ -183,6 +183,7 @@ Each request answers that the suite didn't start, since the interpreter opens bo
 The stand-in makes a sentinel file as its first action, and no sentinel may exist after the requests.
 A process that the interpreter ends before that action leaves no sentinel either, so each unreadable file must keep its seven bytes too.
 The interpreter truncates an output file on its way to the process's start, after both opens for reading.
+The superuser reads any file, so for that user both requests run the stand-in, and each file ends empty.
 -}
 unreadableOutput :: Assertion
 unreadableOutput = withBase $ \base -> do
@@ -195,7 +196,8 @@ unreadableOutput = withBase $ \base -> do
     results <- traverse (exclusively . perform . request) [(base </> "stdout-1", base </> "stderr-1"), (base </> "stdout-2", base </> "stderr-2")]
     ran <- doesPathExist sentinel
     sizes <- traverse (fmap fileSize . getFileStatus) unreadable
-    (results, ran, sizes) @?= (replicate 2 (Right (Answered Nothing)), False, [7, 7])
+    root <- superuser
+    (results, ran, sizes) @?= if root then (replicate 2 (Right (Answered (Just (RunEndedAs Passed)))), True, [0, 0]) else (replicate 2 (Right (Answered Nothing)), False, [7, 7])
 
 -- | The writes of a stand-in that floods both streams: half of the cap to its standard output, and one byte more than the other half to its standard error.
 bothStreams :: [String]
