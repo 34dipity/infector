@@ -211,6 +211,9 @@ booleanRegionTests harness =
                 conjunction :: [String] -> String
                 conjunction = foldr1 (\left right -> left <> " && (" <> right <> ")")
             certifiesExactly harness (writtenLines source) ["&0&1&2&3&4&5&6&77", "~++++++++01234567[0]"] ["[False,True]", "[False,True]", "36", "45"]
+        , testCase "proves a mutant of a sum of 63 tokens and none of a sum of 65" $ do
+            let sums = [Calculating (Quantity (Plus (foldl1 Plus (replicate count (Slot 0))) (Literal 0))) | count <- [31, 32]]
+            certifiesExactly harness (`writtenFunctions` sums) ["#" <> replicate 31 '+' <> replicate 31 'x' <> "[0]"] (functionLines sums)
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
