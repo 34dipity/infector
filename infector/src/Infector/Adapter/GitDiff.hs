@@ -5,7 +5,7 @@ import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce), Supervisor, diagnosedText)
 import Infector.Core.CampaignProgram (GitCommit (GitCommit))
-import Infector.Core.Pipeline (changedRanges, everyLine, namedCommit)
+import Infector.Core.Pipeline (changedRanges, namedCommit, untrackedRanges)
 import Infector.Protocol.MutantIdentity (SourcePath, renderSourcePath)
 import System.Exit (ExitCode (ExitSuccess))
 import System.Process (CreateProcess (cwd), proc)
@@ -29,11 +29,8 @@ changedLines supervisor root (GitCommit commit) paths = Map.fromList <$> travers
         if status == ExitSuccess then pure output else ioError (userError "could not read Git changes")
     rangesFor path = do
         let file = Text.unpack (renderSourcePath path)
-        untracked <- checked ["ls-files", "--others", "--exclude-standard", "-z", "--", file]
-        ranges <-
-            if null untracked
-                then do
-                    patch <- checked ["diff", "--text", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", "--inter-hunk-context=0", commit, "--", file]
-                    either (const (ioError (userError "invalid Git hunk header"))) pure (changedRanges patch)
-                else pure everyLine
-        pure (path, ranges)
+            patched = do
+                patch <- checked ["diff", "--text", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", "--inter-hunk-context=0", commit, "--", file]
+                either (const (ioError (userError "invalid Git hunk header"))) pure (changedRanges patch)
+        listed <- checked ["ls-files", "--others", "--exclude-standard", "-z", "--", file]
+        (path,) <$> maybe patched pure (untrackedRanges listed)

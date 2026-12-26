@@ -41,7 +41,6 @@ module Infector.Core.Pipeline (
     MalformedHunkHeader (..),
     changedRanges,
     untrackedRanges,
-    everyLine,
     namedCommit,
     CompilerSettings (..),
     PluginLibraryFailure (..),
@@ -442,10 +441,11 @@ newtype MalformedHunkHeader = MalformedHunkHeader String
 {- | The ranges of lines that a patch changed on the working tree side, each as its first and its last line, in the order of the patch.
 The patch is what @git diff@ writes without color for one commit and the working tree, and each line that starts with two at signs and a space is a hunk header.
 Git starts a line of file content with a plus sign, a minus sign, or a space and its note on a missing line feed with a backslash, so no content reads as a header.
-A header holds a minus sign and a range, a plus sign and a range, two more at signs, and then any text.
+A header holds a minus sign and a range, a plus sign and a range, and two more at signs.
+After those signs, the header ends, or a space and any text follow.
 A range is its first line and, after a comma, its count of lines, where a missing count is one line.
 A count of zero on the working tree side belongs to a hunk that only deletes lines, so it gives no range.
-Any other header fails with that header, as does one whose number holds anything but ASCII digits and one whose line or count is beyond 'Int'.
+Any other header fails with that header, as does one whose number holds anything but ASCII digits and one with a first line, a count, or a last line beyond 'Int'.
 A text without a header, such as an empty patch, gives no range.
 -}
 changedRanges :: String -> Either MalformedHunkHeader [(Int, Int)]
@@ -469,13 +469,14 @@ changedRanges patch = catMaybes <$> traverse changed (filter ("@@ " `isPrefixOf`
         | all isDigit digits = readMaybe @Integer digits >>= toIntegralSized
         | otherwise = Nothing
 
--- | The ranges of a file that the answer of @git ls-files --others@ names as untracked, and nothing for a tracked file.
+{- | The ranges of a file from what @git ls-files --others@ prints for the file's path.
+The command names a file that Git doesn't track, and every line of that file is a change.
+An empty output gives nothing, and the file's patch then holds the ranges.
+-}
 untrackedRanges :: String -> Maybe [(Int, Int)]
-untrackedRanges _ = Nothing
-
--- | The ranges of a file that Git doesn't track, whose every line is a change.
-everyLine :: [(Int, Int)]
-everyLine = [(1, maxBound)]
+untrackedRanges output
+    | null output = Nothing
+    | otherwise = Just [(1, maxBound)]
 
 {- | The commit that @git rev-parse --verify@ prints on its one line.
 An output without a line and one with a second line name no commit.
@@ -530,10 +531,10 @@ newtype OperatingSystem = OperatingSystem String
     deriving stock (Eq, Show)
 
 {- | The files that may hold the shared library of this unit, from the registration that @ghc-pkg describe@ prints.
-Each directory of the registration gives one file for each of its libraries, both in the order of the registration.
+Each dynamic library directory of the registration gives one file for each of its libraries, both in the order of the registration.
 A file's name holds the library and the compiler's version, and it ends in @.dylib@ on @darwin@ and in @.so@ on every other operating system.
 An output that Cabal can't read as a registration and the registration of another unit fail with @UnreadableRegistration@.
-A registration without a directory or without a library gives no file.
+A registration without a dynamic library directory or without a library gives no file.
 -}
 candidateLibraries :: OperatingSystem -> CompilerSettings -> UnitId -> String -> Either PluginLibraryFailure [FilePath]
 candidateLibraries (OperatingSystem system) settings unit@(UnitId registered) description = case parseInstalledPackageInfo (encodeUtf8 (Text.pack description)) of
