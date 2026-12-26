@@ -729,15 +729,25 @@ They expect the evaluator's answer for two numbers, for two comparisons of the s
 Both properties require pairs with a negative literal and pairs that differ in the boundary of one relation alone.
 The guard path property also requires pairs that the evaluator separates by the place of an end alone, where both paths reach ends of the same mark.
 A further property writes programs of integer calculations, scalar numbers, and guard paths from generated terms and compiles them with the plugin.
-Ten functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
-Those ten hold a negation, guards that end at `otherwise`, a match on the truth values, and arguments of `Int`, `Word`, `Char`, and `Bool`.
+Eleven functions of each program have a mutant that the checker certifies, and the manifest is to hold the notation of each whole function.
+Those eleven hold a negation, a match on the truth values, guards that end at `otherwise` in a function and in a multi-way `if`, and arguments of `Int`, `Word`, and `Char`.
+One of them takes a `Bool` beside two arguments that both have type `Integer`, `Int`, `Word`, or `Char`.
 Four more functions come from the generators without such a promise: a comparison, a number, a path that ends at conditions, and a path that ends at sums.
 The property expects each projected term to be a reading of a part of one function, and each certified mutant to print the lines of the evaluators.
 The plugin proves a mutant of a path beyond 64 tokens in the branch notation, which the property passes over and a separate case pins.
 It also runs both mutants of each pair proof and expects the same lines from both.
+Fixed cases pin the forms that the projection refuses, and each case compares all certified terms with an exact list and holds a mutant that the plugin does certify.
+No proof reads a single guarded alternative, a pattern guard, a `let` guard, or a call of `id` that the source holds.
+None reads a sum, a difference, or a negation over `Int` or `Word`, or arithmetic over a `Char` through an instance of `Num` in the program.
+None reads a literal of `Int` or `Word` at 2 to the power 256, a term with nine names, or an integer term of 65 tokens.
+A proof also keeps the failure of a last guard apart from the result `False`.
+No written program gives a proof the literal node `HsInt`.
+GHC builds that node in derived code, in the witness of an overloaded literal, and as the length for `fromListN`.
 A copy of the sources whose checker read the strict relation of a guard path as the inclusive one failed the guard path property.
 A copy that read `l` of an integer comparison as the strict relation failed the integer property.
 A copy whose projection wrote a tested end, or a changed end, as a kept end failed the program property.
+A copy that read a pattern guard as a plain guard certified a mutant that prints other lines, and it failed the case of that form.
+The same happened to a copy that read machine arithmetic as that of the integers and to one that gave a ninth name the slot of another.
 Tests compare the parallel schedule with the serial model across every completion order of small generated campaigns.
 The proof relies on the GHC adapter to match the typed source, the installed guards, and the selected instance dictionaries.
 The [switch coverage decision](adr/check-every-switch-before-skipping-tests.md) extends the [Boolean equivalence decision](adr/prove-boolean-equivalence-before-running-a-mutant.md).
