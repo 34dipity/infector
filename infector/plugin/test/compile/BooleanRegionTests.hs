@@ -175,9 +175,9 @@ booleanRegionTests harness =
                 source :: [String]
                 source =
                     ["module Main (main) where"]
-                        <> concat [["negated" <> kind <> " :: " <> kind <> " -> " <> kind <> " -> Integer", "negated" <> kind <> " a b | (a " <> relation <> " b) = (1 + 1) | ((-b) < (-a)) = (2 + 1) | otherwise = (3 + 1)"] | (kind, relation) <- kinds]
+                        <> concat [["negated" <> kind <> " :: " <> kind <> " -> " <> kind <> " -> Integer", "negated" <> kind <> " a b | (a " <> relation <> " b) = (1 + 1) | ((-b) < (-a)) = (2 + 1) | ((-a) < (-b)) = (3 + 1) | otherwise = (4 + 1)"] | (kind, relation) <- kinds]
                         <> ["main :: IO ()", "main = mapM_ print [" <> intercalate ", " ["[negated" <> kind <> " (fromInteger a) (fromInteger b) | (a, b) <- pairs]" | (kind, _) <- kinds] <> "]", "  where pairs = [(0, 1), (1, 0), (1, 1), (1, -9223372036854775808)]"]
-            certifiesExactly harness (writtenLines source) ["%?<01u?<-[0]1-[0]0u?tuPf"] ["[2,4,4,4]", "[2,4,2,3]", "[2,3,2,2]"]
+            certifiesExactly harness (writtenLines source) ["%?<01u?<-[0]1-[0]0u?<-[0]0-[0]1u?tuPf"] ["[2,4,5,4]", "[2,4,2,3]", "[2,3,2,2]"]
         , testCase "reads the identity that a condition switch inserts and refuses a written one in both notations of a condition" $ do
             let source :: [String]
                 source =
