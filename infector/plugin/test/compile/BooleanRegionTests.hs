@@ -160,6 +160,15 @@ booleanRegionTests harness =
                         <> concat [["sum" <> kind <> ", difference" <> kind <> " :: " <> kind <> " -> Bool", "sum" <> kind <> " a = a + a + a < " <> one, "difference" <> kind <> " a = ((" <> zero <> " - a) - a) - a < " <> one] | (kind, _, zero, one) <- kinds]
                         <> ["main :: IO ()", "main = mapM_ print [" <> intercalate ", " ["map (" <> function <> kind <> " . " <> placing <> ") [0, 1, -6148914691236517205, 6148914691236517205]" | (kind, placing, _, _) <- kinds, function <- ["sum", "difference"]] <> "]"]
             certifiesExactly harness (writtenLines source) ["#<++xxx[1]", "#<---[0]xxx[1]"] (map show [[True, False, True, False], [True, True, False, True], [True, False, False, True], [True, True, True, False], [True, False, False, False], [True, False, False, False], [True, False, False, False], [True, False, False, False]])
+        , testCase "reads a literal of Int or Word below 2 to the power 256 and none at that power" $ do
+            let literals :: [(String, String, Integer)]
+                literals = [(name <> kind, kind, value) | kind <- ["Int", "Word"], (name, value) <- [("below", 2 ^ (256 :: Int) - 1), ("beyond", 2 ^ (256 :: Int))]]
+                source :: [String]
+                source =
+                    ["module Main (main) where"]
+                        <> concat [[name <> " :: " <> kind <> " -> Integer", name <> " a | (a <= " <> show value <> ") = (1 + 1) | (a < " <> show value <> ") = (2 + 1) | otherwise = (3 + 1)"] | (name, kind, value) <- literals]
+                        <> ["main :: IO ()", "main = mapM_ print [" <> intercalate ", " ["map (" <> name <> " . fromInteger) [-2 .. 1]" | (name, _, _) <- literals] <> "]"]
+            certifiesExactly harness (writtenLines source) ["%?l0[-1]u?<0[-1]u?tuPf", "%?l0[18446744073709551615]u?<0[18446744073709551615]u?tuPf"] ["[2,2,4,4]", "[2,2,2,4]", "[2,2,2,2]", "[4,4,2,4]"]
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
