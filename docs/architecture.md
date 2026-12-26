@@ -1468,8 +1468,18 @@ A suite that fails the check runs alone for the rest of the campaign.
 ### Deadlines
 
 A run's deadline is the larger of a floor and a factor times that suite's baseline duration, measured on a monotonic clock.
-The runner uses a factor of 3 and a floor of 5 seconds.
+The factor defaults to 3 and the floor to 5 seconds, and `--timeout-factor X` and `--timeout-floor SECONDS` replace them for one campaign.
+The CLI rounds the product up to a whole microsecond, and the largest `Int` of microseconds caps the deadline.
 The native report counts a mutant under `timeout` if a run expired in isolation and no suite killed the mutant.
+
+### Output cap
+
+The poll that checks a run's deadline also reads the sizes of the run's two output files.
+When both files together exceed 67,108,864 bytes, which is 64 mebibytes, the CLI ends the run's process group with `SIGKILL` and records `output limit`.
+A run at or past its deadline at the same poll counts as `timeout`, and a run that ended before the poll keeps its own ending.
+The cap bounds every run with a deadline, including the concurrent baselines of the interference check, and the two isolated baselines run without it.
+A run can pass the cap by what it writes between two polls, which come up to ten milliseconds apart.
+The record [cap the captured output of a run at 64 mebibytes](adr/cap-the-captured-output-of-a-run-at-64-mebibytes.md) explains the value.
 
 ### Process supervision
 
@@ -1642,7 +1652,8 @@ The tag enters the digest even when the caller supplies a plugin registration.
 The input `units` covers the unit ids of the build for the tests.
 The input `manifests` covers the bytes of each current manifest, and `sources` the session and the hashes of the mutable files.
 The input `environment` covers each suite's arguments, its working directory, and the changes of its environment that the capture kept.
-The tool's own code fixes the deadline policy and the count of baselines, so `tool` covers them, and no output cap exists yet.
+The tool's own code fixes the output cap and the count of baselines, so `tool` covers them.
+No input covers `--timeout-factor` and `--timeout-floor`, since a record holds its run's time and each campaign compares that time with its own deadline.
 A deadline also follows from the baselines' times, which differ between campaigns, so a record holds its run's time instead.
 A record of a run that ended holds while its time is within the suite's deadline.
 A record of a run that timed out holds while its deadline is at least the suite's.
@@ -1881,7 +1892,7 @@ The record [export the Stryker report schema](adr/export-the-stryker-report-sche
 
 ## Command-line surface
 
-The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
+The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
 `infector --help`, `infector run -h`, and `infector help run` show the available options without opening a project.
 `infector --version` prints `infector` and the version of the package on standard output and exits with status 0, also without a project.
 `--fresh` takes no journaled run and starts another journal, and like `--group-duplicates`, it takes no value and may appear once.
@@ -1892,6 +1903,12 @@ The count never enters the journal's inputs.
 Write one or more ASCII digits.
 A fractional part starts with a period and requires at least one digit.
 A sign, exponent, percent sign, or repeated option gives status 64 before a build.
+
+`--timeout-factor X` accepts an unsigned decimal number of at least 1 and defaults to 3.
+`--timeout-floor SECONDS` accepts an unsigned decimal number of seconds with at most six fractional digits and defaults to 5.
+Write one or more ASCII digits for either value, and start a fractional part with a period and at least one digit.
+A sign, an exponent, a unit, a factor below 1, a seventh fractional digit of the floor, or a repeated option gives status 64 before a build.
+Neither value enters the journal's inputs.
 
 `--report` accepts `json=PATH` for native JSON and `stryker=PATH` for a Stryker viewer.
 Both formats record the source used to validate the manifest and the same mutant IDs.
@@ -1916,6 +1933,7 @@ A second component compiling a selected file uses its canonical project-relative
 `--mutant` selects an ID in the current sources.
 An ignored ID gives its reason without starting a test executable.
 The printed replay command keeps the selected Cabal package and any explicit plugin registration.
+It also repeats `--timeout-factor` and `--timeout-floor` with the spelling that the campaign got.
 It runs the ID independently of the earlier Git comparison and accepts a fresh report destination.
 Replaying a rejected ID writes the selected rejection to each native JSON report and returns exit code 64 with the compiler's reason.
 `--since` compares the working tree with a Git commit and selects source spans that overlap added or modified lines.
