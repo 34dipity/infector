@@ -738,11 +738,12 @@ The plugin proves a mutant of a path beyond 64 tokens in the branch notation, wh
 It also runs both mutants of each pair proof and expects the same lines from both.
 Fixed cases pin the forms that the projection refuses, and each case compares all certified terms with an exact list and holds a mutant that the plugin does certify.
 No proof reads a single guarded alternative, a pattern guard, a `let` guard, or a call of `id` that the source holds.
-None reads a sum, a difference, or a negation over `Int` or `Word`, or arithmetic over a `Char` through an instance of `Num` in the program.
+None reads a negation over `Int` or `Word`, or a sum or a difference over `Int`, `Word`, or a `Char` with an instance of `Num` in the program.
 None reads a literal of `Int` or `Word` at 2 to the power 256, a term with nine names, or an integer term of 65 tokens.
 A proof also keeps the failure of a last guard apart from the result `False`.
 No written program gives a proof the literal node `HsInt`.
 GHC builds that node in derived code, in the witness of an overloaded literal, and as the length for `fromListN`.
+Derived code compares such a node with an `Int`, but the plugin passes over the bindings that GHC generates.
 A copy of the sources whose checker read the strict relation of a guard path as the inclusive one failed the guard path property.
 A copy that read `l` of an integer comparison as the strict relation failed the integer property.
 A copy whose projection wrote a tested end, or a changed end, as a kept end failed the program property.
