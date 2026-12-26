@@ -198,6 +198,7 @@ campaignScenarioTests =
                 [viewExecutable view | RanSuite view _ _ <- worldLog after] @?= [cabalSpelling root doctestsExecutable]
             , testCase "decides not-activated from a witness in one suite and none in the other, and runs no suite after a kill or outside the reach" twoSuites
             , testCase "ends a campaign with an unknown --suite after the dry run alone" unknownSuite
+            , testCase "runs the suite that --suite names alone in both baselines and for each mutant" selectedSuite
             ]
         , testGroup
             "the journal"
@@ -1551,6 +1552,22 @@ unknownSuite = do
             pure (fst (outcomeExit outcome), exitStatusCode (snd (outcomeExit outcome)), [take 3 run | RanCabal run _ _ <- worldLog world])
     results <- traverse refused [["--suite=layout-test"], ["--suite", "layout:test:layout-test", "--suite", "layout:test:a\nb"]]
     results @?= [(["infector: unknown test suite: " <> shown <> " (the project has layout:test:layout-doctests, layout:test:layout-test)"], 64, [["test", "all:tests", "--dry-run"]]) | shown <- ["layout-test", "layout:test:a<U+000A>b"]]
+
+{- | A campaign of each suite alone, whose report names no other suite.
+The survived mutant is not-reached in a campaign of the first suite, since only the second suite reaches it.
+-}
+selectedSuite :: Assertion
+selectedSuite = do
+    values <- either assertFailure pure fixture
+    let selections :: [(Text, FilePath, [MutantStatus], [[(Text, MutantStatus)]])]
+        selections =
+            [ (suiteId, suiteExecutable, [Killed, Survived, NotReached, NotActivated], [[(suiteId, Killed)], [(suiteId, Survived)], [], [(suiteId, NotActivated)]])
+            , (doctestsId, doctestsExecutable, [Killed, NotReached, NotReached, Survived], [[(doctestsId, Killed)], [], [], [(doctestsId, Survived)]])
+            ]
+    for_ selections $ \(suite, executable, statuses, runs) -> do
+        (_, world) <- campaign (twoSuiteScenario values) (arguments <> ["--suite", Text.unpack suite])
+        [suiteOf (viewExecutable view) | RanSuite view _ _ <- worldLog world] @?= replicate (2 + length (concat runs)) suite
+        reportOf world @?= Just (RegularFile (reportWithAnnotations values (ReportAnnotations Map.empty Map.empty Map.empty) BaselinePassed Nothing statuses [(suite, executable)] runs))
 
 -- | The id of the suite with this executable in the project of two suites.
 suiteOf :: FilePath -> Text

@@ -180,6 +180,7 @@ It makes the capture directory just before it runs cabal once with the capture's
 It then reads the capture directory, the markers' lines, and the build's outcome.
 It reads the plan and the captures and decodes the captures.
 It asks for the canonical path of each suite's @bin-file@ in the plan's order and then of each capture's executable, and it takes the suites' setups.
+With @--suite@, the campaign runs and reports the named suites alone, and its digests still cover every suite, so the journal keeps the records of the others.
 It reads the manifests from the active local units' build outputs and checks them against the mutable files' hashes.
 If any selected mutant needs measurement, two baseline runs per suite establish reach and measure the time allowed for active mutations.
 The program then digests the shared inputs and each suite's executable, and takes the journal's records that match them and that the suite's deadline holds.
@@ -387,7 +388,8 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
     canonicalSuites <- traverse canonicalSuiteOf suites
     canonicalCaptures <- traverse canonicalCaptureOf decoded
     setups <- decided (canonicalSuiteSetups separator salt snapshot canonicalSuites canonicalCaptures)
-    let outputs = Set.fromList [pathIn (reportPath root directory) "build" | unit <- testBuildUnits plan, Just directory <- [unitDistDir unit]]
+    let chosen = if Set.null (runSuites settings) then setups else Map.restrictKeys setups (runSuites settings)
+        outputs = Set.fromList [pathIn (reportPath root directory) "build" | unit <- testBuildUnits plan, Just directory <- [unitDistDir unit]]
     paths <- ask (RegularFilesInSubtrees (manifestDirectory root) outputs id)
     contents <- traverse readBytes files
     let hashes = currentHashes projectSession (fmap digestOf contents)
@@ -418,10 +420,10 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
     case (requested, concat (Map.elems refusals)) of
         (Just identifier, reason : _) | all Map.null selected -> do
             let failure = RejectedRequestedMutant identifier (renderRejectionReason (candidateReason reason)) (candidateDetail reason)
-            writeReports Map.empty Map.empty BaselineNotRun (Just (campaignExitStatus failure)) Map.empty (campaignReport setups ([] <$ selected))
+            writeReports Map.empty Map.empty BaselineNotRun (Just (campaignExitStatus failure)) Map.empty (campaignReport chosen ([] <$ selected))
             decided (Left failure)
         _ -> pure ()
-    let numbered = numberedSuites setups
+    let numbered = numberedSuites chosen
         measure directory = do
             runsBySuite <- Map.traverseWithKey (baseline directory) numbered
             reached <- decided (baselineReach traceable runsBySuite)
@@ -550,7 +552,7 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
         -- A cut leaves every selected mutant without a decided status pending.
         statuses = maybe decidedStatuses (const (Map.union decidedStatuses (Map.fromSet (const Pending) selectedIds))) cut
     reported <- decided (reportedFiles selected statuses)
-    let finished = campaignReport setups reported
+    let finished = campaignReport chosen reported
         verdicts = fmap (fmap (\(SuiteExecution observation _) -> observationStatus observation)) executions
         terminal = terminalReportUnder (runDeadlinePolicy settings) reasons options executions sources reach finished
         -- An interruption takes precedence over the partial score.
