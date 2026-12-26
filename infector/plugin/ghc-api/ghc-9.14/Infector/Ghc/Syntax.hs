@@ -1,6 +1,6 @@
 {- | The syntax that GHC 9.14 spells differently from GHC 9.10 or GHC 9.12, read into the forms and values that the shared modules match on.
 Each case over an expression or a statement names every constructor, so a constructor that a later GHC adds stops the compilation until this module reads it into a form.
-A form names what a node is and holds its children, and the shared module "Infector.Ghc.ExpressionForm" decides what the traversal does with each shape.
+A form names what a node is and holds the children that the traversal can enter, and the shared module "Infector.Ghc.ExpressionForm" decides what the traversal does with each shape.
 -}
 module Infector.Ghc.Syntax (
     typedForm,
@@ -100,8 +100,9 @@ import GHC.Types.SrcLoc (GenLocated (L), SrcSpan, unLoc)
 import GHC.Unit.Module.Imported (ImportedMods)
 import GHC.Unit.Types (Module)
 import Infector.Ghc.ExpressionForm (
+    ChildlessShape (ApplicativeStatement, ArrowProcedure, Hole, Literal, OverloadedLiteral, RecordSelector, RecursiveStatement, TypedSplice, UntypedQuote),
+    EnclosingShape (BinaryTick, Negation, Pragma, StaticPointer, Tick, TypedQuote, UnboxedSum),
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
-    Shape (ApplicativeStatement, ArrowProcedure, BinaryTick, Hole, Literal, Negation, OverloadedLiteral, Pragma, RecordSelector, RecursiveStatement, StaticPointer, Tick, TypedQuote, TypedSplice, UnboxedSum, UntypedQuote),
     StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, NamedStatement, ParallelStatement, TransformStatement),
     TypedForm (Application, Around, Case, Conditional, ConstructorUse, Do, Expansion, Lambda, Let, List, MultiWayIf, Named, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
  )

@@ -2,14 +2,17 @@
 
 {- | The forms of an expression and of a statement that the traversal distinguishes, with the same names for every supported GHC series.
 Each series reads its syntax into these forms with a case that names every constructor of GHC's syntax tree.
-The declaration 'treatment' decides what the traversal does with a node of each 'Shape', for every series at once.
+The declarations 'omission' and 'treatment' decide what the traversal does with a node of each shape, for every series at once.
 -}
 module Infector.Ghc.ExpressionForm (
     TypedForm (..),
     RenamedForm (..),
     StatementForm (..),
-    Shape (..),
+    ChildlessShape (..),
+    EnclosingShape (..),
+    Omission (..),
     Treatment (..),
+    omission,
     treatment,
 ) where
 
@@ -70,61 +73,66 @@ import Language.Haskell.Syntax.Extension (
  )
 import Language.Haskell.Syntax.Pat (ConLikeP)
 
--- | What a node is, for each expression and each statement that the traversal has no case of its own for.
-type Shape :: Type
-data Shape
+-- | What a node is when its form holds no child, so the traversal can't enter it.
+type ChildlessShape :: Type
+data ChildlessShape
     = OverloadedLiteral
     | Literal
     | Hole
     | RecordSelector
     | TypedSplice
-    | Tick
-    | BinaryTick
-    | UnboxedSum
     | MultiWayIfWithoutAlternatives
-    | Negation
-    | Pragma
-    | TypedQuote
     | UntypedQuote
     | ArrowProcedure
-    | StaticPointer
     | RecursiveStatement
     | ApplicativeStatement
     | ParallelStatementWithoutBlocks
     deriving stock (Bounded, Enum, Eq, Show)
 
--- | What the traversal does with a node.
-type Treatment :: Type
-data Treatment
-    = -- | The traversal visits the expression that the form of the node holds.
-      Enter
-    | -- | The traversal leaves the node as it stands and reports nothing.
+-- | What a node is when its form holds one expression.
+type EnclosingShape :: Type
+data EnclosingShape = Tick | BinaryTick | UnboxedSum | Negation | Pragma | TypedQuote | StaticPointer
+    deriving stock (Bounded, Enum, Eq, Show)
+
+-- | How the traversal leaves a node as it stands.
+type Omission :: Type
+data Omission
+    = -- | The traversal reports nothing.
       PassOver
-    | -- | The traversal leaves the node as it stands and reports its region with this reason.
+    | -- | The traversal reports the region of the node with this reason.
       Skip SkipReason
     deriving stock (Eq, Show)
 
--- | The treatment of each shape, which every supported GHC series shares.
-treatment :: Shape -> Treatment
-treatment shape = case shape of
+-- | What the traversal does with a node whose form holds one expression: it enters that expression, or it leaves the node as it stands.
+type Treatment :: Type
+data Treatment = Enter | Omit Omission
+    deriving stock (Eq, Show)
+
+-- | The omission of each shape without a child, which every supported GHC series shares.
+omission :: ChildlessShape -> Omission
+omission shape = case shape of
     OverloadedLiteral -> PassOver
     Literal -> PassOver
     Hole -> PassOver
     RecordSelector -> PassOver
     TypedSplice -> PassOver
-    Tick -> PassOver
-    BinaryTick -> PassOver
-    UnboxedSum -> PassOver
     MultiWayIfWithoutAlternatives -> PassOver
-    Negation -> Enter
-    Pragma -> Enter
-    TypedQuote -> Skip TemplateQuote
     UntypedQuote -> Skip TemplateQuote
     ArrowProcedure -> Skip ArrowNotation
-    StaticPointer -> Skip StaticForm
     RecursiveStatement -> PassOver
     ApplicativeStatement -> PassOver
     ParallelStatementWithoutBlocks -> PassOver
+
+-- | The treatment of each shape around one expression, which every supported GHC series shares.
+treatment :: EnclosingShape -> Treatment
+treatment shape = case shape of
+    Tick -> Omit PassOver
+    BinaryTick -> Omit PassOver
+    UnboxedSum -> Omit PassOver
+    Negation -> Enter
+    Pragma -> Enter
+    TypedQuote -> Omit (Skip TemplateQuote)
+    StaticPointer -> Omit (Skip StaticForm)
 
 -- | A typechecked expression by the form that names what it is, with the fields of GHC's constructor.
 type TypedForm :: Type
@@ -150,9 +158,9 @@ data TypedForm
       Expansion HsThingRn (HsExpr GhcTc)
     | ConstructorUse ConLike [TcTyVar] [Scaled TcType]
     | -- | A form by its shape alone, which holds no expression for the traversal.
-      Named Shape
+      Named ChildlessShape
     | -- | A form of this shape around one expression, with the form around a replacement of that expression.
-      Around Shape (LHsExpr GhcTc) (LHsExpr GhcTc -> HsExpr GhcTc)
+      Around EnclosingShape (LHsExpr GhcTc) (LHsExpr GhcTc -> HsExpr GhcTc)
 
 -- | A renamed infix form with its operator and operands, or any other renamed expression, since the traversal enters only the expansions of infix forms.
 type RenamedForm :: Type
@@ -166,7 +174,7 @@ data RenamedForm
 type StatementForm :: Type
 data StatementForm
     = -- | A statement by its shape alone, which holds no part for the traversal.
-      NamedStatement Shape
+      NamedStatement ChildlessShape
     | LastStatement (XLastStmt GhcTc GhcTc (LHsExpr GhcTc)) (LHsExpr GhcTc) (Maybe Bool) (SyntaxExpr GhcTc)
     | BindStatement (XBindStmt GhcTc GhcTc (LHsExpr GhcTc)) (LPat GhcTc) (LHsExpr GhcTc)
     | BodyStatement (XBodyStmt GhcTc GhcTc (LHsExpr GhcTc)) (LHsExpr GhcTc) (SyntaxExpr GhcTc) (SyntaxExpr GhcTc)

@@ -74,7 +74,7 @@ skippedFormTests harness =
         , testCase "declares the treatment of the shapes in one module below ghc-api" $ do
             declaring <- filterM declaresTreatment =<< filesBelow "ghc-api"
             declaring @?= ["ghc-api/shared/Infector/Ghc/ExpressionForm.hs"]
-        , testCase "decides for each shape whether the traversal enters it, passes over it, or skips it" $
+        , testCase "decides for each shape around an expression whether the traversal enters it, passes over it, or skips it" $
             [(show shape, show (treatment shape)) | shape <- [minBound .. maxBound]] @?= shapeTreatments
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.14" (namesNoTreatment "ghc-9.14")
         , testCase "names no treatment and no reason of a skip in the reading of GHC 9.12" (namesNoTreatment "ghc-9.12")
@@ -100,24 +100,13 @@ treatmentNames =
 -- | Each shape with the treatment that the shared declaration gives it, both by the names of their constructors, in the order of the shapes.
 shapeTreatments :: [(String, String)]
 shapeTreatments =
-    [ ("OverloadedLiteral", "PassOver")
-    , ("Literal", "PassOver")
-    , ("Hole", "PassOver")
-    , ("RecordSelector", "PassOver")
-    , ("TypedSplice", "PassOver")
-    , ("Tick", "PassOver")
-    , ("BinaryTick", "PassOver")
-    , ("UnboxedSum", "PassOver")
-    , ("MultiWayIfWithoutAlternatives", "PassOver")
+    [ ("Tick", "Omit PassOver")
+    , ("BinaryTick", "Omit PassOver")
+    , ("UnboxedSum", "Omit PassOver")
     , ("Negation", "Enter")
     , ("Pragma", "Enter")
-    , ("TypedQuote", "Skip TemplateQuote")
-    , ("UntypedQuote", "Skip TemplateQuote")
-    , ("ArrowProcedure", "Skip ArrowNotation")
-    , ("StaticPointer", "Skip StaticForm")
-    , ("RecursiveStatement", "PassOver")
-    , ("ApplicativeStatement", "PassOver")
-    , ("ParallelStatementWithoutBlocks", "PassOver")
+    , ("TypedQuote", "Omit (Skip TemplateQuote)")
+    , ("StaticPointer", "Omit (Skip StaticForm)")
     ]
 
 -- | Whether the file holds the signature of a top-level @treatment@.

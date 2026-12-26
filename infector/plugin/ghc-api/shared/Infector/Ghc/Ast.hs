@@ -122,11 +122,12 @@ import GHC.Types.SourceText (FractionalLit (fl_text), IntegralLit (il_value), So
 import GHC.Types.SrcLoc (BufSpan, GenLocated (L), RealSrcSpan, SrcSpan (RealSrcSpan), unLoc)
 import GHC.Types.Var (Id, varName)
 import Infector.Ghc.ExpressionForm (
+    Omission (PassOver, Skip),
     RenamedForm (InfixApplication, LeftSection, NotInfix, RightSection),
-    Shape,
     StatementForm (BindStatement, BodyStatement, LastStatement, LetStatement, NamedStatement, ParallelStatement, TransformStatement),
-    Treatment (Enter, PassOver, Skip),
+    Treatment (Enter, Omit),
     TypedForm (Application, Around, Case, Conditional, ConstructorUse, Do, Expansion, Lambda, Let, List, MultiWayIf, Named, Parenthesized, RecordConstruction, Sequence, Signature, Tuple, TypeApplication, Variable, Wrapped),
+    omission,
     treatment,
  )
 import Infector.Ghc.MethodDeclarations (MethodDeclarations, methodParent)
@@ -309,7 +310,7 @@ statement visit filters context site original = case statementForm original of
         rewrittenUsing <- expression visit context using
         rewrittenKey <- traverse (expression visit context) key
         pure $! rebuild rewrittenQualifiers rewrittenUsing rewrittenKey
-    NamedStatement shape -> treated visit site shape original (pure original)
+    NamedStatement shape -> omitted visit site (omission shape) original
   where
     parallelBlock :: ParStmtBlock GhcTc GhcTc -> TcM (ParStmtBlock GhcTc GhcTc)
     parallelBlock (ParStmtBlock extension qualifiers binders ret) = (\rewritten -> ParStmtBlock extension rewritten binders ret) <$!> statements visit filters context qualifiers
@@ -395,8 +396,10 @@ expressionBody visit context node@(L location body) = case typedForm body of
         fromWritten written = enterExpansion (writtenUses written visit) context
         enterExpansion action inner = rebuilt ((\(L _ rewritten) -> XExpr (ExpandedThingTc original rewritten)) <$!> expression action inner (L location expanded))
     ConstructorUse{} -> visitIdentifierOr skip
-    Named shape -> treated visit (getLocA node) shape node skip
-    Around shape inner enclose -> treated visit (getLocA node) shape node (rebuilt (enclose <$!> expression visit context inner))
+    Named shape -> omitted visit (getLocA node) (omission shape) node
+    Around shape inner enclose -> case treatment shape of
+        Enter -> rebuilt (enclose <$!> expression visit context inner)
+        Omit how -> omitted visit (getLocA node) how node
   where
     skip :: TcM (LHsExpr GhcTc)
     skip = pure node
@@ -457,10 +460,9 @@ expressionBody visit context node@(L location body) = case typedForm body of
                     , occurrenceRightSectionOperator = contextSectionOperator context == Just site
                     }
 
--- | The node as the treatment of its shape leaves it, where the action enters the node and the span gives its region.
-treated :: Visitor -> SrcSpan -> Shape -> node -> TcM node -> TcM node
-treated visit site shape node enter = case treatment shape of
-    Enter -> enter
+-- | The node as it stands, whose region is the span when the omission reports one.
+omitted :: Visitor -> SrcSpan -> Omission -> node -> TcM node
+omitted visit site how node = case how of
     PassOver -> pure node
     Skip reason -> node <$ visitSkipped visit reason site
 
