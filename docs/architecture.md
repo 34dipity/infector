@@ -1488,8 +1488,10 @@ When both files together exceed 67,108,864 bytes, which is 64 mebibytes, the CLI
 A run at or past its deadline at the same poll counts as `timeout`, and a run that ended before the poll keeps its own ending.
 The cap bounds every run with a deadline, including the concurrent baselines of the interference check, and the two isolated baselines run without it.
 A run can pass the cap by what it writes between two polls, which come up to ten milliseconds apart.
-After each isolated baseline, the request `CapturedBytes` adds the sizes of its two output files, and a file that the suite removed counts none.
-The campaign takes the larger of a suite's two baselines and compares it with the cap as the poll does.
+After each isolated baseline, the request `CapturedBytes` adds the sizes of the files at its two output paths, and a file that the suite removed counts none.
+The campaign takes the larger of a suite's two baselines and compares it with the cap by the rule of the poll.
+The poll takes the sizes from the files that it opened for the run.
+A suite that truncates, replaces, or removes its output gets no line, and its later runs can still end at the cap.
 A suite beyond the cap gets a progress line before the first mutant runs, and its reach and its deadline stay the same.
 The record [cap the captured output of a run at 64 mebibytes](adr/cap-the-captured-output-of-a-run-at-64-mebibytes.md) explains the value.
 
