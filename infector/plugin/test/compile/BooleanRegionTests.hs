@@ -116,7 +116,7 @@ booleanRegionTests harness =
                     [ "{-# LANGUAGE MultiWayIf #-}"
                     , "module Main (main) where"
                     , "import Control.Exception (PatternMatchFail (PatternMatchFail), evaluate, try)"
-                    , "decide, matched, chosen, repeated, kept :: Bool -> Bool -> Bool"
+                    , "decide, matched, chosen, repeated, mixed, kept :: Bool -> Bool -> Bool"
                     , "decide a b"
                     , "    | a && not b = True"
                     , "    | b && a = False"
@@ -125,14 +125,16 @@ booleanRegionTests harness =
                     , "chosen a b = if | a && not b -> True | b && a -> False"
                     , "repeated a b | a && a = True | b = False"
                     , "repeated _ _ = True"
+                    , "mixed a b | a && not b = True | True, b && a = False"
+                    , "mixed _ _ = True"
                     , "kept a _ | a = a | True = a"
                     , "main :: IO ()"
-                    , "main = mapM_ observe [function a b | function <- [decide, matched, chosen, repeated, kept], a <- [False, True], b <- [False, True]]"
+                    , "main = mapM_ observe [function a b | function <- [decide, matched, chosen, repeated, mixed, kept], a <- [False, True], b <- [False, True]]"
                     , "  where observe result = try (evaluate result) >>= putStrLn . either (\\(PatternMatchFail _) -> \"none\") show"
                     ]
                 write workspace = Program (workspaceRoot workspace) ["Main.hs"] [] <$ writeFile (workspaceRoot workspace </> "Main.hs") (unlines source)
             (manifest, runs, _) <- certifiedRuns harness O1 write
-            nub runs @?= [printing (concat [["True", "True", "True", "False"], ["True", "True", "True", "False"], ["none", "none", "True", "False"], ["True", "False", "True", "True"], ["False", "False", "True", "True"]])]
+            nub runs @?= [printing (concat [["True", "True", "True", "False"], ["True", "True", "True", "False"], ["none", "none", "True", "False"], ["True", "False", "True", "True"], ["True", "True", "True", "False"], ["False", "False", "True", "True"]])]
             sort (nub (map (canonical . Text.unpack . snd) (proofMembers "original" manifest))) @?= ["%?&/0[A]/0[A]Pt?/1[A]Pfu", "?00?t0f"]
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
@@ -422,7 +424,7 @@ expectedLines terms = [shown (outcome (\slot -> maybe (Failed slot) Value (choic
         Failed slot -> show slot
 
 {- | Writes the program of these terms into the workspace and gives it with its one module.
-A function writes two nested conditions as guards, whose failure falls through to a second equation, unless the second condition always holds.
+A function writes two nested conditions as guards, whose failure falls through to a second equation, unless the second condition is the constant @True@.
 -}
 written :: Workspace -> [Term] -> IO Program
 written workspace terms = do
