@@ -8,6 +8,7 @@ module Harness.Observation (
     Observation (..),
     Deadline (..),
     comparisonDeadline,
+    probeDeadline,
     observeRun,
     observeRuns,
     RunInPair (..),
@@ -50,6 +51,13 @@ The tests of the deadline itself use a deadline of their own, a fraction of a se
 -}
 comparisonDeadline :: Deadline
 comparisonDeadline = Deadline 60000000
+
+{- | The deadline of a run that a test expects to loop or to end at once: ten seconds.
+Every run that ended needed less than half a second on macOS arm64 while 73 runs shared 18 cores, so the deadline is 20 times that bound.
+A passing test waits for this deadline, so it's shorter than 'comparisonDeadline'.
+-}
+probeDeadline :: Deadline
+probeDeadline = Deadline 10000000
 
 {- | Runs the executable with these arguments and exactly this environment, and observes how the run ends.
 The child inherits no variable and gets an empty standard input, and the observer reads the bytes of both of its output streams in full, with no decoding.
