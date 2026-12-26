@@ -1075,6 +1075,7 @@ The suites there have numbers from 1 in the ascending order of their ids.
 
 `Infector.Core.Pipeline` holds the decisions that the adapter of `infector run` would otherwise make on its own.
 It reads the changed lines from the hunk headers of a patch and the commit from the output of `git rev-parse`.
+A file that `git ls-files` lists as untracked has a change on every line.
 A hunk header with a negative count or a number beyond `Int` fails the request for the changed lines.
 It reads the compiler from the answer of `cabal path`, and the library directory and the version from the settings of `ghc --info`.
 For one operating system, it names the candidate files of the plugin's shared library from the registration that `ghc-pkg describe` prints.
@@ -1489,6 +1490,8 @@ A suite that fails the check runs alone for the rest of the campaign.
 
 A run's deadline is the larger of a floor and a factor times that suite's baseline duration, measured on a monotonic clock.
 The runner uses a factor of 3 and a floor of 5 seconds.
+A deadline counts microseconds, and the clock counts nanoseconds.
+`Infector.Core.Duration` gives each unit a type of its own and holds every conversion between them.
 The native report counts a mutant under `timeout` if a run expired in isolation and no suite killed the mutant.
 
 ### Process supervision
