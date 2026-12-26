@@ -1077,7 +1077,7 @@ The suites there have numbers from 1 in the ascending order of their ids.
 It reads the changed lines from the hunk headers of a patch and the commit from the output of `git rev-parse`.
 A hunk header with a negative count or a number beyond `Int` fails the request for the changed lines.
 It reads the compiler from the answer of `cabal path`, and the library directory and the version from the settings of `ghc --info`.
-It names the candidate files of the plugin's shared library for one operating system.
+For one operating system, it names the candidate files of the plugin's shared library from the registration that `ghc-pkg describe` prints.
 It selects the plugin's unit from the plan of the bundled plugin's build.
 The adapter starts each process, checks its exit status, and tests which candidate file exists.
 The one cabal request comes from the run options, the project root, the session digest, and the path of the infector executable.
