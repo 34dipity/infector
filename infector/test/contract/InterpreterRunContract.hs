@@ -8,7 +8,7 @@ Each run has a deadline, so a stand-in that never ends fails its test.
 -}
 module InterpreterRunContract (interpreterRunTests) where
 
-import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, try)
 import Control.Monad (mfilter)
@@ -35,7 +35,7 @@ import Infector.Core.Result (RunEnding (ExceededOutputLimit, Passed, TimedOut))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
 import InterpreterTree (answer, answered, expectedBytes, namesIn, newCaseClock, readCaseClock, readFiveTimesMore, setCaseClock, superuser, withBase)
 import ProcessLock (exclusively)
-import StandInPipes (blockingLines, endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesReleased), blockingLines, endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
 import System.Posix.Files (fileSize, getFileStatus, setFileMode)
@@ -64,7 +64,7 @@ interpreterRunTests =
         , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
         , testCase "counts an output file that the suite removed by its path as its first action, and ends the suite and its children at the output cap" removedOutputCap
         , testCase "answers that a suite didn't start for an output file that the user can write and can't read, and no process ran" unreadableOutput
-        , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
+        , testCase "gives a suite that still runs its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
 
 -- | The arguments of the exact run, with a space, an empty argument, and a non-ASCII argument.
@@ -414,30 +414,22 @@ interruptedWait = withBase $ \base -> withStandInPipes base "interrupted" $ \pip
         Right (number, "") -> Just number
         _ -> Nothing
 
-{- | The test holds a pipe whose writing end a child could inherit, and it starts a stand-in that marks its start and sleeps for three seconds.
-While the stand-in still runs, the test closes its own writing end and reads the pipe.
-The read reaches the end within one second only when no child holds a copy of the writing end.
-The stand-in ends by itself, so an interpreter that passes the descriptor on leaves no process behind.
+{- | The test holds a pipe whose writing end a child could inherit, and it starts a stand-in that blocks until the test releases it.
+After the stand-in's start line, the test closes its own writing end and reads the pipe.
+The read reaches the end only when no child holds a copy of the writing end.
+The release follows the read, so the stand-in still runs when the end arrives.
 The whole case holds the process-wide lock, so no other test's child can inherit the pipe.
 -}
 noOtherDescriptor :: Assertion
-noOtherDescriptor = withBase $ \base -> exclusively $ do
+noOtherDescriptor = withBase $ \base -> withStandInPipes base "holding" $ \pipes -> exclusively $ do
     let suite = base </> "holding-suite"
-        started = base </> "started"
-    standIn suite [": > " <> quoted started, "exec /bin/sleep 3"]
+    standIn suite (blockingLines "holding" pipes)
     (readEnd, writeEnd) <- createPipe
     reader <- fdToHandle readEnd
-    finished <- newEmptyMVar
-    _ <- forkIO (try (perform (RunSuite (plainRun base suite []) (outputsIn base) id)) >>= putMVar finished)
-    running <- waitFor started (30 :: Int)
+    (_, result) <- inOwnThread (perform (RunSuite (plainRun base suite []) (outputsIn base) id))
+    startedWithin pipes >>= (@?= Just "holding")
     closeFd writeEnd
-    ended <- timeout 1000000 (ByteString.hGetContents reader)
-    result <- timeout (20 * 1000000) (takeMVar finished)
-    (running, ended, fmap (either (\(failure :: IOException) -> Left (show failure)) (either (Left . show) Right)) result)
-        @?= (True, Just "", Just (Right (Answered (Just (ExitedWith 0)))))
-  where
-    -- Whether the file appears, asked every tenth of a second for this many tries.
-    waitFor :: FilePath -> Int -> IO Bool
-    waitFor path tries = do
-        exists <- doesFileExist path
-        if exists then pure True else if tries <= 0 then pure False else threadDelay 100000 >> waitFor path (tries - 1)
+    held <- within (ByteString.hGetContents reader)
+    pipesReleased pipes
+    ending <- result
+    (held, ending) @?= (Just "", Just (Right (Right (Answered (Just (ExitedWith 0))))))
