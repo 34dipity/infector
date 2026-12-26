@@ -3,7 +3,7 @@
 {-# LANGUAGE PatternSynonyms #-}
 
 {- | The decisions that the adapter of @infector run@ would otherwise make on its own, each a pure function.
-The adapter only reads, writes, and starts processes, and these functions decide what it reads and writes.
+The adapter only reads, writes, and starts processes, and these functions decide what it reads and writes and what the output of a process says.
 -}
 module Infector.Core.Pipeline (
     CaptureEntries (..),
@@ -38,18 +38,25 @@ module Infector.Core.Pipeline (
     usableManifest,
     reportTargets,
     reportRequests,
+    MalformedHunkHeader (..),
+    changedRanges,
+    everyLine,
+    namedCommit,
 ) where
 
+import Control.Monad (guard)
 import Data.Bifunctor (first)
-import Data.Bits ((.&.))
+import Data.Bits (toIntegralSized, (.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.Char (isDigit)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Either (isRight)
 import Data.Kind (Type)
-import Data.List (sort)
+import Data.List (isPrefixOf, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -87,7 +94,7 @@ import Infector.Core.CampaignFailure (
     campaignExitStatus,
     renderCampaignFailure,
  )
-import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler))
+import Infector.Core.CampaignProgram (GitCommit, ProjectCompiler (ProjectCompiler))
 import Infector.Core.CaptureProtocol (CabalEnvironmentFailure (SnapshotWithoutVariables), Salt, Snapshot, cabalEnvironment, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), MinimumScore, PluginLocation (PluginLocation), ReportRequest (reportDestination), UsageError, renderMinimumScore, renderUsageError, usageText)
@@ -105,6 +112,7 @@ import Infector.Protocol.Manifest (Manifest, MutantRecord)
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath)
 import Infector.Protocol.Path (AbsolutePath, parseAbsolutePath)
 import Infector.Protocol.Session (Session, SessionDigest, mutableSourcePath, session)
+import Text.Read (readMaybe)
 
 -- | The entries of a run's capture directory, each kind in ascending order of the names.
 type CaptureEntries :: Type
@@ -409,3 +417,46 @@ reportTargets root reports = nubOrd (map reportDestination (reportRequests root 
 -- | Resolve report paths from the project root and keep their requested formats.
 reportRequests :: FilePath -> [ReportRequest] -> [ReportRequest]
 reportRequests root reports = nubOrd [entry{reportDestination = reportPath root (reportDestination entry)} | entry <- reports]
+
+-- | A hunk header that holds no two ranges of lines, as the patch wrote it.
+type MalformedHunkHeader :: Type
+newtype MalformedHunkHeader = MalformedHunkHeader String
+    deriving stock (Eq, Show)
+
+{- | The ranges of lines that a patch changed on the working tree side, each as its first and its last line, in the order of the patch.
+The patch is what @git diff@ writes without color for one commit and the working tree, and each line that starts with two at signs and a space is a hunk header.
+Git starts a line of file content with a plus sign, a minus sign, or a space and its note on a missing line feed with a backslash, so no content reads as a header.
+A header holds a minus sign and a range, a plus sign and a range, two more at signs, and then any text.
+A range is its first line and, after a comma, its count of lines, where a missing count is one line.
+A count of zero on the working tree side belongs to a hunk that only deletes lines, so it gives no range.
+Any other header fails with that header, as does one whose number holds anything but ASCII digits and one whose line or count is beyond 'Int'.
+A text without a header, such as an empty patch, gives no range.
+-}
+changedRanges :: String -> Either MalformedHunkHeader [(Int, Int)]
+changedRanges patch = catMaybes <$> traverse changed (filter ("@@ " `isPrefixOf`) (lines patch))
+  where
+    changed :: String -> Either MalformedHunkHeader (Maybe (Int, Int))
+    changed header = case words header of
+        "@@" : ('-' : before) : ('+' : after) : "@@" : _ | Just _ <- linesOf before, Just range <- linesOf after -> Right range
+        _ -> Left (MalformedHunkHeader header)
+
+    linesOf :: String -> Maybe (Maybe (Int, Int))
+    linesOf range = do
+        let (start, afterStart) = break (== ',') range
+        firstLine <- number start
+        count <- if null afterStart then Just 1 else number (drop 1 afterStart)
+        guard (count - 1 <= maxBound - firstLine)
+        pure (if count == 0 then Nothing else Just (firstLine, firstLine + count - 1))
+
+    number :: String -> Maybe Int
+    number digits
+        | all isDigit digits = readMaybe @Integer digits >>= toIntegralSized
+        | otherwise = Nothing
+
+-- | The ranges of a file that Git doesn't track, whose every line is a change.
+everyLine :: [(Int, Int)]
+everyLine = [(1, maxBound)]
+
+-- | Stands in for the reader of the commit that @git rev-parse@ prints, and refuses every output.
+namedCommit :: String -> Maybe GitCommit
+namedCommit _ = Nothing

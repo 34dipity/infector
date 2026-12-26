@@ -1,16 +1,14 @@
 module Infector.Adapter.GitDiff (changedLines, resolveCommit) where
 
-import Data.List (stripPrefix)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes)
 import Data.Text qualified as Text
 import Infector.Adapter.Supervisor (Ending (KilledAtOnce), Supervisor, diagnosedText)
 import Infector.Core.CampaignProgram (GitCommit (GitCommit))
+import Infector.Core.Pipeline (changedRanges, everyLine)
 import Infector.Protocol.MutantIdentity (SourcePath, renderSourcePath)
 import System.Exit (ExitCode (ExitSuccess))
 import System.Process (CreateProcess (cwd), proc)
-import Text.Read (readMaybe)
 
 {- | Runs @git@ with literal pathspecs in the root as a supervised child, and gives its exit code and its standard output.
 The end of a failed command's standard error reaches the user, as 'diagnosedText' says.
@@ -38,18 +36,6 @@ changedLines supervisor root (GitCommit commit) paths = Map.fromList <$> travers
             if null untracked
                 then do
                     patch <- checked ["diff", "--text", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", "--inter-hunk-context=0", commit, "--", file]
-                    maybe (ioError (userError "invalid Git hunk header")) (pure . catMaybes) (traverse newRange [words header | line <- lines patch, Just header <- [stripPrefix "@@ " line]])
-                else pure [(1, maxBound)]
+                    either (const (ioError (userError "invalid Git hunk header"))) pure (changedRanges patch)
+                else pure everyLine
         pure (path, ranges)
-
--- | A deletion-only hunk has no line on the working tree side.
-newRange :: [String] -> Maybe (Maybe (Int, Int))
-newRange (_ : ('+' : range) : "@@" : _) = do
-    let (startText, suffix) = break (== ',') range
-    start <- readMaybe startText
-    count <- case suffix of
-        [] -> Just 1
-        ',' : size -> readMaybe size
-        _ -> Nothing
-    pure (if count == 0 then Nothing else Just (start, start + count - 1))
-newRange _ = Nothing
