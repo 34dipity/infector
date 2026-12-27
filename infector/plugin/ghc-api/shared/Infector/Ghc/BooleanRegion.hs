@@ -314,7 +314,8 @@ switchMarkers guards node
 
 {- | Project the alternatives onto nested conditions that end at the failure of the last guard.
 A failure that a run can reach leaves the alternatives, so it takes an expression that no notation reads as a result.
-A last guard that always holds hides its failure, and @False@ keeps such a list in the Boolean notation.
+When the last guard always succeeds, its failure branch is unreachable.
+Using @False@ for that branch preserves the proofs for the list.
 -}
 guardedTree :: NonEmpty (LGRHS GhcTc (LHsExpr GhcTc)) -> Maybe (LHsExpr GhcTc)
 guardedTree (_ :| []) = Nothing
