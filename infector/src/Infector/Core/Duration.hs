@@ -1,6 +1,6 @@
 {-# LANGUAGE DerivingStrategies #-}
 
-{- | The two units in which a campaign measures time, and every conversion between them.
+{- | The 'Microseconds' and 'Nanoseconds' types and conversions between them.
 A deadline is a count of microseconds, and the monotonic clock counts nanoseconds.
 -}
 module Infector.Core.Duration (
