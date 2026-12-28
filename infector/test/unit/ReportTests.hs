@@ -61,7 +61,7 @@ import Infector.Protocol.Manifest (
     mutantRecordId,
  )
 import Infector.Protocol.MutantIdentity (MutantId, parseMutantId, parseOperatorId, parseSourcePath, renderMutantId, sourceSpan)
-import Infector.Protocol.SourceText (sourceText)
+import Infector.Protocol.SourceText (sourceText, spanUtf16Columns)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertEqual, assertFailure, testCase, (@?=))
 import ToolFixtures (readToolFixture)
@@ -160,6 +160,10 @@ reportTests =
             filter (Text.isPrefixOf "Test execution skipped") (render (Just identifier)) @?= ["Test execution skipped by ignore directive: Ties<U+000A>never <U+001B> occur."]
             filter (Text.isPrefixOf "Reached by:") (render (Just identifier)) @?= []
             render Nothing @?= ["infector: 1 ignored"]
+        , testCase "counts one code unit for U+FFFF and two for U+10000 in the report viewer" $ do
+            source <- maybe (assertFailure "invalid source") pure (sourceText (encodeUtf8 "\xFFFF\x10000"))
+            site <- valid (sourceSpan 1 2 1 3)
+            spanUtf16Columns source site @?= Just (2, 4)
         , testCase "renders complete lines on each side of a multiline edit" $ do
             path <- valid (parseSourcePath "Example.hs")
             let before :: Text

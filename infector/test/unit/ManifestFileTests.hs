@@ -28,7 +28,7 @@ import Infector.Core.ManifestFile (
     MemberStep (ArrayElement, MemberKey),
     decodeManifest,
  )
-import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
+import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, PeerProof, ProofInput), certifies, provesPair, provesRegion)
 import Infector.Protocol.Digest (digestOf, parseDigest)
 import Infector.Protocol.Manifest (
     IgnoreDirective (IgnoreDirective),
@@ -108,6 +108,16 @@ acceptedTests =
                     let identified = manifest{manifestOutcome = withProofInputs records (Map.singleton identifier [LocatedProof [1] "&00" "|00"])}
                     assertBool "selects schema 3" (ByteString.isInfixOf "\"schema\": 3" (encodeManifest identified))
                     decodeManifest (encodeManifest identified) @?= Right identified
+                    other <- valid (parseMutantId "4645e397e84d55e6")
+                    let simple = LocatedProof [1] "&00" "|00"
+                        path = LocatedProof [2] "%?tuv" "%?!fuv"
+                        plain = ProofInput 1 "&00" "|00"
+                        positions = manifest{manifestOutcome = withProofInputs records (Map.fromList [(identifier, [plain]), (other, [plain, simple])])}
+                        mixed = manifest{manifestOutcome = withProofInputs records (Map.fromList [(identifier, [simple]), (other, [simple, path])])}
+                    assertBool "selects schema 3 for one located proof among occurrence counts" (ByteString.isInfixOf "\"schema\": 3" (encodeManifest positions))
+                    decodeManifest (encodeManifest positions) @?= Right positions
+                    assertBool "selects schema 4 for one guarded path among simple proofs" (ByteString.isInfixOf "\"schema\": 4" (encodeManifest mixed))
+                    decodeManifest (encodeManifest mixed) @?= Right mixed
         , testCase "sorts ignore directives by source location and preserves stale directives with or without proof inputs" $ do
             golden <- goldenBytes
             manifest <- either (fail . show) pure (decodeManifest golden)
@@ -151,6 +161,24 @@ acceptedTests =
             certifies 2 [ProofInput 2 "&ff" "&tt"] @?= False
             certifies 1 [ProofInput 1 "8" "8"] @?= False
             certifies 1 [ProofInput 1 "0t" "0"] @?= False
+            certifies 1 [ProofInput 1 "0" "|0t"] @?= False
+        , testCase "requires a positive position in each region and two matching guarded paths for a pair" $ do
+            peer <- valid (parseMutantId "b7a283aa95a37618")
+            let pair = PeerProof peer [1] [1]
+            provesRegion (LocatedProof [1, 0] "t" "t") @?= False
+            provesPair (pair "%?tuu" "%?fuu") @?= False
+            provesPair (pair "t" "t") @?= False
+            provesPair (PeerProof peer [] [1] "%u" "%u") @?= False
+            provesPair (PeerProof peer [1] [] "%u" "%u") @?= False
+            provesPair (pair "%?tuv" "%?!fuv") @?= True
+        , testCase "distinguishes every slot and small signed constant in an affine term" $ do
+            let slots = map Text.singleton ['0' .. '7']
+                demand :: Text.Text -> Text.Text
+                demand slot = "&" <> slot <> "f"
+                agrees l r = certifies 1 [ProofInput 1 (demand l) (demand r)]
+                terms = slots <> ["[" <> Text.pack (show n) <> "]" | n <- [-9 .. 9 :: Int]]
+            [(l, r) | l <- slots, r <- slots, agrees l r] @?= [(slot, slot) | slot <- slots]
+            [(l, r) | l <- terms, r <- terms, provesRegion (LocatedProof [1] ("~" <> l) ("~" <> r))] @?= [(t, t) | t <- terms]
         , testCase "checks guarded paths with ordered demands and affine comparisons" $ do
             let agrees left right = certifies 1 [LocatedProof [1] left right]
             agrees "%?=01u?<01uu" "%?=01u?l01uu" @?= True
@@ -167,6 +195,8 @@ acceptedTests =
             agrees "%Cc01P<01uu" "%Cc01Pl01uu" @?= True
             agrees "%Cc01uP<01u" "%Cc01uPl01u" @?= False
             agrees "%?=01uv" "%?=01uu" @?= False
+            agrees "%?>01u?<01uv" "%?>01uCc01uvu" @?= True
+            agrees "%?>01u?<01uv" "%?>01uCc01uuv" @?= False
             agrees "~++01[0]" "~+-0[0]1" @?= True
             agrees "~+0-11" "~-0-11" @?= True
             agrees "~+01" "~+10" @?= False

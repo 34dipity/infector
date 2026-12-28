@@ -116,6 +116,13 @@ workspaceTests =
                 (show (typeOf recordedMicroseconds), show (typeOf holdsUnder), show (typeOf recordMicroseconds))
                     @?= ("Microseconds -> Nanoseconds -> RunEnding -> Microseconds", "Microseconds -> JournalRecord -> Bool", "JournalRecord -> Microseconds")
             , testCase "records a run's time rounded up to whole microseconds, and the deadline of a run that timed out" recordedTimes
+            , testCase "keeps a record but never reuses it without a deadline for its suite" $ do
+                record <- sampleRecord
+                present <- presentRuns
+                let inputs = recordInputs record
+                    executables = Map.singleton (recordSuite record) (Just (recordExecutable record))
+                keptRecords inputs executables present [record] @?= [record]
+                journalReuse inputs executables Map.empty present Nothing [record] @?= JournalReuse Map.empty [] []
             , testCase "keeps a record of a suite whose executable the campaign couldn't read, and takes none" unreadableExecutable
             , testProperty "reuses the same records of distinct pairs in any order of the journal" (property anyOrder)
             ]
