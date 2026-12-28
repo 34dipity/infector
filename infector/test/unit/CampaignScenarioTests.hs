@@ -239,6 +239,7 @@ campaignScenarioTests =
         , testGroup
             "progress"
             [ testCase "writes the phase lines before the baselines, each suite's line and the count after them, and each measured mutant's line after its run" measuredProgress
+            , testCase "reports only the time since each parallel run started" parallelProgress
             , testCase "writes a mutant's line after its last run in two suites and before the next mutant's first run" twoSuiteProgress
             , testCase "writes only the line after cabal for a campaign that starts no suite" progressWithoutSuites
             , testCase "writes the phase lines before a baseline that fails" progressBeforeFailedBaseline
@@ -297,6 +298,7 @@ campaignScenarioTests =
             , testCase "takes a missing working directory and an output file that can't be created as a suite that didn't start" failuresBeforeTheProcess
             , testCase "ends a campaign whose .gitignore or session file can't be written with the status 5 before cabal starts" unwritableWorkspace
             , testCase "runs cabal twice after the dry run for a package with an internal library, both times with the same wrapper flag, and completes the campaign" (internalLibraryRuns [])
+            , testCase "consults the plan when a library under test shares its package with an executable" mixedPackagePlan
             , testCase "builds before capture when only one of two packages has an internal library" (internalLibraryRuns ["support"])
             ]
         ]
@@ -1663,6 +1665,16 @@ measuredProgress = do
                 | (position, (mutant, status, line), time) <- zip3 ["1", "2", "3"] measured ["0.3 s", "1.0 s", "15.1 s"]
                 ]
 
+-- | A run takes two seconds even when another run advanced the clock before it started.
+parallelProgress :: Assertion
+parallelProgress = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    let durations :: Map.Map String Integer
+        durations = Map.fromList [(digits mutant, 2000000000) | mutant <- [killed, survived, notActivated]]
+    (_, world) <- campaign (layoutWorld values){worldDurations = durations} (arguments <> ["--jobs=2"])
+    [Text.takeEnd 6 line | line <- progressLog world, "infector: [" `Text.isPrefixOf` line] @?= replicate 3 " 2.0 s"
+
 {- | The project of two suites, whose first suite's baselines take 1 and 1.5 seconds and whose second suite's take 2 and 1 seconds.
 The mutants' clock readings fall back to the length of the log, so each mutant's time rounds to zero.
 -}
@@ -2134,6 +2146,16 @@ unwritableWorkspace = do
     let paths = [root </> "dist-infector/.gitignore", sessionFile values]
     results <- traverse (\path -> campaign ((layoutWorld values){worldUnwritable = Set.singleton path}) arguments) paths
     [(outcome, ranCabal world) | (outcome, world) <- results] @?= [(stopped (UnwritableFile path), False) | path <- paths]
+
+-- | The executable outside the test build has no source in the session.
+mixedPackagePlan :: Assertion
+mixedPackagePlan = do
+    values <- either assertFailure pure fixture
+    let description = descriptionWith ["layout-test"] <> "executable print-layout\n  main-is: Print.hs\n  build-depends: base\n  default-language: Haskell2010\n"
+        world = withEntry (root </> "layout.cabal") (Just (RegularFile description)) (layoutWorld values)
+    (outcome, after) <- campaign world arguments
+    snd (outcomeExit outcome) @?= UndetectedMutants
+    [take 3 run | RanCabal run _ _ <- worldLog after, "--dry-run" `elem` run] @?= [["test", "all:tests", "--dry-run"]]
 
 {- | A package whose one library is the internal library @helper@, which makes the campaign build the suites before it captures them.
 The wrapper flag belongs to each unit's configuration, so the build run carries the test run's flag, and cabal configures each unit once.

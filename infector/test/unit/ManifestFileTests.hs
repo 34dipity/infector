@@ -260,6 +260,15 @@ acceptedTests =
             agrees "#<x[0]" "#lx[0]" @?= False
             agrees "#-xx" "#[0]" @?= False
             agrees "#[1e8]" "#[1e8]" @?= False
+        , testCase "counts every decimal digit before reading an integer proof" $ do
+            let agrees x y = certifies 1 [LocatedProof [1] x y]
+                padded sign zeros = "#[" <> sign <> Text.replicate zeros "0" <> "1]"
+            agrees (padded "" 77) "#[1]" @?= True
+            agrees (padded "-" 77) "#[-1]" @?= True
+            agrees (padded "" 78) "#[1]" @?= False
+            agrees (padded "-" 78) "#[-1]" @?= False
+            agrees "#[ 1]" "#[1]" @?= False
+            agrees "#[0x1]" "#[1]" @?= False
         , testCase "enforces integer size, node and demand boundaries" $ do
             let agrees x y = certifies 1 [LocatedProof [1] x y]
                 literal :: Integer -> Text.Text
