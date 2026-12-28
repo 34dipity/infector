@@ -7,7 +7,7 @@ module CampaignScenarioTests (campaignScenarioTests) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink, Unreadable),
-    Event (Appended, DrewRandom, InterruptedWait, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, RemovedRuns, RemovedTemporary, ResolvedPath, Wrote, WroteDurably, WroteProgress),
+    Event (Appended, DrewRandom, InterruptedWait, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, RefreshedLibrary, RemovedRuns, RemovedTemporary, ResolvedPath, Wrote, WroteDurably, WroteProgress),
     Interruption (Interruption),
     RunView (viewEnvironment, viewExecutable),
     SuiteAct (SuiteAct),
@@ -75,6 +75,7 @@ import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants), exitStatusCode)
+import Infector.Core.InterfaceUsage (InterfaceUsage, readInterfaceUsage)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), Waited (Answered), signalName)
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
@@ -118,6 +119,7 @@ import LayoutProject (
     expectedReportWithRuns,
     fixture,
     groupedWorld,
+    internalLibraryPlan,
     interruptedGroupedReport,
     interruptedReport,
     layoutSource,
@@ -248,6 +250,15 @@ campaignScenarioTests =
             [ testCase "skips the runs of an ignored mutant serially, in parallel, and after an interruption, with its joined reasons and the stale directive" ignoredCampaign
             , testCase "runs no suite when directives ignore every selected mutant, and gives a requested ignored mutant's reasons" onlyIgnored
             , testCase "measures a mutant whose units disagree on its directive and reports both directives as stale" disagreeingUnits
+            , testCase "requires exactly 32 lowercase hexadecimal digits in source and dependency fingerprints" $ do
+                let response :: String -> String -> Maybe InterfaceUsage
+                    response source dependency = readInterfaceUsage (show (Just source, [("Layout.hs" :: FilePath, dependency)]))
+                    short = replicate 31 'a'
+                    valid = 'a' : short
+                isJust (response valid valid) @?= True
+                for_ [short, '0' : valid, 'A' : short, 'g' : short] $ \invalid -> do
+                    response invalid valid @?= Nothing
+                    response valid invalid @?= Nothing
             , testCase "measures a directive's mutant beside an interface without a manifest's evidence" unattestedDirective
             , testCase "groups no duplicate with an ignored representative" groupedIgnored
             ]
@@ -285,7 +296,8 @@ campaignScenarioTests =
             , testCase "ends a baseline and a mutant's run that didn't start with the status 5, naming the suite and its executable" suitesThatDidNotStart
             , testCase "takes a missing working directory and an output file that can't be created as a suite that didn't start" failuresBeforeTheProcess
             , testCase "ends a campaign whose .gitignore or session file can't be written with the status 5 before cabal starts" unwritableWorkspace
-            , testCase "runs cabal twice after the dry run for a package with an internal library, both times with the same wrapper flag, and completes the campaign" internalLibraryRuns
+            , testCase "runs cabal twice after the dry run for a package with an internal library, both times with the same wrapper flag, and completes the campaign" (internalLibraryRuns [])
+            , testCase "builds before capture when only one of two packages has an internal library" (internalLibraryRuns ["support"])
             ]
         ]
 
@@ -2125,10 +2137,11 @@ unwritableWorkspace = do
 
 {- | A package whose one library is the internal library @helper@, which makes the campaign build the suites before it captures them.
 The wrapper flag belongs to each unit's configuration, so the build run carries the test run's flag, and cabal configures each unit once.
+The plan can also include a public library in a second package.
 The campaign completes with the report of the default project.
 -}
-internalLibraryRuns :: Assertion
-internalLibraryRuns = do
+internalLibraryRuns :: [Text] -> Assertion
+internalLibraryRuns dependencies = do
     values <- either assertFailure pure fixture
     let description =
             encodeUtf8 . Text.unlines $
@@ -2144,20 +2157,29 @@ internalLibraryRuns = do
                 , "  type: exitcode-stdio-1.0"
                 , "  main-is: Main.hs"
                 , "  hs-source-dirs: test"
-                , "  build-depends: base, helper"
+                , "  build-depends: " <> Text.intercalate ", " ("base" : "helper" : dependencies)
                 , "  default-language: Haskell2010"
                 ]
-        (beforeLibrary, fromLibrary) = ByteString.breakSubstring "\"lib\"" (planWith [("layout-test", suiteExecutable)])
-        plan = beforeLibrary <> "\"lib:helper\"" <> ByteString.drop 5 fromLibrary
+        support = root </> "support"
+        supportPackage :: ByteString.ByteString
+        supportPackage = "cabal-version: 3.0\nname: support\nversion: 0\nlibrary\n  exposed-modules: Support\n  default-language: Haskell2010\n"
+        base = case dependencies of
+            [] -> layoutWorld values
+            _ ->
+                withEntry support (Just Directory)
+                    . withEntry (support </> "support.cabal") (Just (RegularFile supportPackage))
+                    . withEntry (support </> "Support.hs") (Just (RegularFile "module Support where\n"))
+                    $ layoutWorld values
         world =
-            withOutput "cache/plan.json" (Just (RegularFile plan))
+            withOutput "cache/plan.json" (Just (RegularFile (internalLibraryPlan dependencies)))
                 . withEntry (root </> "layout.cabal") (Just (RegularFile description))
-                $ layoutWorld values
+                $ base
         wrapper :: String
         wrapper = "--test-wrapper=/work/bin/infector"
-    (outcome, after) <- campaign world arguments
+    (outcome, after) <- campaign world (arguments <> if null dependencies then [] else ["--mutate-package", "layout"])
     snd (outcomeExit outcome) @?= UndetectedMutants
     Map.lookup "/work/report.json" (worldEntries after) @?= Just (RegularFile (expectedReport values))
+    [identifier | RefreshedLibrary _ _ identifier _ <- reverse (worldLog after)] @?= map (UnitId . (<> "-0-inplace")) ("layout" : dependencies)
     [take 2 run <> filter ("--test-wrapper=" `isPrefixOf`) run | RanCabal run _ _ <- reverse (worldLog after)]
         @?= [["test", "all:tests"], ["build", "all:tests", wrapper], ["test", "all", wrapper]]
 

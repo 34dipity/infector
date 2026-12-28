@@ -22,6 +22,7 @@ module LayoutProject (
     interruptedGroupedReport,
     reportWithAnnotations,
     groupedWorld,
+    internalLibraryPlan,
     planWith,
     actsOf,
     twoSuiteWorld,
@@ -296,27 +297,37 @@ manifestOf values path moduleName source records =
 
 -- | The plan of the project: the library and the test suites of one local package, each suite with its executable.
 planWith :: [(Text, FilePath)] -> ByteString
-planWith suites =
+planWith = layoutPlan "lib" []
+
+-- | The suite depends on an internal library and the public library of each named package.
+internalLibraryPlan :: [Text] -> ByteString
+internalLibraryPlan packages = layoutPlan "lib:helper" packages [("layout-test", suiteExecutable)]
+
+layoutPlan :: Text -> [Text] -> [(Text, FilePath)] -> ByteString
+layoutPlan library dependencies suites =
     Lazy.toStrict . encode $
         object
             [ "compiler-id" .= ("ghc-9.14.1" :: Text)
             , "arch" .= ("aarch64" :: Text)
             , "os" .= ("osx" :: Text)
-            , "install-plan" .= (unit "layout-0-inplace" "lib" Nothing : [unit ("layout-0-inplace-" <> name) ("test:" <> name) (Just executable) | (name, executable) <- suites] :: [Value])
+            , "install-plan" .= (libraries <> tests)
             ]
   where
-    unit :: Text -> Text -> Maybe FilePath -> Value
-    unit identifier component binFile =
+    libraries = layout "layout-0-inplace" library Nothing : [unit name (root </> Text.unpack name) (name <> "-0-inplace") "lib" Nothing | name <- dependencies]
+    tests = [layout ("layout-0-inplace-" <> name) ("test:" <> name) (Just executable) | (name, executable) <- suites]
+    layout = unit "layout" (root <> "/.")
+    unit :: Text -> FilePath -> Text -> Text -> Maybe FilePath -> Value
+    unit package directory identifier component binFile =
         object $
             [ "id" .= identifier
-            , "pkg-name" .= ("layout" :: Text)
+            , "pkg-name" .= package
             , "type" .= ("configured" :: Text)
             , "style" .= ("local" :: Text)
-            , "pkg-src" .= object ["type" .= ("local" :: Text), "path" .= (root <> "/.")]
-            , "dist-dir" .= (root </> "dist-infector/build/layout-0")
+            , "pkg-src" .= object ["type" .= ("local" :: Text), "path" .= directory]
+            , "dist-dir" .= (root </> "dist-infector/build" </> (Text.unpack package <> "-0"))
             , "component-name" .= component
             ]
-                <> maybe [] (\path -> ["depends" .= ["layout-0-inplace" :: Text], "bin-file" .= path]) binFile
+                <> maybe [] (\path -> ["depends" .= map (<> "-0-inplace") ("layout" : dependencies), "bin-file" .= path]) binFile
 
 {- | The report's bytes of a campaign with these suites by id and plan executable, each with cabal's three changes, and each mutant with its default status.
 The report names each executable as cabal spelled it when it started the suite.

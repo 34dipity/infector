@@ -48,6 +48,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Infector.Core.BuildPlan (UnitId)
 import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
     Program (Finish, Perform),
@@ -232,6 +233,7 @@ data Event
     | -- | The removal of the temporary file of a durable write of the file at this path.
       RemovedTemporary FilePath
     | Appended FilePath ByteString Bool
+    | RefreshedLibrary FilePath Text UnitId FilePath
     | RanCabal [String] [(String, String)] FilePath
     | ListedEntries FilePath
     | ListedDirectories FilePath
@@ -370,7 +372,7 @@ answer world step = case step of
                 )
     RegularFilesInSubtrees directory outputs continue ->
         answer world (RegularFilesBelow directory (continue . filter (\path -> any (\output -> (output <> "/") `isPrefixOf` path) outputs)))
-    RefreshCabalRegistration _ _ _ _ next -> pure (next, world)
+    RefreshCabalRegistration build compiler identifier directory next -> pure (next, logged (RefreshedLibrary build compiler identifier directory) world)
     ResolveGitCommit _ _ continue -> waitFor "ResolveGitCommit" continue (Left "the scenario supplied no Git revision")
     ReadChangedLines _ _ _ continue -> waitFor "ReadChangedLines" continue (Left "the scenario supplied no Git changes")
     MonotonicNanoseconds continue -> case worldClock world of
