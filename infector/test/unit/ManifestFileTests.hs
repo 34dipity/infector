@@ -28,7 +28,16 @@ import Infector.Core.ManifestFile (
     MemberStep (ArrayElement, MemberKey),
     decodeManifest,
  )
-import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, PeerProof, ProofInput), certifies, provesPair, provesRegion)
+import Infector.Protocol.BooleanProof (
+    ProofInput (LocatedProof, PeerProof, ProofInput),
+    RuleScope (RuleScope),
+    certifies,
+    certifiesPair,
+    encodeRuleScope,
+    provesPair,
+    provesRegion,
+    readRuleScope,
+ )
 import Infector.Protocol.Digest (digestOf, parseDigest)
 import Infector.Protocol.Manifest (
     IgnoreDirective (IgnoreDirective),
@@ -154,6 +163,16 @@ acceptedTests =
             certifies 2 [at [1, 3]] @?= False
             certifies 2 [at [1], at []] @?= False
             certifies 0 [] @?= False
+        , testCase "rejects a rule scope from another build or session" $ do
+            let build = digestOf "compiler plugin"
+                session = sessionDigest "original session"
+                bytes = encodeRuleScope build session (RuleScope False (Just ["package"]))
+                observed plugin run = do
+                    RuleScope disabled imports <- readRuleScope plugin run bytes
+                    pure (disabled, imports)
+            observed build session @?= Just (False, Just ["package"])
+            observed (digestOf "different plugin") session @?= Nothing
+            observed build (sessionDigest "different session") @?= Nothing
         , testCase "requires bounded complete evidence for all simultaneous edits" $ do
             certifies 1 [ProofInput 1 "&00" "|00"] @?= True
             certifies 1 [ProofInput 1 "&f&0f" "|f&0f"] @?= False
@@ -162,6 +181,8 @@ acceptedTests =
             certifies 1 [ProofInput 1 "8" "8"] @?= False
             certifies 1 [ProofInput 1 "0t" "0"] @?= False
             certifies 1 [ProofInput 1 "0" "|0t"] @?= False
+            certifies 1 [ProofInput 1 "&0f" "f"] @?= False
+            certifies 1 [ProofInput 1 "f" "&0f"] @?= False
         , testCase "requires a positive position in each region and two matching guarded paths for a pair" $ do
             peer <- valid (parseMutantId "b7a283aa95a37618")
             let pair = PeerProof peer [1] [1]
@@ -171,6 +192,10 @@ acceptedTests =
             provesPair (PeerProof peer [] [1] "%u" "%u") @?= False
             provesPair (PeerProof peer [1] [] "%u" "%u") @?= False
             provesPair (pair "%?tuv" "%?!fuv") @?= True
+            let first = pair "%u" "%u"
+                second = PeerProof peer [2] [2] "%?tuv"
+            certifiesPair peer 2 2 [first, second "%?!fuv"] @?= True
+            certifiesPair peer 2 2 [first, second "%?fuv"] @?= False
         , testCase "distinguishes every slot and small signed constant in an affine term" $ do
             let slots = map Text.singleton ['0' .. '7']
                 demand :: Text.Text -> Text.Text
@@ -200,6 +225,9 @@ acceptedTests =
             agrees "~++01[0]" "~+-0[0]1" @?= True
             agrees "~+0-11" "~-0-11" @?= True
             agrees "~+01" "~+10" @?= False
+            agrees "~[1]" "~[2]" @?= False
+            agrees "~[-1]" "~[-2]" @?= False
+            agrees "~0" "~+00" @?= False
             agrees "~+08" "~+08" @?= False
             let nested = "%?" <> Text.replicate 64 "!" <> "tuu"
             agrees nested nested @?= False
@@ -223,6 +251,8 @@ acceptedTests =
             let agrees x y = certifies 1 [LocatedProof [1] x y]
             certifies 1 [ProofInput 1 "@?0u?0uu" "@?0u?0vu"] @?= False
             certifies 1 [ProofInput 1 "#+x[0]" "#-x[0]"] @?= False
+            agrees "@?fuu" "@u" @?= False
+            agrees "@?fuv" "@v" @?= False
             agrees "@?0u?0uu" "@?0u?0vu" @?= True
             agrees "@?0u?0uu" "@?0v?0uu" @?= False
             agrees "#+x[0]" "#-x[0]" @?= True
