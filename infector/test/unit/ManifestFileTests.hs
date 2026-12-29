@@ -260,6 +260,19 @@ acceptedTests =
             agrees "#<x[0]" "#lx[0]" @?= False
             agrees "#-xx" "#[0]" @?= False
             agrees "#[1e8]" "#[1e8]" @?= False
+        , testCase "keeps opaque leaves distinct from a false guard in either branch" $ do
+            let agrees x y = certifies 1 [LocatedProof [1] x y]
+            agrees "%?tvPf" "%?fvPf" @?= False
+            agrees "%?tPfv" "%?fPfv" @?= False
+            agrees "%?tvPf" "%?tvPt" @?= True
+            agrees "%?fPfv" "%?fPtv" @?= True
+        , testCase "requires equal slopes and offsets for integer proofs" $ do
+            let agrees x y = certifies 1 [LocatedProof [1] x y]
+            agrees "#+x[1]" "#+[1]x" @?= True
+            agrees "#+x[1]" "#++xx[1]" @?= False
+            agrees "#+x[1]" "#+x[2]" @?= False
+            agrees "#<+x[1][0]" "#<++xx[1][0]" @?= False
+            agrees "#<+x[1][0]" "#<+x[2][0]" @?= False
         , testCase "counts every decimal digit before reading an integer proof" $ do
             let agrees x y = certifies 1 [LocatedProof [1] x y]
                 padded sign zeros = "#[" <> sign <> Text.replicate zeros "0" <> "1]"
