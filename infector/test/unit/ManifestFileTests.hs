@@ -182,6 +182,7 @@ acceptedTests =
             certifies 1 [ProofInput 1 "&f&0f" "|f&0f"] @?= False
             certifies 2 [ProofInput 1 "&00" "|00"] @?= False
             certifies 2 [ProofInput 2 "&ff" "&tt"] @?= False
+            certifies 2 [LocatedProof [1] "t" "t", LocatedProof [2] "t" "f"] @?= False
             certifies 1 [ProofInput 1 "8" "8"] @?= False
             certifies 1 [ProofInput 1 "0t" "0"] @?= False
             certifies 1 [ProofInput 1 "0" "|0t"] @?= False
@@ -210,6 +211,7 @@ acceptedTests =
                 terms = slots <> ["[" <> Text.pack (show n) <> "]" | n <- [-9 .. 9 :: Int]]
             [(l, r) | l <- slots, r <- slots, agrees l r] @?= [(slot, slot) | slot <- slots]
             [(l, r) | l <- terms, r <- terms, provesRegion (LocatedProof [1] ("~" <> l) ("~" <> r))] @?= [(t, t) | t <- terms]
+            provesRegion (LocatedProof [1] "~[ 0]" "~[0]") @?= False
         , testCase "checks guarded paths with ordered demands and affine comparisons" $ do
             let agrees left right = certifies 1 [LocatedProof [1] left right]
             agrees "%?=01u?<01uu" "%?=01u?l01uu" @?= True

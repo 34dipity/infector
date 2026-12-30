@@ -34,6 +34,7 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word8)
+import Infector.BundledPlugin (bundledPluginBuild)
 import Infector.Core.BuildPlan (UnitId (UnitId), decodeBuildPlan)
 import Infector.Core.CabalInvocation (CabalTestRequest (CabalTestRequest), cabalTestArguments, cabalTestCommands)
 import Infector.Core.Campaign (packageShape)
@@ -97,6 +98,7 @@ import Infector.Core.Workspace (
     runDirectory,
     runsDirectory,
  )
+import Infector.Protocol.BooleanProof (RuleScope (RuleScope), encodeRuleScope)
 import Infector.Protocol.Digest (digestOf, renderDigest)
 import Infector.Protocol.Manifest (IgnoreDirective (IgnoreDirective), Instrumentation (Instrumentation), Manifest (manifestOutcome, manifestPlugin, manifestSession, manifestUnit), ModuleOutcome (Instrumented, InternalError), PluginIdentity (PluginIdentity), encodeManifest, withIgnoreDirectives)
 import Infector.Protocol.MutantIdentity (MutantId, parseSourcePath, renderMutantId, sourceSpan)
@@ -108,7 +110,7 @@ import Infector.Protocol.Session (
     sessionDigest,
  )
 import LayoutProject (
-    Fixture (fixtureIds, fixtureLayout, fixtureOther, fixtureRecords, fixtureRun, fixtureSession),
+    Fixture (fixtureDigest, fixtureIds, fixtureLayout, fixtureOther, fixtureRecords, fixtureRun, fixtureSession),
     actsOf,
     arguments,
     completedReport,
@@ -125,6 +127,7 @@ import LayoutProject (
     layoutSource,
     layoutWorld,
     manifestOf,
+    mixedLibraryPlan,
     otherSource,
     planWith,
     projectWorld,
@@ -2156,6 +2159,9 @@ mixedPackagePlan = do
     (outcome, after) <- campaign world arguments
     snd (outcomeExit outcome) @?= UndetectedMutants
     [take 3 run | RanCabal run _ _ <- worldLog after, "--dry-run" `elem` run] @?= [["test", "all:tests", "--dry-run"]]
+    let mixed = withOutput "cache/plan.json" (Just (RegularFile mixedLibraryPlan)) world
+    (_, together) <- campaign mixed arguments
+    [identifier | RefreshedLibrary _ _ identifier _ <- worldLog together] @?= [UnitId "layout-0-inplace"]
 
 {- | A package whose one library is the internal library @helper@, which makes the campaign build the suites before it captures them.
 The wrapper flag belongs to each unit's configuration, so the build run carries the test run's flag, and cabal configures each unit once.
@@ -2419,19 +2425,29 @@ groupedInterrupted = do
         grouped = arguments <> ["--group-duplicates"]
         concurrent = grouped <> ["--jobs=3"]
         baselines result = length [() | RanSuite view _ _ <- worldLog result, Nothing <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
+        announcements result = [(identifier, status) | WroteProgress written <- reverse (worldLog result), line <- written, "infector:" : position : status : _ : identifier : _ <- [Text.words line], "[" `Text.isPrefixOf` position]
     (_, whole) <- campaign world grouped
     mutantRuns whole @?= [(suiteId, digits first), (suiteId, digits third)]
+    let other :: FilePath
+        other = "build/layout-0/build/Other.hi"
+        witness = other <> ".infector-rules"
+        scope = encodeRuleScope bundledPluginBuild (fixtureDigest values) (RuleScope False Nothing)
+        interface = interfaceResponse Nothing [(root </> "dist-infector" </> witness, scope)]
+        altered = withOutput other (Just (RegularFile interface)) (withOutput witness (Just (RegularFile scope)) world)
+    (_, unpaired) <- campaign altered grouped
+    mutantRuns unpaired @?= [(suiteId, digits mutant) | mutant <- [first, second, third]]
     (_, parallel) <- campaign world concurrent
     (reportOf parallel, sort (mutantRuns parallel)) @?= (reportOf whole, mutantRuns whole)
     -- Only two of the three mutants can run at once.
     baselines parallel @?= 4
+    sort (map fst (announcements parallel)) @?= map renderMutantId [first, second, third]
     let dependent = withActs suiteExecutable ((Nothing, SuiteAct (map digits [first, second]) (Just (ExitedWith 0))) : drop 1 acts) world
     (_, waiting) <- campaign dependent concurrent
     (baselines waiting, mutantRuns waiting) @?= (2, [(suiteId, digits first)])
     (outcome, after) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole + 1) world) grouped
     let decided = Map.fromList [(first, Killed), (second, Duplicate), (third, Pending), (unreached, NotReached)]
         statuses = [Map.findWithDefault Pending mutant decided | mutant <- fixtureIds values]
-        streamed = [(identifier, status) | WroteProgress written <- reverse (worldLog after), line <- written, "infector:" : position : status : _ : identifier : _ <- [Text.words line], "[" `Text.isPrefixOf` position]
+        streamed = announcements after
     outcome @?= CampaignInterrupted Interrupt (DuringMutantRuns ReuseJournal (summarize statuses) 3)
     reportOf after @?= Just (RegularFile (interruptedGroupedReport values Interrupt (Map.singleton second first) statuses [[(suiteId, Killed) | mutant == first] | mutant <- fixtureIds values]))
     map fst streamed @?= map renderMutantId [first, second]

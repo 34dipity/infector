@@ -43,9 +43,11 @@ import Infector.Core.CommandLine (
     parseMinimumScore,
     renderMinimumScore,
     renderUsageError,
+    replayCommand,
     usageText,
  )
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
+import Infector.Protocol.MutantIdentity (parseMutantId)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
@@ -60,6 +62,12 @@ commandLineTests =
             assertBool "help lists the supported commands" (not ("infector prove" `Text.isInfixOf` usageText))
         , testCase "lists the version flag in the usage text" $
             filter (`Text.isInfixOf` usageText) versionUsage @?= versionUsage
+        , testCase "quotes a plugin path that ends in a line feed for replay" $ do
+            identifier <- either (const (assertFailure "expected a valid mutant id")) pure (parseMutantId "0123456789abcdef")
+            let options = (runOptions []){optionPlugin = Just (PluginLocation "/work/db\n" (UnitId "infector-plugin-0-inplace"))}
+                command = replayCommand options identifier
+            assertBool "replay reconstructs the plugin path in the shell" ("sh -c " `Text.isPrefixOf` command)
+            assertBool "the command stays on one line" (not (Text.any (== '\n') command))
         , testCase "gives the user guide its fenced block of the usage text byte for byte" $
             assertGuideBlocks "## Look up an option" [usageText]
         , testGroup
