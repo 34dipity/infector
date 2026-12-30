@@ -114,7 +114,16 @@ run = [
   ] },
   { task = "advisories" },
   { task = "test:compilers" },
+  { task = "test:core-mutations" },
 ]
+
+[tasks."test:core-mutations"]
+description = "Measure the infector package with its unit suite and require a score of at least 73 percent"
+run = '''
+cabal run -v0 --builddir=dist-newstyle/core-campaign infector:exe:infector -- \
+  run --mutate-package infector --suite infector:test:infector-test \
+  --jobs 2 --min-score 73 --report json=dist-infector/core.json
+'''
 
 [tasks."test:report-schema"]
 description = "Validate the encoded Stryker fixtures of a completed and an interrupted campaign against the published schema"
