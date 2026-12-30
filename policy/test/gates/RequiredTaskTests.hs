@@ -55,11 +55,12 @@ requiredTaskTests =
             map
                 (\edit -> isRight (scriptOf (edit configuration)))
                 [ id
+                , Text.replace "[tasks.\"check:ci\"]" "[tasks.\"check:ci-extra\"]"
                 , Text.replace "''',\n" "''',\n  \"zizmor .github\",\n"
                 , Text.replace "run = [\n  '''" "shell = \"bash -c\"\nrun = [\n  '''"
                 , Text.replace "'''" "\"\"\""
                 ]
-                @?= [True, False, False, False]
+                @?= [True, False, False, False, False]
         , testCase "counts every gate as one that the required task restates or as one that the compiled command alone runs" $
             sort (map (gateNameText . gateName) restated <> gatesThatTheCompiledCommandAloneRuns) @?= sort (map (gateNameText . gateName) gates)
         ]
@@ -107,6 +108,13 @@ run commandLine = case break (== "--") (drop 1 commandLine) of
 requiredScript :: Environment -> IO String
 requiredScript environment = either assertFailure pure . scriptOf . decodeUtf8Lenient =<< ByteString.readFile (repositoryRoot environment </> "mise.toml")
 
+-- | The lines of one named task before the next table begins.
+taskTable :: Text -> Text -> Text
+taskTable name = Text.unlines . takeWhile (not . Text.isPrefixOf "[") . drop 1 . dropWhile (/= heading) . Text.lines
+  where
+    heading :: Text
+    heading = "[tasks.\"" <> name <> "\"]"
+
 {- | The script of the task @check:ci@ in the text of a @mise.toml@, or the table of a task in a form that the cases can't run.
 The form that they run holds a description and a list of one literal string before references to other tasks.
 A second command, another key, or another quotation would start runs that the comparison never reaches.
@@ -117,7 +125,7 @@ scriptOf configuration = case Text.splitOn "'''" table of
     _ -> Left ("the task check:ci holds another command, another key, or no single literal script:\n" <> Text.unpack table)
   where
     table :: Text
-    table = Text.unlines . takeWhile (not . Text.isPrefixOf "[") . drop 1 . dropWhile (/= "[tasks.\"check:ci\"]") . Text.lines $ configuration
+    table = taskTable "check:ci" configuration
 
     known :: Text -> Bool
     known line = Text.strip line `elem` ["", "run = [", ",", "]"] || any (`Text.isPrefixOf` Text.strip line) ["description = ", "{ task = "]
@@ -129,7 +137,11 @@ It inherits the temporary directory alone, so the shell names its working direct
 A list of files beyond the limit of @xargs@ would split one run of the script in two.
 -}
 taskRuns :: FilePath -> FilePath -> String -> [(String, Int)] -> IO (Either String [Run])
-taskRuns scratch repository script tools = do
+taskRuns scratch repository script tools = fmap (sort . map run) <$> taskCommands scratch repository script tools
+
+-- | Preserve all arguments in invocation order, including the arguments of a command that Cabal starts.
+taskCommands :: FilePath -> FilePath -> String -> [(String, Int)] -> IO (Either String [[String]])
+taskCommands scratch repository script tools = do
     createDirectory standIns
     ByteString.writeFile recorded ""
     for_ tools $ \(tool, ending) -> do
@@ -145,7 +157,7 @@ taskRuns scratch repository script tools = do
     when (tracked /= ExitSuccess) (assertFailure ("git could not track the files of the scratch repository: " <> refusal))
     (status, _, errors) <- inRepository script
     commandLines <- map (map Text.unpack . Text.lines) . Text.splitOn "\n\n" . decodeUtf8Lenient <$> ByteString.readFile recorded
-    pure (if status == ExitSuccess then Right (sort [run commandLine | commandLine <- commandLines, not (null commandLine)]) else Left (show status <> ": " <> errors))
+    pure (if status == ExitSuccess then Right (filter (not . null) commandLines) else Left (show status <> ": " <> errors))
   where
     standIns :: FilePath
     standIns = scratch </> "tools"
