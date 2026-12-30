@@ -127,6 +127,10 @@ acceptedTests =
                     decodeManifest (encodeManifest positions) @?= Right positions
                     assertBool "selects schema 4 for one guarded path among simple proofs" (ByteString.isInfixOf "\"schema\": 4" (encodeManifest mixed))
                     decodeManifest (encodeManifest mixed) @?= Right mixed
+                    let peer = PeerProof other [1] [1] "%u" "%u"
+                        paired = manifest{manifestOutcome = withProofInputs records (Map.singleton identifier [peer])}
+                    assertBool "selects schema 4 for a peer alone" (ByteString.isInfixOf "\"schema\": 4" (encodeManifest paired))
+                    decodeManifest (encodeManifest paired) @?= Right paired
         , testCase "sorts ignore directives by source location and preserves stale directives with or without proof inputs" $ do
             golden <- goldenBytes
             manifest <- either (fail . show) pure (decodeManifest golden)
@@ -196,6 +200,8 @@ acceptedTests =
                 second = PeerProof peer [2] [2] "%?tuv"
             certifiesPair peer 2 2 [first, second "%?!fuv"] @?= True
             certifiesPair peer 2 2 [first, second "%?fuv"] @?= False
+            certifies 1 [LocatedProof [1] "&00" "|00", first] @?= True
+            certifies 1 [first] @?= False
         , testCase "distinguishes every slot and small signed constant in an affine term" $ do
             let slots = map Text.singleton ['0' .. '7']
                 demand :: Text.Text -> Text.Text
@@ -231,6 +237,13 @@ acceptedTests =
             agrees "~+08" "~+08" @?= False
             let nested = "%?" <> Text.replicate 64 "!" <> "tuu"
             agrees nested nested @?= False
+        , testCase "accepts Boolean terms and guarded paths up to and including 64 tokens" $ do
+            let accepted term = certifies 1 [LocatedProof [1] term term]
+                negated n = Text.replicate n "!" <> "t"
+            accepted (negated 63) @?= True
+            accepted (negated 64) @?= False
+            accepted ("%?" <> negated 60 <> "uu") @?= True
+            accepted ("%?" <> negated 61 <> "uu") @?= False
         , localOption (mkTimeout 5000000) . testCase "restricts comparison outcomes along reachable paths behind fourteen short-circuit tests" $ do
             let prefix = "%?" <> foldMap (\n -> "|=0[" <> Text.pack (show n) <> "]") [1 .. 14 :: Int]
                 path predicate = prefix <> predicate <> "uu"

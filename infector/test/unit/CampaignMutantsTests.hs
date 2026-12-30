@@ -69,6 +69,9 @@ campaignMutantsTests =
             check [witness (ls <> ls) rs] (Map.keysSet keys) @?= Right Set.empty
             check [witness ls (drop 1 rs)] (Map.keysSet keys) @?= Right Set.empty
             check [witness ls rs] (Set.singleton right) @?= Right Set.empty
+            let self = PeerProof left ls ls "%?!>0[4]uu" "%?l0[4]uu"
+                single = campaignInventory (fixtureSession fixture) (fixtureHashes fixture) [("a", Just (installed [self])), ("other", Just (otherManifest fixture))]
+            (\inventory -> certifiedPairs inventory (digestOf "plugin build") (Map.keysSet keys)) <$> single @?= Right Set.empty
         , testCase "requires matching proofs in every unit with the switch" $ do
             fixture <- campaign
             let firstRecord = fixtureFirst fixture
