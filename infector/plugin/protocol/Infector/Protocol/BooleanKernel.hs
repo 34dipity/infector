@@ -88,6 +88,7 @@ eqb b1 b2 =
                 Prelude.True -> Prelude.False
                 Prelude.False -> Prelude.True
 
+-- | A positive integer in binary with the low bit on the outside.
 data Positive
     = XI Positive
     | XO Positive
@@ -114,6 +115,7 @@ positive_rec ::
 positive_rec =
     positive_rect
 
+-- | A signed integer with a separate constructor for zero.
 data Z
     = Z0
     | Zpos Positive
@@ -889,6 +891,7 @@ compare_paths ::
 compare_paths key_eq step env init equal l r =
     compare_from key_eq step l r env init init equal
 
+-- | One of the eight input positions shared by the two expressions.
 data Slot
     = A
     | B
@@ -953,6 +956,7 @@ slot_eq x y =
         x
         y
 
+-- | A Boolean expression with ordered tests and conditional branches.
 data Expr
     = Literal Prelude.Bool
     | InputVar Slot
@@ -1234,6 +1238,7 @@ within_node_limit count =
             )
         )
 
+-- | Check whether two bounded Boolean expressions agree on the result and input demands.
 equivalent :: Expr -> Expr -> Prelude.Bool
 equivalent l r =
     (Prelude.&&)
@@ -1243,10 +1248,12 @@ equivalent l r =
         )
         (boolean_search l r)
 
+-- | A selection of certified mutants and any mutants that still need measurements.
 data Plan id
     = SkipSuites (([]) id)
     | RunBaselines (([]) id) id (([]) id)
 
+-- | Partition the selection and request baselines when a mutant needs measurement.
 schedule :: (a1 -> Prelude.Bool) -> (([]) a1) -> Plan a1
 schedule certified selected =
     case partition certified selected of
@@ -1255,6 +1262,7 @@ schedule certified selected =
                 ([]) -> SkipSuites proven
                 (:) first remaining -> RunBaselines proven first remaining
 
+-- | Check for a positive count and the complete sequence of positions from one to the count.
 exact_positions :: Prelude.Integer -> (([]) Prelude.Integer) -> Prelude.Bool
 exact_positions count positions =
     (Prelude.&&)
@@ -1270,6 +1278,7 @@ exact_positions count positions =
             Prelude.False -> Prelude.False
         )
 
+-- | A tree of Boolean tests whose leaves identify opaque results.
 data Choice
     = Opaque Prelude.Integer
     | Decide Expr Choice Choice
@@ -1298,6 +1307,7 @@ choice_nodes c =
                     (choice_nodes no)
                 )
 
+-- | Check whether two bounded trees select the same leaf and demand the same inputs.
 equivalent_branches :: Choice -> Choice -> Prelude.Bool
 equivalent_branches l r =
     (Prelude.&&)
@@ -1307,18 +1317,21 @@ equivalent_branches l r =
         )
         (boolean_paths (Prelude.==) (choice_decisions l) (choice_decisions r))
 
+-- | An integer expression with one argument, constants, addition, and subtraction.
 data Number
     = Argument
     | Constant Z
     | Plus Number Number
     | Minus Number Number
 
+-- | A strict or inclusive lower or upper comparison.
 data Boundary
     = Less
     | AtMost
     | Greater
     | AtLeast
 
+-- | An integer quantity or a comparison of two quantities.
 data Calculation
     = Quantity Number
     | Compare Boundary Number Number
@@ -1400,6 +1413,7 @@ compare_lines op l r op' l' r' =
                     (no_integer_zero first)
                 )
 
+-- | Check whether two quantities or two comparisons agree for every integer argument.
 integer_equivalent :: Calculation -> Calculation -> Prelude.Bool
 integer_equivalent l r =
     case l of
@@ -1412,6 +1426,7 @@ integer_equivalent l r =
                 Quantity _ -> Prelude.False
                 Compare op' c d -> compare_lines op a b op' c d
 
+-- | An integer expression over input slots and constants with addition and subtraction.
 data Scalar
     = Bound Slot
     | Whole Z
@@ -1514,6 +1529,7 @@ zero_possible f =
             Prelude.True -> eqb1 (fst f) Z0
             Prelude.False -> eqb1 (modulo (fst f) g) Z0
 
+-- | One of six comparisons of two scalar expressions.
 data Relation_kind
     = Below
     | Through
@@ -1544,6 +1560,7 @@ matches op c =
             Eq -> Prelude.False
             _ -> Prelude.True
 
+-- | A guard with comparisons, negation, and short-circuit connectives.
 data Predicate
     = Truth Prelude.Bool
     | Relation Relation_kind Scalar Scalar
@@ -1551,6 +1568,7 @@ data Predicate
     | BothOf Predicate Predicate
     | EitherOf Predicate Predicate
 
+-- | A tree of guards whose leaves identify destinations.
 data Path
     = Destination Prelude.Integer
     | Guard Predicate Path Path
@@ -1597,6 +1615,7 @@ path_decisions t =
         Guard p yes no ->
             predicate_decisions p (path_decisions yes) (path_decisions no)
 
+-- | Check whether two guarded paths agree on the destination and input demands.
 guarded_equivalent :: Path -> Path -> Prelude.Bool
 guarded_equivalent l r =
     compare_paths
@@ -1608,6 +1627,7 @@ guarded_equivalent l r =
         (path_decisions l)
         (path_decisions r)
 
+-- | Check that the normal forms and the order of first demands agree.
 scalar_equivalent :: Scalar -> Scalar -> Prelude.Bool
 scalar_equivalent l r =
     case form_eq (normal l) (normal r) of
@@ -1620,6 +1640,7 @@ scalar_equivalent l r =
                 Prelude.False -> Prelude.False
         Prelude.False -> Prelude.False
 
+-- | Return the first related candidate only if its coverage matches and its result is conclusive.
 representative ::
     (a1 -> Prelude.Bool) ->
     (a1 -> Prelude.Bool) ->
