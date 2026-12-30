@@ -49,6 +49,21 @@ requiredTaskTests =
                 createDirectory (scratch </> failing)
                 taskRuns (scratch </> failing) repository script [(tool, fromEnum (tool == failing)) | tool <- tools]
             [failing | (failing, Right _) <- zip tools ended] @?= []
+        , testCase "runs the core campaign only in local release verification and propagates failure" . withScratch $ \scratch -> do
+            environment <- locateEnvironment
+            configuration <- decodeUtf8Lenient <$> ByteString.readFile (repositoryRoot environment </> "mise.toml")
+            Text.count "test:core-mutations" configuration @?= 2
+            Text.count "{ task = \"test:core-mutations\" }" (taskTable "check:local" configuration) @?= 1
+            script <- case Text.splitOn "'''" (taskTable "test:core-mutations" configuration) of
+                [before, commands, after] | "run =" `Text.isSuffixOf` Text.strip before && Text.null (Text.strip after) -> pure (Text.unpack commands)
+                _ -> assertFailure "expected one literal script for the core campaign"
+            repository <- canonicalizePath =<< assembleRepository environment scratch
+            started <- taskCommands scratch repository script [("cabal", 0)]
+            started @?= Right [words "cabal run -v0 --builddir=dist-newstyle/core-campaign infector:exe:infector -- run --mutate-package infector --suite infector:test:infector-test --jobs 2 --min-score 73 --report json=dist-infector/core.json"]
+            let refused = scratch </> "refused"
+            createDirectory refused
+            failed <- taskCommands refused repository script [("cabal", 7)]
+            isRight failed @?= False
         , testCase "reads the script of a required task that holds no other command, key, or quotation" $ do
             environment <- locateEnvironment
             configuration <- decodeUtf8Lenient <$> ByteString.readFile (repositoryRoot environment </> "mise.toml")
