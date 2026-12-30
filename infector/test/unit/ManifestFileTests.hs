@@ -28,6 +28,7 @@ import Infector.Core.ManifestFile (
     MemberStep (ArrayElement, MemberKey),
     decodeManifest,
  )
+import Infector.Protocol.BooleanKernel qualified as Kernel
 import Infector.Protocol.BooleanProof (
     ProofInput (LocatedProof, PeerProof, ProofInput),
     RuleScope (RuleScope),
@@ -62,7 +63,7 @@ manifestFileTests :: TestTree
 manifestFileTests =
     testGroup
         "manifest file"
-        [ acceptedTests
+        [ localOption (mkTimeout 2000000) acceptedTests
         , malformedTests
         , schemaTests
         , memberTests
@@ -262,6 +263,24 @@ acceptedTests =
                 agrees order = certifies 1 [LocatedProof [1] left (right order)]
             agrees inputs @?= True
             agrees (reverse inputs) @?= False
+        , testCase "checks the sixty-four node bound on both sides before comparing decisions" $ do
+            let yes = Kernel.Literal True
+                no = Kernel.Literal False
+                padded count = foldr ($) yes (replicate count Kernel.Negate)
+                test = padded 62
+                rejects term = do
+                    Kernel.equivalent term yes @?= False
+                    Kernel.equivalent yes term @?= False
+                small = Kernel.Opaque 1
+                choice condition = Kernel.Decide condition small (Kernel.Opaque 2)
+            Kernel.equivalent (padded 63) no @?= True
+            Kernel.equivalent test yes @?= True
+            rejects (Kernel.Conjoin test yes)
+            rejects (Kernel.Disjoin test no)
+            rejects (Kernel.Branch test yes no)
+            Kernel.equivalent_branches (choice (padded 60)) small @?= True
+            Kernel.equivalent_branches (choice test) small @?= False
+            Kernel.equivalent_branches small (choice test) @?= False
         , testCase "checks opaque branches and bounded affine terms at the protocol boundary" $ do
             let agrees x y = certifies 1 [LocatedProof [1] x y]
             certifies 1 [ProofInput 1 "@?0u?0uu" "@?0u?0vu"] @?= False

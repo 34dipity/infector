@@ -276,7 +276,7 @@ groupedWorld values world = world{worldCabal = cabal{cabalOutputs = filter ((`no
     bundled manifest = manifest{manifestPlugin = PluginIdentity "0" bundledPluginBuild}
     records = map fst (fixtureRecords values)
     certified = case sort (fixtureIds values) of
-        left : right : _ -> withProofInputs (Instrumentation records [] []) (Map.singleton left [PeerProof right [1] [1] "%?!>0[4]uu" "%?l0[4]uu"])
+        left : right : _ -> withProofInputs (Instrumentation records [] []) (Map.singleton left [PeerProof right [1] [1] "%?!>01uu" "%?l01uu"])
         _ -> Instrumented (Instrumentation records [] [])
     grouped =
         [ (directory <> "Layout.hi", RegularFile (interfaceResponse Nothing [(witness, scope)]))
