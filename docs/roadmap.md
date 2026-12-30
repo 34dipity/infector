@@ -95,5 +95,5 @@ The `warnings` gate misses a diagnostic header that the output of another job sp
 It also misses a header whose file touches text with a colon and no space between.
 Reading the location from the right end of the word would close that case.
 The hosted gate would check the commit messages of a range of commits.
-The release gate would add a self-mutation campaign.
-In that campaign, infector mutates its own code and runs its own test suite inside a container with a private PID namespace.
+The local self-mutation campaign runs on the host.
+A container with a private PID namespace would isolate the campaign from other processes on the host.
