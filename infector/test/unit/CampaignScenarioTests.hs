@@ -265,6 +265,7 @@ campaignScenarioTests =
                     response valid invalid @?= Nothing
             , testCase "measures a directive's mutant beside an interface without a manifest's evidence" unattestedDirective
             , testCase "groups no duplicate with an ignored representative" groupedIgnored
+            , testCase "groups peers only when every interface disables rewriting or every import is local" groupingWithRules
             ]
         , testGroup
             "failures"
@@ -419,6 +420,35 @@ unattestedDirective = do
     (_, otherFile) <- campaign (withInterface (unattested otherSource)) arguments
     reportOf otherFile @?= reportOf original
     assertBool "an unknown source or a copy of Layout prevents the exclusion" (reportOf otherFile /= reportOf after)
+
+-- | An unrelated interface can exclude a rule proof even when its source has no mutants.
+groupingWithRules :: Assertion
+groupingWithRules = do
+    values <- either assertFailure pure fixture
+    (first, second, third) <- case sort (fixtureIds values) of
+        [a, b, c, _] -> pure (a, b, c)
+        _ -> assertFailure "expected four mutants"
+    let active = [first, second, third]
+        acts = (Nothing, SuiteAct (map digits active) (Just (ExitedWith 0))) : [(Just (digits mutant), SuiteAct [digits mutant] (Just (ExitedWith 1))) | mutant <- active]
+        world = groupedWorld values (projectWorld values [("layout-test", suiteExecutable, acts)])
+        attach file source rules =
+            let path = "build/layout-0/build/" <> file
+                witness = path <> ".infector-rules"
+                scope = encodeRuleScope bundledPluginBuild (fixtureDigest values) rules
+                interface = interfaceResponse (Just source) [(root </> "dist-infector" </> witness, scope)]
+             in withOutput path (Just (RegularFile interface)) . withOutput witness (Just (RegularFile scope))
+        check left right expected = do
+            let project = attach "Layout.hi" layoutSource left (attach "Other.hi" otherSource right world)
+            (_, after) <- campaign project (arguments <> ["--group-duplicates"])
+            mutantRuns after @?= [(suiteId, digits mutant) | mutant <- expected]
+        disabled = RuleScope True Nothing
+        local = RuleScope False (Just ["layout-0-inplace"])
+        grouped = [first, third]
+    check disabled disabled grouped
+    check disabled (RuleScope False Nothing) active
+    check local (RuleScope False (Just [])) grouped
+    check local (RuleScope False Nothing) active
+    check local (RuleScope False (Just ["layout-0-inplace", "external"])) active
 
 -- | An ignored representative stands for no duplicate, so its peer runs itself.
 groupedIgnored :: Assertion
@@ -2428,14 +2458,6 @@ groupedInterrupted = do
         announcements result = [(identifier, status) | WroteProgress written <- reverse (worldLog result), line <- written, "infector:" : position : status : _ : identifier : _ <- [Text.words line], "[" `Text.isPrefixOf` position]
     (_, whole) <- campaign world grouped
     mutantRuns whole @?= [(suiteId, digits first), (suiteId, digits third)]
-    let other :: FilePath
-        other = "build/layout-0/build/Other.hi"
-        witness = other <> ".infector-rules"
-        scope = encodeRuleScope bundledPluginBuild (fixtureDigest values) (RuleScope False Nothing)
-        interface = interfaceResponse Nothing [(root </> "dist-infector" </> witness, scope)]
-        altered = withOutput other (Just (RegularFile interface)) (withOutput witness (Just (RegularFile scope)) world)
-    (_, unpaired) <- campaign altered grouped
-    mutantRuns unpaired @?= [(suiteId, digits mutant) | mutant <- [first, second, third]]
     (_, parallel) <- campaign world concurrent
     (reportOf parallel, sort (mutantRuns parallel)) @?= (reportOf whole, mutantRuns whole)
     -- Only two of the three mutants can run at once.

@@ -64,10 +64,11 @@ commandLineTests =
             filter (`Text.isInfixOf` usageText) versionUsage @?= versionUsage
         , testCase "quotes a plugin path that ends in a line feed for replay" $ do
             identifier <- either (const (assertFailure "expected a valid mutant id")) pure (parseMutantId "0123456789abcdef")
-            let options = (runOptions []){optionPlugin = Just (PluginLocation "/work/db\n" (UnitId "infector-plugin-0-inplace"))}
+            let options = (runOptions []){optionPlugin = Just (PluginLocation "/work/db\xE9\xDC80\xDCFF\n" (UnitId "infector-plugin-0-inplace"))}
                 command = replayCommand options identifier
             assertBool "replay reconstructs the plugin path in the shell" ("sh -c " `Text.isPrefixOf` command)
             assertBool "the command stays on one line" (not (Text.any (== '\n') command))
+            assertBool "replay preserves UTF-8 and both byte escape limits before the final line feed" ("\\303\\251\\200\\377\\12." `Text.isInfixOf` command)
         , testCase "gives the user guide its fenced block of the usage text byte for byte" $
             assertGuideBlocks "## Look up an option" [usageText]
         , testGroup
