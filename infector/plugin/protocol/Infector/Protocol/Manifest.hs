@@ -216,9 +216,9 @@ data RejectionReason
       ReplacementShadowed
     | -- | @type-mismatch@, with an empty detail, when the Core types of the original occurrence and the replacement occurrence differ.
       TypeMismatch
-    | -- | @core-lint@, with an empty detail, when Core Lint fails or throws on the original occurrence or the replacement occurrence.
+    | -- | @core-lint@, with an empty detail, when Core Lint fails on the original occurrence or its replacement.
       CoreLint
-    | -- | @desugar-diagnostic@, with an empty detail, when the desugaring of either occurrence fails or throws.
+    | -- | @desugar-diagnostic@, with an empty detail, when desugaring fails on the original occurrence or its replacement.
       DesugarDiagnostic
     | -- | @inside-splice@
       InsideSplice

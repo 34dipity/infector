@@ -442,7 +442,7 @@ newtype MalformedHunkHeader = MalformedHunkHeader String
 The patch is what @git diff@ writes without color for one commit and the working tree, and each line that starts with two at signs and a space is a hunk header.
 Git starts a line of file content with a plus sign, a minus sign, or a space and its note on a missing line feed with a backslash, so no content reads as a header.
 A header holds a minus sign and a range, a plus sign and a range, and two more at signs.
-After those signs, the header ends, or a space and any text follow.
+After the closing pair of at signs, the header ends or continues with whitespace and optional text.
 A range is its first line and, after a comma, its count of lines, where a missing count is one line.
 A count of zero on the working tree side belongs to a hunk that only deletes lines, so it gives no range.
 Any other header fails with that header, as does one whose number holds anything but ASCII digits and one with a first line, a count, or a last line beyond 'Int'.
@@ -469,8 +469,8 @@ changedRanges patch = catMaybes <$> traverse changed (filter ("@@ " `isPrefixOf`
         | all isDigit digits = readMaybe @Integer digits >>= toIntegralSized
         | otherwise = Nothing
 
-{- | The ranges of a file from what @git ls-files --others@ prints for the file's path.
-The command names a file that Git doesn't track, and every line of that file is a change.
+{- | The ranges for a path listed by @git ls-files --others --exclude-standard@.
+Git neither tracks nor ignores the file, and every line counts as a change.
 An empty output gives nothing, and the file's patch then holds the ranges.
 -}
 untrackedRanges :: String -> Maybe [(Int, Int)]
