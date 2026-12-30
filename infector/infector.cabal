@@ -131,6 +131,7 @@ library internal
     Infector.Core.SuiteRun
     Infector.Core.Toolchain
     Infector.Core.Workspace
+    Infector.Protocol.BooleanKernel
     Infector.Protocol.BooleanProof
     Infector.Protocol.Digest
     Infector.Protocol.Json
@@ -148,7 +149,6 @@ library internal
     Infector.Adapter.PluginBuild
     Infector.Adapter.PluginSources
     Infector.Core.JsonMembers
-    Infector.Protocol.BooleanKernel
     Infector.Protocol.Netstring
     Infector.Protocol.SourceTree
     PackageInfo_infector
