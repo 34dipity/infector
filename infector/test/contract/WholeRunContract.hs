@@ -72,7 +72,7 @@ import GHC.IO.Exception (IOException (ioe_errno))
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignFailure (CampaignFailure (BaselineFailedIn, BuildFailedWithStatus, CabalDidNotStart, CabalKilledBy, CaptureFailed, PluginProvisionFailed))
 import Infector.Core.CampaignProgram (GitCommit (GitCommit), Step (MakeDirectories, ReadChangedLines, ReadProjectCompiler, ResolveReportDestination), abortLine)
-import Infector.Core.CommandLine (PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), UsageError (ConflictingReportDestination, NoCommand, UnknownCommand), replayCommand)
+import Infector.Core.CommandLine (Grouping (MeasureIndividually), JournalUse (ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), RunOptions (RunOptions), RunSettings (RunSettings), UsageError (ConflictingReportDestination, NoCommand, UnknownCommand), replayCommandUnder, runSuites)
 import Infector.Core.EnvironmentChange (SearchPathItem (AddedSegment, InheritedValue), VariableChange (ComposedOf, Removed, SetTo), composition)
 import Infector.Core.ExitStatus (ExitStatus)
 import Infector.Core.InertText (steersTerminal)
@@ -117,9 +117,11 @@ wholeRunTests infector =
         "whole runs of infector run"
         [ testCase "refuses a working directory less than two levels below the per-test root, as given or after its links" depthCheck
         , testCase "passes the explicit plugin registration to the shell when replaying a mutant" $
-            checkReplayArguments "workspace/driver's $db" "infector-plugin-0-inplace"
+            checkReplayArguments [] "workspace/driver's $db" "infector-plugin-0-inplace"
         , testCase "replays control characters and undecodable path bytes on one printable line" $
-            checkReplayArguments "driver\t\x1b\&-\xDCFF\n\n" "unit\x202e\&\n"
+            checkReplayArguments [] "driver\t\x1b\&-\xDCFF\n\n" "unit\x202e\&\n"
+        , testCase "replays two suites whose names hold a zero-width space, each under its own name" $
+            checkReplayArguments ["layout:test:first\x200b", "layout:test:second\x200b"] "driver" "infector-plugin-0-inplace"
         , testCase "acts as the command-line tool for an empty INFECTOR_CAPTURE_DIR and ends an empty command line with the usage error, the usage text, and the status 64, making nothing" (emptyCommandLine infector)
         , testCase "keeps CLI and wrapper behavior for guard arguments without a control socket" (guardArgumentsWithoutSocket infector)
         , testCase "prints requested help to stdout before looking for Cabal or a project" $
@@ -178,18 +180,19 @@ wholeRunTests infector =
             ]
         ]
 
-checkReplayArguments :: FilePath -> Text -> Assertion
-checkReplayArguments database unit = withSystemTempDirectory "infector-replay" $ \directory -> do
+checkReplayArguments :: [Text] -> FilePath -> Text -> Assertion
+checkReplayArguments suites database unit = withSystemTempDirectory "infector-replay" $ \directory -> do
     let identifier :: Text
         identifier = "3675ea67442a428a"
         options = RunOptions (Just (PluginLocation database (UnitId unit))) Nothing (Just "eligibility") (Just "HEAD") [JsonReport "first.json"]
-        arguments = ["run", "--mutate-package", "eligibility", "--mutant", Text.unpack identifier, "--plugin-package-db", database, "--plugin-unit-id", Text.unpack unit]
+        settings = (RunSettings MeasureIndividually ReuseJournal 1){runSuites = Set.fromList suites}
+        arguments = ["run", "--mutate-package", "eligibility"] <> concat [["--suite", Text.unpack suite] | suite <- suites] <> ["--mutant", Text.unpack identifier, "--plugin-package-db", database, "--plugin-unit-id", Text.unpack unit]
         environment :: [(String, String)]
         environment = [("PATH", directory <> ":/bin")]
         writeArguments :: String
         writeArguments = "printf '%s\\000' \"$@\""
     mutant <- either (assertFailure . show) pure (parseMutantId identifier)
-    let command = Text.unpack (replayCommand options mutant)
+    let command = Text.unpack (replayCommandUnder settings options mutant)
     assertBool "the shell command fits on one printable line" (not (any steersTerminal command))
     writeScript (directory </> "infector") [writeArguments]
     expected <- runExactly (directory </> "infector") directory (arguments <> ["--report", "json=replayed.json"]) environment

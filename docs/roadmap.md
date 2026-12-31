@@ -58,7 +58,7 @@ A path that isn't valid Unicode needs its own encoding in the native report.
 `usageText` of `Infector.Core.CommandLine` lists the supported options, and the following synopsis holds the proposed additions.
 
 ```text
-infector run [SCOPE...] [--suite NAME]... [--operators LIST]
+infector run [SCOPE...] [--operators LIST]
              [--report github]
              [--builddir DIR] [--cabal-arg ARG]...
 infector list [SCOPE...] ...
@@ -66,7 +66,7 @@ infector show ID [--patch]
 ```
 
 A scope is a file, a directory, a module, or a package.
-`--suite` narrows the suites, and `--operators` chooses the operators.
+`--operators` chooses the operators.
 The plugin embeds every validated mutant of every operator, so the CLI would apply the operator selection at run time.
 Each `--cabal-arg` value joins the one `cabal test` invocation of a campaign.
 The values follow the arguments of infector in their own order.

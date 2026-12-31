@@ -169,6 +169,7 @@ campaignScenarioTests =
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
             , testCase "bounds each run by the larger of the floor and the factor times the longer baseline, which default to five seconds and 3" optionDeadlines
             , testCase "repeats each named timeout option with its spelling in a replay command, and neither for a campaign without them" replayedTimeouts
+            , testCase "repeats each --suite in a replay command" replayedSuites
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
             , testCase "reports a mutant whose run floods its output as output-limit, with the status 2 and one such result in the report's summary" floodedMutant
@@ -197,6 +198,8 @@ campaignScenarioTests =
                     _ -> assertFailure (show outcome)
                 [viewExecutable view | RanSuite view _ _ <- worldLog after] @?= [cabalSpelling root doctestsExecutable]
             , testCase "decides not-activated from a witness in one suite and none in the other, and runs no suite after a kill or outside the reach" twoSuites
+            , testCase "ends a campaign with an unknown --suite after the dry run alone" unknownSuite
+            , testCase "runs the suite that --suite names alone in both baselines and for each mutant" selectedSuite
             ]
         , testGroup
             "the journal"
@@ -206,6 +209,7 @@ campaignScenarioTests =
             , testCase "names the suite whose executable changed and runs a mutant only in that suite" changedSuite
             , testCase "measures the requested mutant whatever the journal holds, journals its run, and lets a later campaign take that record" requestedMutant
             , testCase "takes every record in a campaign that selects the project's only package, since the selection is no input" selectedPackage
+            , testCase "keeps the records of every suite across the selections of --suite" selectionsShareJournal
             , testCase "takes a torn last line as absent, skips a line it can't decode, and rewrites the journal with the records it keeps" damagedJournal
             , testCase "starts another journal after a line when the journal can't be read" unreadableJournal
             , testCase "ends a campaign whose journal can't be written with the status 5 and the journal's path" unwritableJournal
@@ -788,6 +792,25 @@ replayedTimeouts = do
     commands <- traverse (replayed . fst) cases
     commands @?= [["infector run --mutant " <> renderMutantId survived <> " --plugin-package-db /work/db --plugin-unit-id infector-plugin-0-inplace" <> named] | (_, named) <- cases]
 
+{- | The replay command of the survived mutant in a campaign of one named suite and in one of both.
+The other suite could detect a mutant that the campaign reports, so the command repeats the campaign's suites in ascending order.
+-}
+replayedSuites :: Assertion
+replayedSuites = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let replayed :: [String] -> IO [Text]
+        replayed options = do
+            (outcome, _) <- campaign (twoSuiteScenario values) (["run", "--mutate-package=layout"] <> drop 1 arguments <> options <> ["--mutant", digits survived])
+            pure (filter ("infector run " `Text.isPrefixOf`) (fst (outcomeExit outcome)))
+        cases :: [([String], Text)]
+        cases =
+            [ (["--suite", Text.unpack suiteId], "--suite 'layout:test:layout-test' ")
+            , (["--suite", Text.unpack suiteId, "--suite", Text.unpack doctestsId], "--suite 'layout:test:layout-doctests' --suite 'layout:test:layout-test' ")
+            ]
+    commands <- traverse (replayed . fst) cases
+    commands @?= [["infector run --mutate-package layout " <> named <> "--mutant " <> renderMutantId survived <> " --plugin-package-db /work/db --plugin-unit-id infector-plugin-0-inplace"] | (_, named) <- cases]
+
 allKilled :: Assertion
 allKilled = do
     values <- either assertFailure pure fixture
@@ -1110,6 +1133,21 @@ selectedPackage = do
     mutantRuns afterSecond @?= []
     [line | line <- progressLog afterSecond, any (`Text.isPrefixOf` line) ["infector: the ", "infector: these", "infector: ["]] @?= ["infector: the journal decides 3 of the 3 mutants to measure"]
     [() | RemovedRuns{} <- worldLog afterSecond] @?= []
+
+{- | Four campaigns that alternate between the second suite alone and both suites.
+The second campaign runs only the mutants that lack a record of the first suite, and the last two take every result from the journal.
+-}
+selectionsShareJournal :: Assertion
+selectionsShareJournal = do
+    values <- either assertFailure pure fixture
+    (killed, _, _, notActivated) <- mutantIds values
+    let selected = arguments <> ["--suite", Text.unpack suiteId]
+    (alone, afterAlone) <- campaign (twoSuiteScenario values) selected
+    (both, afterBoth) <- campaign (nextCampaign 17 afterAlone) arguments
+    (aloneAgain, afterAloneAgain) <- campaign (nextCampaign 33 afterBoth) selected
+    (bothAgain, afterBothAgain) <- campaign (nextCampaign 49 afterAloneAgain) arguments
+    (aloneAgain, bothAgain) @?= (alone, both)
+    map mutantRuns [afterBoth, afterAloneAgain, afterBothAgain] @?= [[(doctestsId, digits mutant) | mutant <- sort [killed, notActivated]], [], []]
 
 {- | A journal with a line that isn't JSON, a record of another format, and a last line without its line feed, among the first campaign's records.
 Before anything else changes, the campaign cuts off the incomplete last line and keeps every byte before it.
@@ -1537,6 +1575,35 @@ twoSuiteScenario values = case map digits (fixtureIds values) of
             , (Just notActivated, SuiteAct [] (Just (ExitedWith 0)))
             ]
     _ -> twoSuiteWorld values [] []
+
+{- | A name that no suite has as its id ends the run with the status 64 after cabal's dry run, which builds nothing.
+A known name beside it changes nothing, and a suite's name without its package is unknown too.
+-}
+unknownSuite :: Assertion
+unknownSuite = do
+    values <- either assertFailure pure fixture
+    let refused :: [String] -> IO ([Text], Int, [[String]])
+        refused options = do
+            (outcome, world) <- campaign (twoSuiteScenario values) (arguments <> options)
+            pure (fst (outcomeExit outcome), exitStatusCode (snd (outcomeExit outcome)), [take 3 run | RanCabal run _ _ <- worldLog world])
+    results <- traverse refused [["--suite=layout-test"], ["--suite", "layout:test:layout-test", "--suite", "layout:test:a\nb"]]
+    results @?= [(["infector: unknown test suite: " <> shown <> " (the project has layout:test:layout-doctests, layout:test:layout-test)"], 64, [["test", "all:tests", "--dry-run"]]) | shown <- ["layout-test", "layout:test:a<U+000A>b"]]
+
+{- | A campaign of each suite alone, whose report names no other suite.
+The survived mutant is not-reached in a campaign of the first suite, since only the second suite reaches it.
+-}
+selectedSuite :: Assertion
+selectedSuite = do
+    values <- either assertFailure pure fixture
+    let selections :: [(Text, FilePath, [MutantStatus], [[(Text, MutantStatus)]])]
+        selections =
+            [ (suiteId, suiteExecutable, [Killed, Survived, NotReached, NotActivated], [[(suiteId, Killed)], [(suiteId, Survived)], [], [(suiteId, NotActivated)]])
+            , (doctestsId, doctestsExecutable, [Killed, NotReached, NotReached, Survived], [[(doctestsId, Killed)], [], [], [(doctestsId, Survived)]])
+            ]
+    for_ selections $ \(suite, executable, statuses, runs) -> do
+        (_, world) <- campaign (twoSuiteScenario values) (arguments <> ["--suite", Text.unpack suite])
+        [suiteOf (viewExecutable view) | RanSuite view _ _ <- worldLog world] @?= replicate (2 + length (concat runs)) suite
+        reportOf world @?= Just (RegularFile (reportWithAnnotations values (ReportAnnotations Map.empty Map.empty Map.empty) BaselinePassed Nothing statuses [(suite, executable)] runs))
 
 -- | The id of the suite with this executable in the project of two suites.
 suiteOf :: FilePath -> Text

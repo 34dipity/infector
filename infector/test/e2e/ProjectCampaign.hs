@@ -250,6 +250,11 @@ projectTests =
                         assertEqual "identities, verdicts, and reaching suites" (survivingFiles before) (reportFiles after)
                         assertEqual "local test suites" (map suiteId (reportSuites before)) (map suiteId (reportSuites after))
                     _ -> assertFailure (describeRun focused)
+                (narrowed, measured) <- run ["--mutate-package", "eligibility", "--suite", "specs:test:ages", "--report", "json=narrowed.json"]
+                assertEqual (describeRun narrowed) (runExitCode focused, map mutantStatus selected) (runExitCode narrowed, map mutantStatus measured)
+                suites <- traverse (fmap (map suiteId . reportSuites) . report) ["focused.json", "narrowed.json"]
+                assertEqual "the suites of both reports" [["properties:test:ages", "specs:test:ages"], ["specs:test:ages"]] suites
+                assertBool (describeRun narrowed) (" --suite 'specs:test:ages' --mutant " `Text.isInfixOf` runStandardError narrowed)
                 (missing, _) <- run ["--mutate-package=absent"]
                 assertBool (describeRun missing) ("unknown local package: absent" `Text.isInfixOf` runStandardError missing)
         ]

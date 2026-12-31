@@ -39,7 +39,7 @@ import Infector.Core.Campaign (
     packageShape,
     requireBaselineSuccess,
  )
-import Infector.Core.CampaignFailure (CampaignFailure (CabalDidNotStart, InvalidGitReference, InvalidReportSource, MissingManifests, MissingRequestedMutant, PlanWithoutLocalTestSuite, PluginProvisionFailed, RejectedRequestedMutant, UnknownLocalPackage, UnreadablePackage), campaignExitStatus)
+import Infector.Core.CampaignFailure (CampaignFailure (CabalDidNotStart, InvalidGitReference, InvalidReportSource, MissingManifests, MissingRequestedMutant, PlanWithoutLocalTestSuite, PluginProvisionFailed, RejectedRequestedMutant, UnknownLocalPackage, UnknownTestSuite, UnreadablePackage), campaignExitStatus)
 import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
     Program (Finish),
@@ -86,7 +86,7 @@ import Infector.Core.CampaignProgram (
  )
 import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFailure, decodeCaptureFile)
 import Infector.Core.CaptureProtocol (RunId, runIdOf, saltLength, snapshotOf, snapshotVariables)
-import Infector.Core.CommandLine (Command (CampaignCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), RunSettings (RunSettings, runDeadlinePolicy, runJournal, runMinimumScore), UsageError (ConflictingReportDestination), parseCommandLine)
+import Infector.Core.CommandLine (Command (CampaignCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), RunSettings (RunSettings, runDeadlinePolicy, runJournal, runMinimumScore, runSuites), UsageError (ConflictingReportDestination), parseCommandLine)
 import Infector.Core.Duration (Microseconds, Nanoseconds)
 import Infector.Core.ExitStatus (ExitStatus (Interrupted), scoredExitStatus)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy), waited)
@@ -180,6 +180,7 @@ It makes the capture directory just before it runs cabal once with the capture's
 It then reads the capture directory, the markers' lines, and the build's outcome.
 It reads the plan and the captures and decodes the captures.
 It asks for the canonical path of each suite's @bin-file@ in the plan's order and then of each capture's executable, and it takes the suites' setups.
+With @--suite@, the campaign runs and reports the named suites alone, and its digests still cover every suite, so the journal keeps the records of the others.
 It reads the manifests from the active local units' build outputs and checks them against the mutable files' hashes.
 If any selected mutant needs measurement, two baseline runs per suite establish reach and measure the time allowed for active mutations.
 The program then digests the shared inputs and each suite's executable, and takes the journal's records that match them and that the suite's deadline holds.
@@ -318,19 +319,19 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
     commit <- traverse resolve (optionSince options)
     entriesAtRoot <- ask (RegularFilesIn root id)
     needsPlan <-
-        if "cabal.project" `elem` entriesAtRoot || isJust (optionMutatePackage options)
+        if "cabal.project" `elem` entriesAtRoot || isJust (optionMutatePackage options) || not (Set.null (runSuites settings))
             then pure True
             else not . Set.null <$> ask (ExistingRegularFiles root [planPath "."] id)
     (canonical, needsBuild) <-
         if needsPlan
-            then projectSourceFiles root (optionMutatePackage options)
+            then projectSourceFiles root (optionMutatePackage options) (runSuites settings)
             else do
                 description <- pathIn root <$> decided (packageDescriptionFile entriesAtRoot)
                 bytes <- readBytes description
                 components <- decided (snd <$> packageShape description bytes)
                 if null components || (all ((== PublicLibrary) . sourcesComponent) components && testsBuildLibrary bytes)
                     then (,False) <$> sourceFiles root components
-                    else projectSourceFiles root Nothing
+                    else projectSourceFiles root Nothing (runSuites settings)
     rootPath <- decided (protocolPath root)
     files <- decided (Map.fromList <$> traverse (\path -> (,path) <$> protocolPath path) canonical)
     projectSession <- decided (protocolSession rootPath (Map.keysSet files))
@@ -387,7 +388,8 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
     canonicalSuites <- traverse canonicalSuiteOf suites
     canonicalCaptures <- traverse canonicalCaptureOf decoded
     setups <- decided (canonicalSuiteSetups separator salt snapshot canonicalSuites canonicalCaptures)
-    let outputs = Set.fromList [pathIn (reportPath root directory) "build" | unit <- testBuildUnits plan, Just directory <- [unitDistDir unit]]
+    let chosen = if Set.null (runSuites settings) then setups else Map.restrictKeys setups (runSuites settings)
+        outputs = Set.fromList [pathIn (reportPath root directory) "build" | unit <- testBuildUnits plan, Just directory <- [unitDistDir unit]]
     paths <- ask (RegularFilesInSubtrees (manifestDirectory root) outputs id)
     contents <- traverse readBytes files
     let hashes = currentHashes projectSession (fmap digestOf contents)
@@ -418,10 +420,10 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
     case (requested, concat (Map.elems refusals)) of
         (Just identifier, reason : _) | all Map.null selected -> do
             let failure = RejectedRequestedMutant identifier (renderRejectionReason (candidateReason reason)) (candidateDetail reason)
-            writeReports Map.empty Map.empty BaselineNotRun (Just (campaignExitStatus failure)) Map.empty (campaignReport setups ([] <$ selected))
+            writeReports Map.empty Map.empty BaselineNotRun (Just (campaignExitStatus failure)) Map.empty (campaignReport chosen ([] <$ selected))
             decided (Left failure)
         _ -> pure ()
-    let numbered = numberedSuites setups
+    let numbered = numberedSuites chosen
         measure directory = do
             runsBySuite <- Map.traverseWithKey (baseline directory) numbered
             reached <- decided (baselineReach traceable runsBySuite)
@@ -550,9 +552,9 @@ campaign settings@(RunSettings grouping journal jobs) root targets wrapper separ
         -- A cut leaves every selected mutant without a decided status pending.
         statuses = maybe decidedStatuses (const (Map.union decidedStatuses (Map.fromSet (const Pending) selectedIds))) cut
     reported <- decided (reportedFiles selected statuses)
-    let finished = campaignReport setups reported
+    let finished = campaignReport chosen reported
         verdicts = fmap (fmap (\(SuiteExecution observation _) -> observationStatus observation)) executions
-        terminal = terminalReportUnder (runDeadlinePolicy settings) reasons options executions sources reach finished
+        terminal = terminalReportUnder settings reasons options executions sources reach finished
         -- An interruption takes precedence over the partial score.
         gate = (`scoredExitStatus` summarize statuses) <$> runMinimumScore settings
     writeReports duplicates reasons baselineStatus (maybe gate (Just . Interrupted . fst) cut) verdicts finished
@@ -739,9 +741,11 @@ overlaps ranges site = any (\(firstLine, lastLine) -> firstLine <= end && spanSt
 readPlan :: FilePath -> Campaign BuildPlan
 readPlan root = decided . campaignBuildPlan (planPath root) =<< readBytes (planPath root)
 
--- | Cabal resolves project imports, globs, flags, and local package directories in its dry run.
-projectSourceFiles :: FilePath -> Maybe Text -> Campaign ([FilePath], Bool)
-projectSourceFiles root selected = do
+{- | Cabal resolves project imports, globs, flags, and local package directories in its dry run.
+A package name or a suite id that the resulting plan lacks ends the campaign before the build for the tests.
+-}
+projectSourceFiles :: FilePath -> Maybe Text -> Set.Set Text -> Campaign ([FilePath], Bool)
+projectSourceFiles root selected suites = do
     environment <- snapshotVariables . snapshotOf <$> ask (EnvironmentEntries id)
     ending <- await (RunCabal ["test", "all:tests", "--dry-run", "--builddir=" <> buildDirectory root, "--project-dir=."] environment root id)
     decided (buildOutcome ending [])
@@ -749,9 +753,12 @@ projectSourceFiles root selected = do
     case selected of
         Just name | name `notElem` map localPackageName (localUnits plan) -> decided (Left (UnknownLocalPackage name))
         _ -> pure ()
-    if null (localTestSuites plan)
+    let existing = Set.fromList (map suiteId (localTestSuites plan))
+    if Set.null existing
         then decided (Left PlanWithoutLocalTestSuite)
         else do
+            for_ (Set.lookupMin (suites `Set.difference` existing)) $ \name ->
+                decided (Left (UnknownTestSuite name (Set.toAscList existing)))
             for_ (testBuildUnits plan) $ \unit ->
                 when (any (isLibrary . componentName) (unitComponents unit)) $
                     for_ (unitDistDir unit) $ \directory ->

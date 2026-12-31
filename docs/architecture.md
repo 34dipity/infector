@@ -1689,7 +1689,8 @@ A deadline also follows from the baselines' times, which differ between campaign
 A record of a run that ended holds while its time is within the suite's deadline.
 A record of a run that timed out holds while its deadline is at least the suite's.
 A suite's executable is an input of its records alone, so a change of one suite keeps the records of the others.
-The selection is no input, since `--mutant`, `--since`, and `--mutate-package` change which mutants a campaign measures and never what a run gives.
+The selection is no input, since `--suite`, `--mutant`, `--since`, and `--mutate-package` change which mutants a campaign measures in which suites and never what a run gives.
+The inputs and the executables cover every suite under `--suite` too, so campaigns with different suites share their records.
 `--mutate-package` also decides the session, though, and a session without another package's sources builds other executables and manifests.
 In a project of more than one package, a campaign with another package selection thus takes no record, and its compaction drops the records of the other selection.
 Reuse trusts that a run's outcome follows from these inputs.
@@ -1868,7 +1869,7 @@ The top-level object carries `format` with the value `infector-report`, `format-
 The format number is 5 if the report includes a reason for ignoring a mutant or a stale directive.
 Otherwise the encoder uses 4 for a `pending` mutant, 3 for a skipped duplicate, and 2 for all other reports.
 Each format retains the fields of earlier formats.
-Each element of `suites` describes one test suite, and its `id` is the suite's Cabal target, such as `layout:test:layout-test`.
+Each element of `suites` describes one test suite that the campaign selected, and its `id` is the suite's Cabal target, such as `layout:test:layout-test`.
 Its `executable` is the absolute path of the suite executable, and its `working-directory` is the directory where cabal ran the suite.
 Its `cabal-environment` object maps each variable that cabal added or changed to its value, so a user can run the suite outside cabal.
 Cabal composes the value of some variables from segments of its own and from the inherited value.
@@ -1924,7 +1925,7 @@ The record [export the Stryker report schema](adr/export-the-stryker-report-sche
 
 ## Command-line surface
 
-The supported command is `infector run [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
+The supported command is `infector run [--mutate-package PACKAGE] [--suite NAME]... [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...`, with an optional pair of plugin overrides.
 `infector --help`, `infector run -h`, and `infector help run` show the available options without opening a project.
 `infector --version` prints `infector` and the version of the package on standard output and exits with status 0, also without a project.
 `--fresh` takes no journaled run and starts another journal, and like `--group-duplicates`, it takes no value and may appear once.
@@ -1960,11 +1961,15 @@ The make puts nothing into `dist-infector`, so a run that ends after it and befo
 The usage error of two formats at one path ends a run that way when one of the two destinations lies directly in `dist-infector`.
 Two destinations outside `dist-infector` decide that usage error before the make, so such a run makes nothing.
 
-`--mutate-package PACKAGE` limits mutable files to the chosen local Cabal package while running all local test suites.
+`--mutate-package PACKAGE` limits mutable files to the chosen local Cabal package while running all local test suites unless `--suite` names some.
 A second component compiling a selected file uses its canonical project-relative path and the same mutant ID.
+`--suite NAME` takes a suite id and may occur more than once.
+Cabal builds and captures every suite, and the baselines and the mutants' runs start the named suites alone.
+An id that cabal's dry run lacks gives status 64 before the build for the tests, with a line that names it and lists the ids that exist.
+The record [select suites after capturing every suite](adr/select-suites-after-capturing-every-suite.md) explains the order.
 `--mutant` selects an ID in the current sources.
 An ignored ID gives its reason without starting a test executable.
-The printed replay command keeps the selected Cabal package and any explicit plugin registration.
+The printed replay command keeps the selected Cabal package, each `--suite`, and any explicit plugin registration.
 It also repeats `--timeout-factor` and `--timeout-floor` with the spelling that the campaign got.
 It runs the ID independently of the earlier Git comparison and accepts a fresh report destination.
 Replaying a rejected ID writes the selected rejection to each native JSON report and returns exit code 64 with the compiler's reason.

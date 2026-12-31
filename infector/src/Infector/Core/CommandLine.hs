@@ -11,6 +11,7 @@ module Infector.Core.CommandLine (
     runJobs,
     runMinimumScore,
     runDeadlinePolicy,
+    runSuites,
     DeadlinePolicy,
     defaultDeadlinePolicy,
     deadlineFactor,
@@ -43,6 +44,8 @@ import Data.Kind (Type)
 import Data.List (isPrefixOf)
 import Data.Maybe (catMaybes, maybeToList)
 import Data.Ratio ((%))
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
@@ -89,14 +92,16 @@ data RunSettings = GatedRunSettings
     -- ^ The threshold from @--min-score@, or 'Nothing' for the default gate.
     , runDeadlinePolicy :: DeadlinePolicy
     -- ^ The factor and the floor of each suite's deadline, which @--timeout-factor@ and @--timeout-floor@ give.
+    , runSuites :: Set Text
+    -- ^ The ids of the suites to run, one from each @--suite@, where the empty set means every suite.
     }
     deriving stock (Eq, Show)
 
--- | Match any settings or construct settings with the default gate and the default deadlines.
+-- | Match any settings or construct settings with the default gate, the default deadlines, and every suite.
 pattern RunSettings :: Grouping -> JournalUse -> Int -> RunSettings
-pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _ _
+pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _ _ _
   where
-    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing defaultDeadlinePolicy
+    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing defaultDeadlinePolicy Set.empty
 
 {-# COMPLETE RunSettings #-}
 
@@ -229,6 +234,7 @@ The first argument selects a campaign or requests help.
 An explicit help flag at an option boundary takes precedence over campaign validation.
 An option takes its value after @=@ in the same argument, or else as the next argument, whatever that argument looks like.
 The two plugin options may be supplied together to override the bundled plugin.
+@--suite@ may appear any number of times, and its value is the id of a test suite, such as @layout:test:layout-test@.
 @--report@ may appear any number of times, and its value is a format, @=@, and a path, where the format is @json@ or @stryker@.
 @--group-duplicates@ and @--fresh@ take no value, and each may appear once.
 @--jobs@ takes a positive decimal value that fits in an 'Int' and defaults to one.
@@ -274,7 +280,7 @@ hasHelpFlag (argument : rest)
 
 -- | An option of @run@.
 type RunOption :: Type
-data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore | TimeoutFactor | TimeoutFloor
+data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Suite | Since | Report | Group | Fresh | Jobs | MinScore | TimeoutFactor | TimeoutFloor
     deriving stock (Bounded, Enum, Eq)
 
 -- | The name of an option on the command line.
@@ -284,6 +290,7 @@ optionName option = case option of
     PluginUnitId -> "--plugin-unit-id"
     Mutant -> "--mutant"
     MutatePackage -> "--mutate-package"
+    Suite -> "--suite"
     Since -> "--since"
     Report -> "--report"
     Group -> "--group-duplicates"
@@ -301,28 +308,32 @@ runOptionNames = [(optionName option, option) | option <- [minBound .. maxBound]
 valuelessOptions :: [RunOption]
 valuelessOptions = [Group, Fresh]
 
--- | Replay one reported mutant with the campaign's local package and plugin, under the default deadlines.
+-- | Replay one reported mutant with the campaign's local package and plugin, in every suite and under the default deadlines.
 replayCommand :: RunOptions -> MutantId -> Text
-replayCommand = replayCommandUnder defaultDeadlinePolicy
+replayCommand = replayCommandUnder (RunSettings MeasureIndividually ReuseJournal 1)
 
-{- | Replay one reported mutant with the campaign's local package and plugin, under the deadlines of the campaign's policy.
-Both timeout options change a mutant's verdict, so the command repeats each one that the policy got from the command line.
-It gives the option its spelling there, and the factor comes before the floor.
+{- | Replay one reported mutant with the campaign's local package and plugin, in the campaign's suites and under its deadlines.
+The suites and both timeout options change a mutant's verdict, so the command repeats each of these options that the command line gave.
+The suites come in ascending order, and a timeout option keeps its spelling, with the factor before the floor.
+A value that steers a terminal goes through a shell variable that the option's position names, since @--suite@ repeats.
 -}
-replayCommandUnder :: DeadlinePolicy -> RunOptions -> MutantId -> Text
-replayCommandUnder (DeadlinePolicy (_, factor) (_, floorSeconds)) options identifier = case catMaybes bindings of
+replayCommandUnder :: RunSettings -> RunOptions -> MutantId -> Text
+replayCommandUnder settings options identifier = case catMaybes bindings of
     [] -> command
     setup ->
         let script = Text.intercalate " && " (setup <> ["exec " <> command <> " \"$@\""])
          in "sh -c " <> shellWord (Text.unpack script) <> " infector"
   where
     command = Text.unwords (["infector", "run"] <> arguments)
-    (bindings, arguments) = unzip (map flag flags)
-    flags = package <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options) <> timeouts
+    (bindings, arguments) = unzip (zipWith flag [1 ..] flags)
+    flags = package <> suites <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options) <> timeouts
+    suites = [(Suite, Text.unpack name) | name <- Set.toAscList (runSuites settings)]
+    DeadlinePolicy (_, factor) (_, floorSeconds) = runDeadlinePolicy settings
     timeouts = [(option, spelling) | (option, Just spelling) <- [(TimeoutFactor, factor), (TimeoutFloor, floorSeconds)]]
     package = [(MutatePackage, Text.unpack name) | name <- maybeToList (optionMutatePackage options)]
     plugin (PluginLocation database (UnitId unit)) = [(PluginPackageDb, database), (PluginUnitId, Text.unpack unit)]
-    flag (option, value)
+    flag :: Int -> (RunOption, String) -> (Maybe Text, Text)
+    flag position (option, value)
         -- A final dot protects trailing line feeds from shell command substitution.
         | any steersTerminal value =
             ( Just (variable <> "=$(printf '" <> foldMap octalCharacter value <> ".')")
@@ -331,7 +342,7 @@ replayCommandUnder (DeadlinePolicy (_, factor) (_, floorSeconds)) options identi
         | otherwise = (Nothing, name <> " " <> shellWord value)
       where
         name = Text.pack (optionName option)
-        variable = "infector_" <> Text.replace "-" "_" (Text.drop 2 name)
+        variable = "infector_" <> Text.pack (show position)
 
 -- | POSIX printf escapes for UTF-8, including the original byte for a GHC surrogate escape.
 octalCharacter :: Char -> Text
@@ -386,7 +397,7 @@ runCommand values = do
     minimumScore <- traverse minimumScoreOf =<< optionalValue MinScore
     factored <- timeoutOf InvalidTimeoutFactor parseTimeoutFactor defaultDeadlinePolicy =<< optionalValue TimeoutFactor
     policy <- timeoutOf InvalidTimeoutFloor parseTimeoutFloor factored =<< optionalValue TimeoutFloor
-    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore policy) options)
+    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore policy (Set.fromList (map Text.pack (valuesOf Suite)))) options)
   where
     minimumScoreOf :: String -> Either UsageError MinimumScore
     minimumScoreOf value = maybe (Left (InvalidMinimumScore value)) Right (parseMinimumScore value)
@@ -524,7 +535,7 @@ versionLine = "infector " <> Text.pack (showVersion version)
 usageText :: Text
 usageText =
     Text.unlines
-        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
+        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--suite NAME]... [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
         , "       infector --version"
         , ""
         , "Find changes to Haskell source that the project's tests miss."
@@ -535,6 +546,7 @@ usageText =
         , "  --plugin-package-db DIR  the package database that holds the plugin's package"
         , "  --plugin-unit-id ID      the unit id of the plugin's package"
         , "  --mutate-package PACKAGE select mutable sources from this local Cabal package"
+        , "  --suite NAME             run only the test suite with this id (package:test:name), once for each option"
         , "  --mutant ID              run only this mutant against the current tests"
         , "  --group-duplicates       measure one representative of proven duplicate edits"
         , "  --timeout-factor X       end a run after X times its suite's baseline (a decimal number of at least 1, default 3)"

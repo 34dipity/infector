@@ -104,6 +104,8 @@ data CampaignFailure
     | MissingRequestedMutant MutantId
     | RejectedRequestedMutant MutantId Text Text
     | UnknownLocalPackage Text
+    | -- | No local test suite has this id, with the ids of the local test suites in ascending order.
+      UnknownTestSuite Text [Text]
     | InvalidGitReference String
     | {- | More than one local test suite has this @bin-file@, with the suites' ids in ascending order.
       One capture names one executable, so it can't tell which of those suites it came from.
@@ -169,6 +171,7 @@ campaignExitStatus failure = case failure of
     MissingRequestedMutant _ -> UsageError
     RejectedRequestedMutant{} -> UsageError
     UnknownLocalPackage _ -> UsageError
+    UnknownTestSuite _ _ -> UsageError
     InvalidReportSource _ -> InfrastructureError
     MutantWithoutStatus _ -> InfrastructureError
     SharedSuiteExecutable _ _ -> InfrastructureError
@@ -232,6 +235,7 @@ renderCampaignFailure failure = case failure of
     UnexpectedCaptureEntry name -> line ("the capture directory holds " <> inert name <> ", which is neither a capture nor a failure marker")
     InvalidGitReference reference -> line ("can't resolve the Git commit " <> inert reference)
     UnknownLocalPackage name -> line ("unknown local package: " <> inert (Text.unpack name))
+    UnknownTestSuite name suites -> line ("unknown test suite: " <> inertOf name <> " (the project has " <> Text.intercalate ", " (map inertOf suites) <> ")")
     RejectedRequestedMutant mutant reason explanation -> line ("mutant " <> renderMutantId mutant <> " was rejected: " <> inertOf reason <> if Text.null explanation then "" else " (" <> inertOf explanation <> ")")
     MissingRequestedMutant mutant -> line ("mutant " <> renderMutantId mutant <> " is absent from the current sources")
     InvalidReportSource path -> line ("can't locate the source text for the report in " <> source path)
