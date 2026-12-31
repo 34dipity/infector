@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The plugin record for GHC 9.14, the one place where the plugin meets the @ghc@ library.
+-- | The plugin record and validation logic shared by the supported GHC versions.
 module Infector.Ghc.Plugin (
     Plugin,
     mkPlugin,
