@@ -4,6 +4,7 @@
 module PluginIdentityTests (pluginIdentityTests) where
 
 import Data.ByteString qualified as ByteString
+import Data.ByteString.Char8 qualified as Char8
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -30,6 +31,13 @@ pluginIdentityTests =
           testCase "takes its build fingerprint from infector-plugin.cabal and every .hs file below src, protocol, and ghc-api" $ do
             files <- sourceTree
             pluginBuild identity @?= digestOf (sourceTreeInput files)
+        , testCase "spells the operator id condition-negation once, in the module that names every operator" $ do
+            files <- sourceTree
+            [path | (path, bytes) <- Map.toList files, line <- Char8.lines bytes, "condition-negation" `ByteString.isInfixOf` line]
+                @?= ["protocol/Infector/Protocol/OperatorCatalog.hs"]
+        , testCase "gives no operator its catalog entry through a wildcard, so a new operator stops the compilation" $ do
+            catalog <- ByteString.readFile "ghc-api/shared/Infector/Ghc/Catalog.hs"
+            filter ("_ ->" `ByteString.isInfixOf`) (Char8.lines catalog) @?= []
         ]
 
 -- | The value of the top-level @version@ field of the package description.

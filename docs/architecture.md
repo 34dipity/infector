@@ -926,6 +926,8 @@ It depends only on GHC boot packages.
 The internal library `ghc-api` is the only library that depends on the `ghc` library, and it also depends on `ghc-boot` for the names of the language extensions.
 It holds the traversal in `Infector.Ghc.Ast`, the synthesis in `Infector.Ghc.Switch`, the decision in `Infector.Ghc.CandidateDecision`, and the catalog in `Infector.Ghc.Catalog`.
 A catalog names each operator and identifies the original and replacement names by defining module, spelling, and namespace.
+The closed type `OperatorFamily` of the library `protocol` holds every operator of the built-in catalog, and `familyName` gives the id of each one.
+The plugin looks for conditions to negate when a catalog holds an entry of the family `ConditionNegation`.
 The built-in catalog records the Prelude binding for each pair.
 The `extremum` operator resolves its three pairs through the `Ord`, `Foldable`, and `Bounded` classes.
 Each replacement keeps the type arguments and dictionaries of the original occurrence.
@@ -950,6 +952,10 @@ Conditionals on the compiler's version in the package description select the dir
 No module uses conditional compilation.
 The one variant module, `Infector.Ghc.Syntax`, differs in each series, so `ghc-api/ghc-9.10`, `ghc-api/ghc-9.12`, and `ghc-api/ghc-9.14` each hold a copy.
 It reads GHC's expressions and statements into the forms of `Infector.Ghc.ExpressionForm`, which the traversal in `Infector.Ghc.Ast` matches.
+A form names what a node is and holds the children that the traversal can enter, and no variant states what the traversal does with a node.
+Two declarations of `Infector.Ghc.ExpressionForm` decide that for all three series.
+For a shape around one expression, `treatment` enters the expression, passes over the node, or lists the node as a skipped region with a reason.
+For a shape without a child, `omission` passes over the node or lists it with a reason, and its type leaves no way to enter the node.
 Each variant names every constructor of GHC's expression and statement types, and the traversal names every form, so a constructor that a later GHC adds stops the compilation.
 Under GHC 9.10, the extension constructor of a typechecked statement has a strict field without values.
 GHC 9.10 reports an alternative for that constructor as redundant, so the variant for GHC 9.10 leaves the constructor out.
@@ -2798,7 +2804,7 @@ It times ordinary and instrumented `ghc -O1 -c -fforce-recomp` builds of the sam
 Every instrumented build must report one addition-to-subtraction mutation on each expected line.
 The benchmark fails if the manifest lists rejected candidates or skipped regions.
 After warming both builds, the benchmark alternates which runs first across three measured pairs.
-The median ratio of instrumented to ordinary elapsed time must be at most three.
+The median ratio of instrumented to ordinary elapsed time must be at most three for this module.
 On macOS arm64 with GHC 9.14.1, the median fell from 3.44 to 2.86 when guards shared the IO runner and id decoder.
 For primitive `Int` and `Word` arithmetic with a constant, an optimized build can select a signed offset before evaluating the operand.
 GHC emits one arithmetic operation for both alternatives, as described in [Select machine offsets after GHC simplifies arithmetic](adr/select-machine-offsets-after-ghc-simplifies-arithmetic.md).
@@ -2812,6 +2818,11 @@ The three ratios with GHC 9.14.2 were 2.475, 2.447, and 2.508.
 The caller allocated 5,080 bytes at both iteration counts with GHC 9.14.2.
 Experiment 2 measured such a module at 2.2 times the plain compile time at `-O1` and 4.5 times at `-O0`, with an object file about four times as large.
 The design accepts the cost at `-O0` as known and records it.
+
+After the ratio and the allocation passed their limits, the same benchmark measures a second module, which turns on `CPP` and holds 200 functions of the same form.
+The plugin replays the preprocessor over that module for each candidate.
+The checks of the manifests apply to the second module too, but its ratio has no budget.
+The last line of the output gives both median ratios, each with its count of candidates.
 
 Proof search timings compare the extracted checker at `2538a7a` with the reachable decision checker on macOS arm64 using GHC 9.14.1 at `-O1`.
 Elapsed times include process startup.

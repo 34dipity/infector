@@ -8,15 +8,19 @@ import Control.Monad (void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.ByteString qualified as ByteString
 import Data.ByteString.Char8 qualified as Char8
+import Data.Foldable (for_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf)
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Text qualified as Text
+import Data.Traversable (for)
+import Data.Version (showVersion)
 import GHC (moduleNameString)
 import GHC.Driver.Plugins (Plugin (driverPlugin, parsedResultAction, typeCheckResultAction), defaultPlugin)
 import GHC.Unit.Module.ModSummary (ModSummary (ms_hs_hash), ms_mod_name)
 import GHC.Utils.Panic (GhcException (CmdLineError, ProgramError), throwGhcExceptionIO)
 import Harness.CanaryLintError (canaryLintErrorFragments)
+import Harness.LibDir (compilerProcess, scriptProcess)
 import Harness.LintCanary (lintCanary)
 import Harness.Session (
     CompileRequest (CompileRequest, requestCoreDump, requestOptimisation, requestOutput, requestOutputDirectory, requestPlugin, requestTargets, requestUnitId),
@@ -37,8 +41,12 @@ import Outcomes (assertCompiled, assertNotCompiled)
 import PluginSessions (filesBelow, sessionPath, withPlugin, writeSessionFile)
 import SwitchBuilds (buildInstrumented)
 import SwitchPrograms (Program (programDirectory, programModules), activation)
+import System.Directory (createDirectory, getPermissions, setOwnerExecutable, setPermissions)
+import System.Environment (getEnvironment)
 import System.Exit (ExitCode (ExitSuccess))
-import System.FilePath (makeRelative, (</>))
+import System.FilePath (isAbsolute, makeRelative, searchPathSeparator, (</>))
+import System.Info (fullCompilerVersion)
+import System.Process (CmdSpec (RawCommand), CreateProcess (cmdspec, env), readCreateProcess)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 
@@ -53,11 +61,33 @@ harnessTests harness =
                , sourceChangeTest harness "appending to it" (AppendToSource appended) (Just . (<> appended))
                , environmentTest harness
                , coreDumpTest harness
+               , suiteCompilerTest
                ]
         )
   where
     appended :: ByteString.ByteString
     appended = Char8.pack "-- changed\n"
+
+{- | Proves that the harness starts the GHC that built the suite, and a script runner that starts the same GHC.
+The search path doesn't apply to an absolute path, and stand-ins that fail come first on the search path of both processes.
+-}
+suiteCompilerTest :: TestTree
+suiteCompilerTest =
+    testCase "starts the compiler that built the suite and its script runner, whatever the search path names" . withWorkspace $ \workspace -> do
+        let script = workspaceRoot workspace </> "Version.hs"
+            standIns = workspaceRoot workspace </> "stand-ins"
+            version = showVersion fullCompilerVersion <> "\n"
+        createDirectory standIns
+        for_ ["ghc", "runghc"] $ \name -> do
+            writeFile (standIns </> name) "#!/bin/sh\nexit 1\n"
+            setPermissions (standIns </> name) . setOwnerExecutable True =<< getPermissions (standIns </> name)
+        writeFile script "import Data.Version (showVersion)\nimport System.Info (fullCompilerVersion)\nmain :: IO ()\nmain = putStrLn (showVersion fullCompilerVersion)\n"
+        environment <- getEnvironment
+        let path = standIns <> [searchPathSeparator] <> fromMaybe "" (lookup "PATH" environment)
+        processes <- sequence [compilerProcess ["--numeric-version"], scriptProcess script []]
+        [isAbsolute executable | RawCommand executable _ <- map cmdspec processes] @?= [True, True]
+        printed <- for processes $ \process -> readCreateProcess process{env = Just (("PATH", path) : filter ((/= "PATH") . fst) environment)} ""
+        printed @?= [version, version]
 
 {- | Proves that a session links an executable with the plugin registered and that the executable receives exactly the environment that a run gives it.
 The session has no mutable file, and the fixture prints the value of @INFECTOR_ACTIVE@ and the number of its environment's variables.
