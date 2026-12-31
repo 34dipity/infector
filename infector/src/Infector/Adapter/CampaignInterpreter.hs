@@ -67,7 +67,7 @@ import GHC.IO.Handle (hDuplicate)
 import Infector.Adapter.GitDiff (changedLines, resolveCommit)
 import Infector.Adapter.InterfaceQuery (interfaceCommand)
 import Infector.Adapter.PluginBuild (provisionPlugin, readProjectCompiler, registeredPluginLibrary)
-import Infector.Adapter.Supervisor (Child, Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, capturedText, endChild, exitCodeNumber, interruptIfRecorded, newSupervisor, retryUntil, startChild, watchChild)
+import Infector.Adapter.Supervisor (Child, Ending (KilledAtOnce, TerminatedFirst), Interruption (Interruption), Supervisor, awaitChild, capturedText, clockReading, endChild, exitCodeNumber, interruptIfRecorded, newSupervisor, retryUntil, startChild, watchChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     InterfaceEvidence (UnattestedSource, UnknownInterface, UsesManifest),
@@ -462,21 +462,21 @@ runWithDeadline supervisor deadline run outputs =
     reading :: FilePath -> (Fd -> IO (Maybe DeadlineRunEnding)) -> IO (Maybe DeadlineRunEnding)
     reading path wait = bracket (try (openFd path ReadOnly defaultFileFlags{creat = Just 0o666, cloexec = True})) (traverse_ closeFd) (either (\(_ :: IOException) -> pure Nothing) wait)
 
--- | A reading of the monotonic clock.
+-- | A reading of the system's monotonic clock.
 monotonicReading :: IO Nanoseconds
 monotonicReading = Nanoseconds . toInteger <$> getMonotonicTimeNSec
 
 {- | The ending of a suite's run with a deadline from the run's start and with descriptors that read its two output files.
-Each poll of a run that goes on reads the clock and the sizes of both files through those descriptors, and 'polledEnding' decides from them.
+Each poll of a run that goes on reads the supervisor's clock and the sizes of both files through those descriptors, and 'polledEnding' decides from them.
 A run past its deadline or beyond the output cap ends its group with @SIGKILL@, and the answer names the bound that ended the run.
 A size that a poll can't read fails the request, after the group ended.
 -}
 deadlineEnding :: Supervisor -> Microseconds -> Fd -> Fd -> Child -> IO DeadlineRunEnding
 deadlineEnding supervisor deadline output errors child = do
-    start <- monotonicReading
+    start <- clockReading supervisor
     let polled :: IO (Maybe DeadlineRunEnding)
         polled = do
-            now <- monotonicReading
+            now <- clockReading supervisor
             captured <- sum <$> traverse (fmap (toInteger . fileSize) . getFdStatus) [output, errors]
             traverse (\ending -> RunEndedAs ending <$ endChild supervisor child) (polledEnding deadline (now - start) captured)
     watchChild supervisor child polled (deadlineRunEnding . endingOfCode . exitCodeNumber)

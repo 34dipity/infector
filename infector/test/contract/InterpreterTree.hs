@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-{- | The fresh trees and the checks that the contract tests of the campaign interpreter share.
+{- | The fresh trees, the checks, and the clock that the contract tests of the campaign interpreter share.
 Each test works in a fresh root from the system, and every path that a request names sits at least two levels below that root.
 A wrong removal or write thus stays inside the test's own root.
 The tests perform only requests that read or change that tree, requests that run a suite, and the requests for Git on a repository in that tree.
@@ -19,19 +19,31 @@ module InterpreterTree (
     exactBytes,
     expectedBytes,
     expectedMode,
+    CaseClock,
+    newCaseClock,
+    readCaseClock,
+    setCaseClock,
+    readFiveTimesMore,
 ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, finally, try)
+import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.Kind (Type)
 import Data.List (sort)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as Text
+import Data.Word (Word64)
 import Infector.Adapter.CampaignInterpreter (perform)
 import Infector.Core.CampaignProgram (Step, abortLine)
 import Infector.Core.CaptureProtocol (RunId (RunId))
-import Infector.Core.Interruption (Waited, waited)
+import Infector.Core.Interruption (MonotonicTime (MonotonicTime), Waited, waited)
 import Infector.Protocol.Digest (parseDigest, renderDigest)
+import StandInPipes (within)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, listDirectory)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -97,3 +109,28 @@ expectedMode path = try (getFileStatus path) >>= either (\(_ :: IOException) -> 
 -- | Every byte value, a carriage return before a line feed, and no final line feed.
 exactBytes :: ByteString
 exactBytes = ByteString.pack [0 .. 255] <> "\r\nlast"
+
+-- | A monotonic clock for a supervisor that stands still until the case sets it, and the number of its readings.
+type CaseClock :: Type
+newtype CaseClock = CaseClock (IORef (Word64, Int))
+
+-- | A clock that stands at 0 and that nothing read yet.
+newCaseClock :: IO CaseClock
+newCaseClock = CaseClock <$> newIORef (0, 0)
+
+readCaseClock :: CaseClock -> IO MonotonicTime
+readCaseClock (CaseClock clock) = atomicModifyIORef' clock (\(reading, readings) -> ((reading, readings + 1), MonotonicTime reading))
+
+-- | Makes every later reading give these nanoseconds.
+setCaseClock :: CaseClock -> Word64 -> IO ()
+setCaseClock (CaseClock clock) reading = atomicModifyIORef' clock (\(_, readings) -> ((reading, readings), ()))
+
+{- | Whether something reads the clock five more times before the bound of 'within' passes.
+No event announces a reading, so the wait polls the count a millisecond apart.
+-}
+readFiveTimesMore :: CaseClock -> IO Bool
+readFiveTimesMore (CaseClock clock) = do
+    (_, before) <- readIORef clock
+    let poll :: IO ()
+        poll = readIORef clock >>= \(_, readings) -> unless (readings >= before + 5) (threadDelay 1000 >> poll)
+    isJust <$> within poll

@@ -144,7 +144,7 @@ wholeRunTests infector =
         , testCase "leaves no inherited value or removed value in any file below dist-infector, in the report, or on either stream, and finds cabal's added value" (noLeak infector)
         , testCase "writes each line to standard error while the next suite still runs, which waits until the test has read the line" (streamedProgress infector)
         , testCase "ends a campaign with its report and its status also when its standard error can't be written" (closedStandardError infector)
-        , testCase "names the build of the bundled plugin on standard error before the build starts, which waits until the test has read the line" (pluginBuildLine infector)
+        , testCase "names the build of the bundled plugin on standard error before the build starts, which waits for as long as the test takes to read the line" (pluginBuildLine infector)
         , testCase "selects mutants by a diff with a byte beyond ASCII under LANG=C and completes the campaign" (nonAsciiDiff infector)
         , testCase "writes nothing of the standard error of cabal path, git, ghc --info, and ghc-pkg when each ends with 0, also beyond what a pipe holds" (quietHelpers infector)
         , testCase "writes the report to dist-infector/report.json in a project without a workspace" (reportInWorkspace infector)
@@ -175,7 +175,7 @@ wholeRunTests infector =
         , testCase "ends the suite's group after SIGKILL to infector alone and repeats only the interrupted mutant once" (killedCampaign infector)
         , testGroup
             "--jobs"
-            [ testCase "runs two mutants of one suite at once and never three, replaces a finished run while the first still waits, and keeps the serial report, the journal, and each run's files" (parallelRuns infector)
+            [ testCase "runs two mutants of one suite at once and never three for as long as the test holds them, replaces a finished run while the first still waits, and keeps the serial report, the journal, and each run's files" (parallelRuns infector)
             , testCase "runs the mutants of a suite whose concurrent baselines interfere one at a time after the concurrent check" (interferingBaselines infector)
             ]
         ]
@@ -461,7 +461,6 @@ It then checks by behaviour that it started with the default disposition of the 
 A writer into a pipe whose reader has gone must die of the signal, status 141, instead of getting a write error.
 The writer stops once its reader does, so the check can't hang, and it records the status in a file inside the per-test root.
 When the expectations hold a gate for its value of @INFECTOR_ACTIVE@, or @baseline@, it waits until the test opens the gate.
-It checks 300 times, a tenth of a second apart, and gives 118 when the gate stays shut.
 When the expectations hold the pipes of a held stand-in for its value of @INFECTOR_ACTIVE@, it waits until the test releases it, as 'heldLines' says.
 It then appends the value of @INFECTOR_ACTIVE@ that it got, or @baseline@, to the log that its @--log@ argument names.
 Last, it traces the names of its act and ends with the act's status, or by a signal of its own.
@@ -489,14 +488,7 @@ suiteStandIn project spelled actsFile =
     , "probe=\"$root/broken-pipe-probe.$$\""
     , "( yes; echo \"$?\" > \"$probe\" ) | head -c 1 > /dev/null"
     , "[ \"$(cat \"$probe\")\" = 141 ] || exit 120"
-    , "if [ -f \"$e/gate-$active\" ]; then"
-    , "  tries=0"
-    , "  until [ -f \"$e/open-$active\" ]; do"
-    , "    [ \"$tries\" -lt 300 ] || exit 118"
-    , "    tries=$((tries + 1))"
-    , "    sleep 0.1"
-    , "  done"
-    , "fi"
+    , "while [ -f \"$e/gate-$active\" ] && [ ! -f \"$e/open-$active\" ]; do sleep 0.1; done"
     ]
         <> heldLines "$active"
         <> [ "printf '%s\\n' \"$active\" >> \"$log\""
@@ -522,7 +514,7 @@ suiteStandIn project spelled actsFile =
 It and two children of its own hold the liveness pipe, and only the first child reads the release pipe.
 It writes the key into the start pipe and waits for the children, which end at the release.
 It then closes both pipes and goes on.
-When the expectations also hold the file @outlives-@ with the key, its group outlives @SIGTERM@ as 'StandInPipes.outlivingLines' says, with the marker @terminated-@ and the key.
+When the expectations also hold the file @outlives-@ with the key, the whole group ignores @SIGTERM@.
 -}
 heldLines :: String -> [String]
 heldLines key =
@@ -530,7 +522,6 @@ heldLines key =
     , "  [ -e \"$e/outlives-" <> key <> "\" ] && trap '' TERM"
     , "  exec 3> \"$e/alive-" <> key <> "\" 4< \"$e/release-" <> key <> "\""
     , "  read -r line <&4 | read -r line &"
-    , "  [ -e \"$e/outlives-" <> key <> "\" ] && trap 'printf \"%s\\\\n\" term >> \"$e/terminated-" <> key <> "\"' TERM"
     , "  printf '%s\\n' \"" <> key <> "\" > \"$e/started-" <> key <> "\""
     , "  wait \"$!\"; while [ \"$?\" -gt 128 ]; do wait \"$!\"; done"
     , "  exec 3>&- 4<&-"
@@ -638,9 +629,12 @@ suiteRecord project name = do
             )
         )
 
--- | The command line of a campaign with its report at the project's report path.
+{- | The command line of a campaign with its report at the project's report path.
+Its floor of an hour keeps the deadline of a held run out of reach, however long the test takes to release the run.
+The report and the floor come last, so a case can replace both by its own reports.
+-}
 campaignArguments :: Project -> [String]
-campaignArguments project = ["run", "--plugin-package-db", "/work/db", "--plugin-unit-id", "infector-plugin-0-inplace", "--report", "json=" <> projectReport project]
+campaignArguments project = ["run", "--plugin-package-db", "/work/db", "--plugin-unit-id", "infector-plugin-0-inplace", "--report", "json=" <> projectReport project, "--timeout-floor", "3600"]
 
 -- | The exit status and standard error of a run, with standard error cut to its last 4000 characters, for a failure message.
 describeEnd :: Run -> String
@@ -934,7 +928,7 @@ closedStandardError infector = withProject $ \project -> do
 
 {- | The standard scenario, whose suite waits in each run for the test to read the line that infector wrote before the run.
 The baselines wait for the line before them, the first mutant's run for the count, and the second mutant's run for the first mutant's line.
-A line that sat in a buffer until infector ended would keep its gate shut, so the suite would give 118, or its deadline would end a mutant's run.
+A line that sat in a buffer until infector ended would keep its gate shut, so the wait of 'openingGates' would pass its bound.
 -}
 streamedProgress :: FilePath -> Assertion
 streamedProgress infector = withProject $ \project -> do
@@ -954,24 +948,26 @@ streamedProgress infector = withProject $ \project -> do
     opened @?= map (const True) gates
 
 {- | Reads standard error line by line, opens each gate once a line starts with the gate's text, and gives every line that it read.
-A gate opens as a file of the expectations, which the suite stand-in waits for.
+A gate opens as a file of the expectations, which a stand-in waits for without a limit of its own.
+The wait for each line has the bound of 'awaited' instead, and its failure names the gates that are still shut.
 -}
 openingGates :: Project -> [(ByteString, String)] -> Handle -> IO ByteString
 openingGates project = go []
   where
     go :: [ByteString] -> [(ByteString, String)] -> Handle -> IO ByteString
-    go seen gates handle = do
-        atEnd <- hIsEOF handle
-        if atEnd
-            then pure (ByteString.concat (reverse seen))
-            else do
-                line <- Char8.hGetLine handle
-                let (opened, shut) = partition ((`ByteString.isPrefixOf` line) . fst) gates
-                traverse_ (\(_, key) -> writeExpectation project ("open-" <> key) "") opened
-                go ((line <> "\n") : seen) shut handle
+    go seen gates handle = awaited ("the next line of standard error while the gates " <> show (map snd gates) <> " are shut") (nextLine handle) >>= maybe (pure (ByteString.concat (reverse seen))) (opening seen gates handle)
+
+    opening :: [ByteString] -> [(ByteString, String)] -> Handle -> ByteString -> IO ByteString
+    opening seen gates handle line = do
+        let (opened, shut) = partition ((`ByteString.isPrefixOf` line) . fst) gates
+        traverse_ (\(_, key) -> writeExpectation project ("open-" <> key) "") opened
+        go ((line <> "\n") : seen) shut handle
+
+    nextLine :: Handle -> IO (Maybe ByteString)
+    nextLine handle = hIsEOF handle >>= \atEnd -> if atEnd then pure Nothing else Just <$> Char8.hGetLine handle
 
 {- | A campaign without an explicit plugin and with an empty cache, whose stand-in for the plugin's build waits until the test has read the line that names the build.
-A line that came after the build's start would keep the gate shut, so the stand-in would end without its note.
+A line that came after the build would keep the gate shut, so the wait of 'openingGates' would pass its bound.
 The build fails after the gate, so the run ends with the line of the plugin's provision.
 -}
 pluginBuildLine :: FilePath -> Assertion
@@ -980,7 +976,7 @@ pluginBuildLine infector = withProject $ \project -> do
     _ <- prepare infector project scenario
     let noted = projectExpect project </> "built-after-line"
         gate = projectExpect project </> "open-plugin"
-    bundledPluginCabal project ["tries=0", "until [ -f " <> quoted gate <> " ]; do", "  [ \"$tries\" -lt 300 ] || exit 118", "  tries=$((tries + 1))", "  sleep 0.1", "done", ": > " <> quoted noted, "exit 1"]
+    bundledPluginCabal project ["until [ -f " <> quoted gate <> " ]; do sleep 0.1; done", ": > " <> quoted noted, "exit 1"]
     run <- runInfectorReadingError (openingGates project [("infector: building the bundled plugin", "plugin")]) infector (projectRoot project) (projectDirectory project) (bundledArguments project) (bundledEnvironment project scenario)
     passed <- doesFileExist noted
     (runStandardError run, passed, runExitCode run) @?= ("infector: building the bundled plugin, or reusing its cached build\n" <> failureBytes (PluginProvisionFailed "the offline build of lib:infector-plugin failed"), True, ExitFailure 4)
@@ -1370,7 +1366,7 @@ finishes held key = do
 {- | The opening of a campaign with @--jobs 2@ on 'parallelScenario', where the runs of these three mutants wait for the test.
 The first two start together, in the order of a serial campaign.
 The second finishes while the first still waits, its record is then in the journal, and the third starts in its place.
-A serial campaign starts the second only once the first's deadline ended it, and the first then waits no more, so the case fails.
+A serial campaign starts the second only once the first ended, so the wait for the second's start passes its bound, and the case fails.
 -}
 openParallel :: Project -> Held -> String -> String -> String -> Assertion
 openParallel project held first second third = do

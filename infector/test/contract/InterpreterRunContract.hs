@@ -4,14 +4,14 @@
 A suite stand-in is a shell script that the test writes into its tree, and a run of it gets a synthetic environment.
 A stand-in only checks: it takes its expectations from its arguments or from a file of synthetic values beside it, and its exit status is its verdict.
 It never writes or prints its environment, and no assertion shows an environment that a stand-in got.
-Each run has a deadline, so a stand-in that never ends fails its test.
+Each wait for a run has a bound, so a stand-in that never ends fails its test.
 -}
 module InterpreterRunContract (interpreterRunTests) where
 
-import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (IOException, bracket, finally, try)
-import Control.Monad (mfilter, unless, when)
+import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, try)
+import Control.Monad (mfilter)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Foldable (traverse_)
@@ -25,35 +25,31 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Text.Read (decimal)
 import Data.Typeable (Typeable, typeOf)
-import Infector.Adapter.CampaignInterpreter (perform)
+import Infector.Adapter.CampaignInterpreter (perform, performWithin)
+import Infector.Adapter.Supervisor (newSupervisorWithGrace)
 import Infector.Core.CampaignProgram (ScheduledRun (ScheduledRun), Step (AwaitRun, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput))
 import Infector.Core.Duration (Microseconds (Microseconds))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Result (RunEnding (ExceededOutputLimit, Passed, TimedOut))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
-import InterpreterTree (answer, answered, expectedBytes, namesIn, superuser, withBase)
+import InterpreterTree (answer, answered, expectedBytes, namesIn, newCaseClock, readCaseClock, readFiveTimesMore, setCaseClock, superuser, withBase)
 import ProcessLock (exclusively)
-import StandInPipes (endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
+import StandInPipes (StandInPipes (pipesReleased), awaited, blockingLines, endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
-import System.IO (IOMode (ReadWriteMode), hPutStrLn, withFile)
-import System.IO.Error (isEOFError, isFullError)
-import System.Posix.Files (createNamedPipe, fileSize, getFileStatus, setFileMode)
-import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (nonBlock), OpenMode (ReadOnly), closeFd, createPipe, defaultFileFlags, dup, dupTo, fdToHandle, openFd, setFdOption, stdInput)
-import System.Posix.IO.ByteString qualified as Posix
-import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
-import System.Posix.Types (ProcessID)
-import System.Timeout (timeout)
+import System.Posix.Files (fileSize, getFileStatus, setFileMode)
+import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, dup, dupTo, fdToHandle, setFdOption, stdInput)
+import System.Posix.Signals (nullSignal, signalProcess)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase, (@?=))
 
 interpreterRunTests :: TestTree
 interpreterRunTests =
     testGroup
         "suite runs"
         [ testCase "runs with exactly the run's arguments, working directory, and environment" exactRun
-        , testCase "gives the suite a standard input at its end from the start" standardInputAtEnd
+        , testCase "gives the suite a standard input that is at its end from the start" standardInputAtEnd
         , testCase "truncates both output files and keeps a mebibyte of each stream whole" completeOutputs
         , testCase "takes the output files of a suite run as one value, and its deadline in microseconds" $
             [fieldsOf (RunSuite @()), fieldsOf (RunWithDeadline @()), fieldsOf (ScheduledRun @())]
@@ -61,13 +57,13 @@ interpreterRunTests =
         , testCase "gives each output stream of a suite with a deadline and of a concurrent suite the file of its name" namedOutputs
         , testCase "answers the status of a suite that exited with 0 and with 3, and the signal of a suite that killed itself" endings
         , testCase "answers that a suite didn't start for each failure before the process exists, and no process ran" notStarted
-        , testCase "ends the suite's process when an exception interrupts the wait, and passes the exception on" interruptedWait
-        , testCase "a deadline ends the suite and its child" deadlineEndsChild
+        , testCase "ends the suite and its children and reaps the suite when an exception interrupts the wait, and then passes the exception on" interruptedWait
+        , testCase "ends a suite and its children once the supervisor's clock reaches the run's deadline and not a nanosecond sooner" deadlineEndsChild
         , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
         , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
         , testCase "counts an output file that the suite removed by its path as its first action, and ends the suite and its children at the output cap" removedOutputCap
         , testCase "answers that a suite didn't start for an output file that the user can write and can't read, and no process ran" unreadableOutput
-        , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
+        , testCase "gives a suite that still runs its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
 
 -- | The arguments of the exact run, with a space, an empty argument, and a non-ASCII argument.
@@ -109,50 +105,47 @@ data ParentInput
     | -- | A pipe whose writing end stays open, so a suite that inherits it never reaches its end.
       OpenPipe
 
-{- | The ending of a run of a suite, which must end within its deadline.
+{- | The ending of a run of a suite, which must end before the bound of 'awaited' passed.
 The run holds the process-wide lock, and it swaps the test's own standard input for an open pipe only while it holds the lock.
 -}
 runWithin :: ParentInput -> SuiteRun -> FilePath -> FilePath -> IO (Maybe ProcessEnding)
 runWithin input run standardOutput standardError =
     exclusively . parent $
-        timeout (20 * 1000000) (answer (RunSuite run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteStandardError = standardError} id))
-            >>= maybe (assertFailure "the run passed its deadline of 20 seconds") answered
+        awaited "the suite's run to end" (answer (RunSuite run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteStandardError = standardError} id))
+            >>= answered
   where
     parent :: IO a -> IO a
     parent = case input of
         SharedInput -> id
         OpenPipe -> withOpenStandardInput
 
--- | The child holds a pipe open until the deadline ends it or the test releases it.
+{- | Runs the action in a thread of its own.
+It gives the thread and the wait for the action's result, which holds an exception as its text, or nothing once the bound of 'within' passed.
+-}
+inOwnThread :: IO a -> IO (ThreadId, IO (Maybe (Either String a)))
+inOwnThread action = do
+    result <- newEmptyMVar
+    thread <- forkIO (try @SomeException action >>= putMVar result . either (Left . show) Right)
+    pure (thread, within (takeMVar result))
+
+{- | A suite that blocks with two children, under a deadline of two seconds on a clock that the case sets.
+The first readings include the run's start, which can follow the suite's start line.
+The supervisor goes on reading its clock while the clock stands a nanosecond before the deadline, and it reads the clock no more once it ended the run.
+-}
 deadlineEndsChild :: Assertion
-deadlineEndsChild = withBase $ \base -> do
+deadlineEndsChild = withBase $ \base -> withStandInPipes base "timed" $ \pipes -> exclusively $ do
     let suite = base </> "timed-suite"
-        held = base </> "held"
-        release = base </> "release"
-        started = base </> "started"
-    mapM_ (`createNamedPipe` 0o600) [held, release]
-    standIn
-        suite
-        [ "(: > " <> quoted started
-        , "read -r line) 3>" <> quoted held <> " <" <> quoted release <> " &"
-        , "exec /bin/sleep 5"
-        ]
-    let reader = openFd held ReadOnly defaultFileFlags{nonBlock = True}
-        run = RunWithDeadline 2000000 (plainRun base suite []) (outputsIn base) id
-        waitForClose descriptor = do
-            bytes <- try (Posix.fdRead descriptor 1)
-            case bytes of
-                Left err
-                    | isFullError err -> threadDelay 10000 >> waitForClose descriptor
-                    | isEOFError err -> pure True
-                    | otherwise -> ioError err
-                Right _ -> pure False
-    bracket reader closeFd $ \descriptor -> withFile release ReadWriteMode $ \control ->
-        flip finally (hPutStrLn control "") $ do
-            ending <- answered =<< answer run
-            childStarted <- doesFileExist started
-            closed <- timeout 1000000 (waitForClose descriptor)
-            (ending, childStarted, closed) @?= (Just (RunEndedAs TimedOut), True, Just True)
+    standIn suite (blockingLines "timed" pipes)
+    clock <- newCaseClock
+    supervisor <- newSupervisorWithGrace (readCaseClock clock)
+    (_, result) <- inOwnThread (performWithin supervisor (RunWithDeadline 2000000 (plainRun base suite []) (outputsIn base) id))
+    startedWithin pipes >>= (@?= Just "timed")
+    readFiveTimesMore clock >>= assertEqual "five more readings of the clock from the run's start" True
+    setCaseClock clock 1999999999
+    readFiveTimesMore clock >>= assertEqual "five more readings of the clock a nanosecond before the deadline" True
+    setCaseClock clock 2000000000
+    result >>= (@?= Just (Right (Right (Answered (Just (RunEndedAs TimedOut))))))
+    endedWithin pipes >>= assertBool "expected the suite's children to end with the suite"
 
 {- | The cap in bytes on the two output files of one run together, as its decision record states it.
 The case restates the value, so a change of the cap fails here until this line follows it.
@@ -296,7 +289,7 @@ exactRun = withBase $ \base -> do
 The end of the input must come at once and without an error.
 A closed standard input fails the read with a status other than 0, and a byte on it reaches the output file.
 During the run, the test's own standard input is a pipe that stays open, so a suite that inherits it never reaches its end.
-Such an input makes the run pass its deadline.
+Such an input makes the run pass the bound of 'runWithin'.
 Both of the pipe's own descriptors close on exec, so no child holds the writing end.
 Once the test closes that end, a @cat@ that inherited the reading end reaches its end and exits, even when the interpreter left it running.
 -}
@@ -393,25 +386,26 @@ notStarted = withBase $ \base -> do
         exists <- doesFileExist path
         if exists then ByteString.null <$> ByteString.readFile path else pure True
 
-{- | A stand-in writes its own process id into the per-test tree and then replaces itself with a sleep of ten minutes.
-A deadline of two seconds around the request interrupts the interpreter's wait.
-The deadline's exception must come through, so the result is the timeout and never a fixed line.
-The interpreter must end the process on the way, so the process vanishes within five seconds.
-The process counts as vanished when a signal of number 0 can't reach it, which also means that the interpreter reaped it.
-The case ends a process that the interpreter left behind, so no sleep outlives the case.
-It signals the process only while the process is still there, and never a process id of 1 or below, so a reused id stays safe.
+{- | A suite writes its process id and then blocks with two children, and the test ends the thread that waits for the suite.
+The exception must come through, so the result is the exception and never a fixed line.
+The interpreter reaps the process before it passes the exception on.
+A signal of number 0 reaches a process until its reap, so the one signal right after the result must reach none.
+The case never signals a process id of 1 or below.
 -}
 interruptedWait :: Assertion
-interruptedWait = withBase $ \base -> do
-    let suite = base </> "sleeping-suite"
+interruptedWait = withBase $ \base -> withStandInPipes base "interrupted" $ \pipes -> exclusively $ do
+    let suite = base </> "blocking-suite"
         processFile = base </> "suite-process"
-    standIn suite ["echo $$ > " <> quoted processFile, "exec /bin/sleep 600"]
-    result <- exclusively (timeout (2 * 1000000) (perform (RunSuite (plainRun base suite []) (outputsIn base) id)))
+    standIn suite (("echo $$ > " <> quoted processFile) : blockingLines "interrupted" pipes)
+    (waiting, result) <- inOwnThread (perform (RunSuite (plainRun base suite []) (outputsIn base) id))
+    startedWithin pipes >>= (@?= Just "interrupted")
     written <- expectedBytes processFile
     process <- maybe (assertFailure "expected the stand-in's process id above 1") (pure . fromIntegral) (mfilter (> 1) (processId (decodeUtf8Lenient written)))
-    gone <- goneWithin process (50 :: Int)
-    unless gone (endProcess process)
-    (either (const "a fixed line") (const "an answer") <$> result, gone) @?= (Nothing :: Maybe String, True)
+    within (killThread waiting) >>= (@?= Just ())
+    ending <- result
+    reached <- either (\(_ :: IOException) -> False) (const True) <$> try (signalProcess nullSignal process)
+    (ending, reached) @?= (Just (Left (show ThreadKilled)), False)
+    endedWithin pipes >>= assertBool "expected the suite's children to end with the suite"
   where
     -- The decimal number on the first line that the stand-in wrote, or nothing when that line holds anything else.
     processId :: Text -> Maybe Int
@@ -419,42 +413,22 @@ interruptedWait = withBase $ \base -> do
         Right (number, "") -> Just number
         _ -> Nothing
 
-    -- Whether the process has vanished, asked every tenth of a second for this many tries.
-    goneWithin :: ProcessID -> Int -> IO Bool
-    goneWithin process tries = do
-        reached <- either (\(_ :: IOException) -> False) (const True) <$> try (signalProcess nullSignal process)
-        if not reached then pure True else if tries <= 0 then pure False else threadDelay 100000 >> goneWithin process (tries - 1)
-
-    -- Ends a process whose id exceeds 1 and that a signal of number 0 still reaches, and nothing else.
-    endProcess :: ProcessID -> IO ()
-    endProcess process = do
-        stillThere <- not <$> goneWithin process 0
-        when (process > 1 && stillThere) (either (\(_ :: IOException) -> ()) id <$> try (signalProcess sigKILL process))
-
-{- | The test holds a pipe whose writing end a child could inherit, and it starts a stand-in that marks its start and sleeps for three seconds.
-While the stand-in still runs, the test closes its own writing end and reads the pipe.
-The read reaches the end within one second only when no child holds a copy of the writing end.
-The stand-in ends by itself, so an interpreter that passes the descriptor on leaves no process behind.
+{- | The test holds a pipe whose writing end a child could inherit, and it starts a stand-in that blocks until the test releases it.
+After the stand-in's start line, the test closes its own writing end and reads the pipe.
+The read reaches the end only when no child holds a copy of the writing end.
+The release follows the read, so the stand-in still runs when the end arrives.
 The whole case holds the process-wide lock, so no other test's child can inherit the pipe.
 -}
 noOtherDescriptor :: Assertion
-noOtherDescriptor = withBase $ \base -> exclusively $ do
+noOtherDescriptor = withBase $ \base -> withStandInPipes base "holding" $ \pipes -> exclusively $ do
     let suite = base </> "holding-suite"
-        started = base </> "started"
-    standIn suite [": > " <> quoted started, "exec /bin/sleep 3"]
+    standIn suite (blockingLines "holding" pipes)
     (readEnd, writeEnd) <- createPipe
     reader <- fdToHandle readEnd
-    finished <- newEmptyMVar
-    _ <- forkIO (try (perform (RunSuite (plainRun base suite []) (outputsIn base) id)) >>= putMVar finished)
-    running <- waitFor started (30 :: Int)
+    (_, result) <- inOwnThread (perform (RunSuite (plainRun base suite []) (outputsIn base) id))
+    startedWithin pipes >>= (@?= Just "holding")
     closeFd writeEnd
-    ended <- timeout 1000000 (ByteString.hGetContents reader)
-    result <- timeout (20 * 1000000) (takeMVar finished)
-    (running, ended, fmap (either (\(failure :: IOException) -> Left (show failure)) (either (Left . show) Right)) result)
-        @?= (True, Just "", Just (Right (Answered (Just (ExitedWith 0)))))
-  where
-    -- Whether the file appears, asked every tenth of a second for this many tries.
-    waitFor :: FilePath -> Int -> IO Bool
-    waitFor path tries = do
-        exists <- doesFileExist path
-        if exists then pure True else if tries <= 0 then pure False else threadDelay 100000 >> waitFor path (tries - 1)
+    held <- within (ByteString.hGetContents reader)
+    pipesReleased pipes
+    ending <- result
+    (held, ending) @?= (Just "", Just (Right (Right (Answered (Just (ExitedWith 0))))))

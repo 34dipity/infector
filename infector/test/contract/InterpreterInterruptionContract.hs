@@ -6,12 +6,12 @@ A stand-in that blocks never ends by itself, and its pipes tell the test when it
 The test sets the supervisor's record and never signals a process itself.
 Every case that starts a process holds the process-wide lock, so no other test's child inherits the test's pipes.
 -}
-module InterpreterInterruptionContract (interpreterInterruptionTests) where
+module InterpreterInterruptionContract (checkCabalGrace, interpreterInterruptionTests) where
 
-import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (AsyncException (ThreadKilled), SomeException, bracket, try)
-import Control.Monad (unless, void)
+import Control.Monad (void)
 import Data.ByteString qualified as ByteString
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Kind (Type)
@@ -21,18 +21,18 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word64)
 import Infector.Adapter.CampaignInterpreter (interpret, interpretProjectWithin, performWithin)
-import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, diagnosedText, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, platformSignal, recordSignal, startChild)
+import Infector.Adapter.Supervisor (Ending (KilledAtOnce, TerminatedFirst), GuardFailure (GuardFailure), Interruption (Interruption), Supervisor, awaitChild, diagnosedText, endChild, endChildren, interruptIfRecorded, newGuardedSupervisor, newSupervisor, newSupervisorWith, newSupervisorWithGrace, platformSignal, recordSignal, startChild)
 import Infector.Core.BuildPlan (UnitId (UnitId))
-import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request)
+import Infector.Core.CampaignProgram (Program, ScheduledRun (ScheduledRun), Step (AwaitRun, InterfaceUsesManifest, MakeDirectories, ReadInterfaceEvidence, RegisteredPluginLibrary, RunCabal, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request)
 import Infector.Core.CommandLine (PluginLocation (PluginLocation))
 import Infector.Core.Duration (Microseconds (Microseconds, microsecondsCount))
-import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), Waited (Answered), signalNumber, waited)
 import Infector.Core.Result (RunEnding (Passed))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
-import InterpreterTree (withBase)
+import InterpreterTree (newCaseClock, readCaseClock, readFiveTimesMore, setCaseClock, withBase)
 import ProcessLock (exclusively)
-import StandInPipes (StandInPipes (pipesAlive, pipesRelease, pipesReleased, pipesStart, pipesStartEnd), awaited, blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, patience, startedWithin, withStandInPipes, within)
-import System.Directory (createDirectory, doesPathExist, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
+import StandInPipes (StandInPipes (pipesAlive, pipesRelease, pipesReleased, pipesStart, pipesStartEnd), blockingLines, endedWithin, holdingLines, notedWithin, outlivingLines, patience, startedWithin, withStandInPipes, within)
+import System.Directory (createDirectory, doesPathExist, getCurrentDirectory, getPermissions, removeDirectoryRecursive, setOwnerExecutable, setOwnerWritable, setPermissions)
 import System.Exit (ExitCode (ExitFailure))
 import System.FilePath (takeDirectory, (<.>), (</>))
 import System.IO (hClose, hFlush, hGetLine, hPutStrLn)
@@ -59,11 +59,11 @@ interpreterInterruptionTests =
         , testCase "can end children while a guard has yet to acknowledge the start" guardStarting
         , testCase "ends a suite whose group ignores SIGTERM, though the clock of a building child's grace stands still" suiteAtOnce
         , testCase "gives a building child's group SIGTERM first, which ends a child that handles it" buildingTerminated
-        , testCase "gives a building child's group that outlives SIGTERM one SIGTERM, and SIGKILL once its clock reaches the grace and not a nanosecond sooner" buildingAfterGrace
-        , testCase "ends a building child's group that outlives SIGTERM for a second signal, though the clock of its grace stands still" buildingSecondSignal
+        , testCase "gives a building child's group that outlives SIGTERM one SIGTERM, and SIGKILL once the supervisor's clock shows two seconds and not a nanosecond sooner" buildingAfterGrace
+        , testCase "leaves a building child's group in its grace alone for a signal less than a second after the first, and ends it at once for one a second after the first" buildingSecondSignal
         , testCase "ends the reads of a failed command's standard error a second on its clock after their start, while a process outside the command's group keeps the pipe filled, and relays what they took" filledError
         , testCase "gives each interrupting signal the platform's number that the core reports" signalNumbers
-        , testCase "takes a signal less than a second after the first or before its reading as the same interruption, and one a second after it as the second signal" deliveryWindow
+        , testCase "ends the process by a signal a second after the first, and by none for the first, for one less than a second after it, and for one before its reading" deliveryWindow
         , testCase "answers a child that SIGTERM ended with the signal that the record gets within a twentieth of a second, and a child that SIGKILL ended at once" lateRecord
         , testCase "keeps the signal of a program that ran below a linked plugin library when the link's temporary directory can't go" linkedLibrary
         ]
@@ -207,51 +207,63 @@ buildingTerminated = withBase $ \base -> withStandInPipes base "builder" $ \pipe
     noted <- notedWithin marker
     (line, answer, ended, noted) @?= (Just "builder", Right (Just Interrupt), True, Just ["terminated"])
 
-{- | A building stand-in whose group outlives @SIGTERM@, under a grace of three tenths of a second on a clock that the case sets.
+-- | The supervisor gives a building child the full grace.
+buildingAfterGrace :: Assertion
+buildingAfterGrace = withBase $ \base -> checkGrace base "stand-in" buildingWait
+
+{- | The interpreter chooses the same grace for 'RunCabal'.
+The suite starts a separate process whose search path names only the fresh directory below its working directory.
+-}
+checkCabalGrace :: Assertion
+checkCabalGrace = do
+    base <- (</> "tools") <$> getCurrentDirectory
+    createDirectory base
+    checkGrace base "cabal" $ \supervisor _ -> interruptionOf supervisor (AnyStep (RunCabal [] Map.empty base id))
+
+{- | A building stand-in whose group outlives @SIGTERM@, under the product's grace of two seconds on a clock that the case sets.
 The marker shows that @SIGTERM@ came first, and its one line after the group's end shows that the grace sent no further @SIGTERM@.
 The supervisor goes on reading its clock while the clock stands a nanosecond before the grace, and the wait answers once the clock reaches the grace.
 A supervisor that ends the group reads its clock at most four more times: once for the start of the grace, once as its wait ends, and twice as the wait's exception ends the child again.
 A supervisor that ended the group sooner would thus never give a fifth reading, and the case would fail at the wait for those readings.
 -}
-buildingAfterGrace :: Assertion
-buildingAfterGrace = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
-    let executable = base </> "stand-in"
+checkGrace :: FilePath -> FilePath -> (Supervisor -> FilePath -> IO (Either String (Maybe InterruptingSignal))) -> Assertion
+checkGrace base name wait = withStandInPipes base "builder" $ \pipes -> exclusively $ do
+    let executable = base </> name
         marker = base </> "terminated"
     standIn executable (outlivingLines marker "builder" pipes)
-    clock <- newIORef (0, 0 :: Int)
-    supervisor <- newSupervisorWith 300000 (atomicModifyIORef' clock (\(reading, readings) -> ((reading, readings + 1), MonotonicTime reading)))
-    let readFiveTimesMore :: IO ()
-        readFiveTimesMore = do
-            (_, before) <- readIORef clock
-            let poll :: IO ()
-                poll = readIORef clock >>= \(_, readings) -> unless (readings >= before + 5) (threadDelay 1000 >> poll)
-            awaited "five more readings of the supervisor's clock" poll
-        standAt :: Word64 -> IO ()
-        standAt reading = atomicModifyIORef' clock (\(_, readings) -> ((reading, readings), ()))
-    result <- blockedWait (buildingWait supervisor executable) pipes $ do
+    clock <- newCaseClock
+    supervisor <- newSupervisorWithGrace (readCaseClock clock)
+    result <- blockedWait (wait supervisor executable) pipes $ do
         _ <- recordSignal supervisor Hangup
         notedWithin marker >>= (@?= Just ["term"])
-        readFiveTimesMore
-        standAt 299999999
-        readFiveTimesMore
-        standAt 300000000
+        readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on from the grace's start"
+        setCaseClock clock 1999999999
+        readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on a nanosecond before the grace's end"
+        setCaseClock clock 2000000000
     noted <- notedWithin marker
     (result, noted) @?= ((Just "builder", Right (Just Hangup), True), Just ["term"])
 
-{- | A building stand-in whose group outlives @SIGTERM@, under a supervisor whose clock stands still.
-Once the marker shows the first signal's @SIGTERM@, ending every child's group as a second signal does ends the group, since no grace passes on that clock.
+{- | A building stand-in whose group outlives @SIGTERM@, under the product's grace on a clock that the case sets.
+A signal a nanosecond less than a second after the first ends nothing, so the supervisor goes on reading its clock, as 'buildingAfterGrace' explains.
+A signal a second after the first ends the group, since the clock never reaches the end of the grace.
+Its record returns while the grace goes on, so the wait for the child holds no lock that the record needs.
 -}
 buildingSecondSignal :: Assertion
 buildingSecondSignal = withBase $ \base -> withStandInPipes base "builder" $ \pipes -> exclusively $ do
     let executable = base </> "stand-in"
         marker = base </> "terminated"
     standIn executable (outlivingLines marker "builder" pipes)
-    supervisor <- newSupervisorOnStillClock
+    clock <- newCaseClock
+    supervisor <- newSupervisorWithGrace (readCaseClock clock)
     result <-
         blockedWait (buildingWait supervisor executable) pipes $ do
             _ <- recordSignal supervisor Terminate
             notedWithin marker >>= (@?= Just ["term"])
-            endChildren supervisor
+            setCaseClock clock 999999999
+            recordSignal supervisor Interrupt >>= (@?= Nothing)
+            readFiveTimesMore clock >>= assertBool "expected the supervisor to read its clock on after a signal of the same interruption"
+            setCaseClock clock 1000000000
+            within (recordSignal supervisor Interrupt) >>= (@?= Just (Just Interrupt))
     result @?= (Just "builder", Right (Just Terminate), True)
 
 {- | Each blocking request: the test waits for the stand-in's line, sets the record, and expects the signal as the answer and the end of the liveness pipe.
@@ -369,26 +381,26 @@ secondSignal = withBase $ \base -> withStandInPipes base "suite" $ \pipes -> exc
     (line, ended) @?= (Just "suite", True)
 
 {- | Signals recorded under a clock that the test sets.
-The record takes the first one, and a later one less than a second after it or before its reading changes nothing.
-One a second or more after the first one is the second signal.
+The first one interrupts, and a later one less than a second after it or before its reading changes nothing, so neither ends the process.
+One a second or more after the first one ends the process, and the answer names it.
 The record keeps the first signal throughout.
 -}
 deliveryWindow :: Assertion
 deliveryWindow = do
     now <- newIORef (MonotonicTime 5000000000)
     supervisor <- newSupervisorWith 0 (readIORef now)
-    let deliveredAt :: Word64 -> InterruptingSignal -> IO Delivery
-        deliveredAt reading signal = writeIORef now (MonotonicTime reading) >> recordSignal supervisor signal
-    deliveries <-
+    let endingAt :: Word64 -> InterruptingSignal -> IO (Maybe InterruptingSignal)
+        endingAt reading signal = writeIORef now (MonotonicTime reading) >> recordSignal supervisor signal
+    endings <-
         sequence
-            [ deliveredAt 5000000000 Terminate
-            , deliveredAt 5999999999 Interrupt
-            , deliveredAt 4000000000 Hangup
-            , deliveredAt 6000000000 Quit
+            [ endingAt 5000000000 Terminate
+            , endingAt 5999999999 Interrupt
+            , endingAt 4000000000 Hangup
+            , endingAt 6000000000 Quit
             ]
     recorded <- try @Interruption (interruptIfRecorded supervisor)
-    (deliveries, either (\(Interruption signal) -> Just signal) (const Nothing) recorded)
-        @?= ([FirstSignal, SameInterruption, SameInterruption, SecondSignal], Just Terminate)
+    (endings, either (\(Interruption signal) -> Just signal) (const Nothing) recorded)
+        @?= ([Nothing, Nothing, Nothing, Just Quit], Just Terminate)
 
 {- | Waits for a stand-in that ends itself by a signal while the record is empty, under a clock that the test sets.
 A child that @SIGTERM@ ended gets a wait for a late record, and a record set during that wait makes the answer the signal.

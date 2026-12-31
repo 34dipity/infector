@@ -1,8 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The exit statuses of @infector@, how the process ends with one, and the status of a completed campaign.
+-- | The exit statuses of @infector@, how the process ends with one, what a repeated signal means, and the status of a completed campaign.
 module ExitStatusTests (exitStatusTests) where
 
+import Data.List (mapAccumL)
 import Data.Ratio ((%))
 import Hedgehog (assert, cover, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
@@ -20,7 +21,7 @@ import Infector.Core.ExitStatus (
     processPlace,
     scoredExitStatus,
  )
-import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate))
+import Infector.Core.Interruption (Delivery (FirstSignal, SameInterruption, SecondSignal), InterruptingSignal (Hangup, Interrupt, Quit, Terminate), MonotonicTime (MonotonicTime), RecordedSignal (RecordedSignal), recordDelivery)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Survived, Timeout), summarize)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertFailure, testCase, (@?=))
@@ -68,6 +69,9 @@ processEndTests =
         , testCase "exits as process 1 with 128 plus the number of the signal that ends any other process" $
             [processEnd FirstProcess recorded status | (recorded, status) <- [(Nothing, Interrupted Hangup), (Just Quit, GatePassed), (Just Terminate, Interrupted Interrupt)]]
                 @?= map ExitWithStatus [129, 131, 130]
+        , testCase "takes a signal less than a second after the first as the same interruption and a later one as the second signal, and keeps the record of the first signal" $
+            mapAccumL (\recorded (reading, signal) -> recordDelivery (MonotonicTime reading) signal recorded) Nothing [(5000000000, Terminate), (5999999999, Interrupt), (4000000000, Hangup), (6000000000, Quit)]
+                @?= (Just (RecordedSignal Terminate (MonotonicTime 5000000000)), [FirstSignal, SameInterruption, SameInterruption, SecondSignal])
         ]
 
 -- | The status of a completed campaign, from the statuses of its mutants.
