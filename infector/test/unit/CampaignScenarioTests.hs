@@ -11,7 +11,7 @@ import CampaignWorld (
     Interruption (Interruption),
     RunView (viewEnvironment, viewExecutable),
     SuiteAct (SuiteAct),
-    World (worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldEntries, worldEnvironment, worldInterruption, worldLog, worldRandom, worldRoot, worldSuites, worldUnwritable, worldWaits),
+    World (worldCabal, worldCapacity, worldClock, worldDeadlines, worldDurations, worldEntries, worldEnvironment, worldInterruption, worldLog, worldOutputBytes, worldRandom, worldRoot, worldSuites, worldUnwritable, worldWaits),
     WorldCabal (cabalAbiTag, cabalAdded, cabalCaptureExtras, cabalEnding, cabalOutputs, cabalRemoved, cabalSession, cabalSuites),
     cabalSpelling,
     interfaceResponse,
@@ -74,15 +74,15 @@ import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromB
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
-import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants))
+import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), ReportAnnotations (ReportAnnotations))
-import Infector.Core.Result (MutantStatus (Duplicate, Ignored, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize, summaryCount)
+import Infector.Core.Result (MutantStatus (Duplicate, Ignored, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (ExceededOutputLimit, Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize, summaryCount)
 import Infector.Core.RunCampaign (runCampaign)
-import Infector.Core.SuiteRun (SuiteRun (SuiteRun))
+import Infector.Core.SuiteRun (SuiteRun (SuiteRun), outputLimitBytes)
 import Infector.Core.Workspace (
     BaselineOutputPaths (BaselineOutputPaths),
     JournalLine (JournalEntry),
@@ -161,8 +161,11 @@ campaignScenarioTests =
             , testCase "jobs records only the isolated confirmation of a timeout and repeats the provisional run after an interruption" parallelTimeout
             , testCase "jobs journals a confirmed timeout before a later detection and replays both without running the mutant" timeoutBeforeKill
             , testCase "uses the longer elapsed baseline for each active run in either measurement order" baselineDeadlines
+            , testCase "bounds each run by the larger of the floor and the factor times the longer baseline, which default to five seconds and 3" optionDeadlines
+            , testCase "repeats each named timeout option with its spelling in a replay command, and neither for a campaign without them" replayedTimeouts
             , testCase "ends a campaign of killed mutants alone with the status 0" allKilled
             , testCase "ends a campaign of inconclusive results alone with the status 2" onlyInconclusive
+            , testCase "reports a mutant whose run floods its output as output-limit, with the status 2 and one such result in the report's summary" floodedMutant
             , testCase "changes the exit status across one third without measuring any mutant again" minimumScoreCampaign
             , testCase "preserves the status without score data or after an interruption" minimumScoreWithoutData
             , testCase "completes an empty selection without any suite launches" noMutant
@@ -202,6 +205,7 @@ campaignScenarioTests =
             , testCase "ends a campaign whose journal can't be written with the status 5 and the journal's path" unwritableJournal
             , testCase "runs a mutant again whose record timed out under a shorter deadline than the campaign's" timedOutUnderLongerDeadline
             , testCase "runs a mutant again whose record took longer than the campaign's deadline" finishedUnderShorterDeadline
+            , testCase "runs a mutant again whose record doesn't hold under the deadline of the campaign's timeout options" recordsUnderTimeoutOptions
             , testCase "names a suite whose executable can't be read, journals none of its runs, and keeps its records for a later campaign" unreadableSuiteExecutable
             , testCase "takes no record whose run's entry is a regular file or a symbolic link, and removes the entry at the end" runEntryOfOtherKind
             , testCase "keeps every record of earlier inputs at any stop of a campaign under other inputs until that campaign has journaled all its runs" stoppedUnderOtherInputs
@@ -238,6 +242,8 @@ campaignScenarioTests =
         , testGroup
             "failures"
             [ testCase "ends each usage error with the status 64 without a request" usageErrors
+            , testCase "ends a malformed or a repeated --timeout-factor with the status 64 and its line, without a request" timeoutFactorErrors
+            , testCase "ends a malformed or a repeated --timeout-floor with the status 64 and a line that asks for an unsigned number, without a request" timeoutFloorErrors
             , testCase "ends each failure of the project's shape with the status 5 without a cabal request" projectShape
             , testCase "ends a failed build with 4, cabal that didn't start with 5, and a failure marker with 5 beside cabal's status 0" cabalFailures
             , testCase "ends a campaign without an explicit plugin under a toolchain that the bundled plugin doesn't serve with 4, naming both, before cabal starts" unservedToolchain
@@ -700,6 +706,57 @@ baselineDeadlines = do
             (worldClock result, worldDeadlines result) @?= ([], replicate 3 12000000)
     mapM_ check [[40, 44, 80, 82], [40, 42, 80, 84]]
 
+{- | A longer baseline of four seconds under each choice of the two timeout options.
+Without an option the deadline is three times the baseline, as before the options existed.
+With them it's the larger of the floor and the factor times the baseline, rounded up to a whole microsecond.
+Each case gives the options, the deadline of the @baseline@ line, and the microseconds that bound each of the three runs.
+-}
+optionDeadlines :: Assertion
+optionDeadlines = do
+    values <- either assertFailure pure fixture
+    let bounded :: [String] -> IO ([Text], [Int])
+        bounded options = do
+            (_, result) <- campaign (longBaselines (layoutWorld values)) (arguments <> options)
+            pure ([line | line <- progressLog result, "infector: baseline" `Text.isPrefixOf` line], worldDeadlines result)
+        cases :: [([String], Text, Int)]
+        cases =
+            [ ([], "12.0 s", 12000000)
+            , (["--timeout-factor", "3", "--timeout-floor", "5"], "12.0 s", 12000000)
+            , (["--timeout-factor", "1.5", "--timeout-floor", "2"], "6.0 s", 6000000)
+            , (["--timeout-factor", "1.5", "--timeout-floor", "7.5"], "7.5 s", 7500000)
+            , (["--timeout-floor=7.500000", "--timeout-factor=001.50"], "7.5 s", 7500000)
+            , (["--timeout-factor", "1", "--timeout-floor", "0"], "4.0 s", 4000000)
+            , (["--timeout-factor", "1.0000001", "--timeout-floor", "0.000001"], "4.0 s", 4000001)
+            , (["--timeout-factor", "3", "--timeout-floor", "12.000001"], "12.0 s", 12000001)
+            , (["--timeout-factor", "2.5"], "10.0 s", 10000000)
+            , (["--timeout-factor", "1"], "5.0 s", 5000000)
+            , (["--timeout-floor", "20"], "20.0 s", 20000000)
+            ]
+    results <- traverse (\(options, _, _) -> (,) options <$> bounded options) cases
+    results @?= [(options, (["infector: baseline layout:test:layout-test 4.0 s, deadline " <> shown], replicate 3 microseconds)) | (options, shown, microseconds) <- cases]
+
+{- | The replay command of the survived mutant under each choice of the two timeout options.
+A replay under other deadlines could give another status than the campaign did, so the command repeats each option that the campaign named.
+It keeps the option's spelling, puts the factor before the floor, and leaves out an option that the campaign didn't name.
+-}
+replayedTimeouts :: Assertion
+replayedTimeouts = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let replayed :: [String] -> IO [Text]
+        replayed options = do
+            (outcome, _) <- campaign (layoutWorld values) (arguments <> options <> ["--mutant", digits survived])
+            pure (filter ("infector run " `Text.isPrefixOf`) (fst (outcomeExit outcome)))
+        cases :: [([String], Text)]
+        cases =
+            [ ([], "")
+            , (["--timeout-floor=07.500", "--timeout-factor", "001.50"], " --timeout-factor 001.50 --timeout-floor 07.500")
+            , (["--timeout-factor", "3"], " --timeout-factor 3")
+            , (["--timeout-floor", "5"], " --timeout-floor 5")
+            ]
+    commands <- traverse (replayed . fst) cases
+    commands @?= [["infector run --mutant " <> renderMutantId survived <> " --plugin-package-db /work/db --plugin-unit-id infector-plugin-0-inplace" <> named] | (_, named) <- cases]
+
 allKilled :: Assertion
 allKilled = do
     values <- either assertFailure pure fixture
@@ -713,6 +770,24 @@ onlyInconclusive = do
     let names = map digits (fixtureIds values)
     (outcome, _) <- campaign (withActs suiteExecutable ((Nothing, SuiteAct names (Just (ExitedWith 0))) : [(Just name, SuiteAct [] (Just (ExitedWith 0))) | name <- names]) (layoutWorld values)) arguments
     snd (outcomeExit outcome) @?= InconclusiveResults
+
+{- | The one selected mutant's run writes one byte more than the output cap, long before its deadline.
+The campaign reports the mutant as @output-limit@, journals that ending, and exits with the status 2.
+The native report gives the mutant that status and counts it in its summary.
+-}
+floodedMutant :: Assertion
+floodedMutant = do
+    values <- either assertFailure pure fixture
+    (killed, _, _, _) <- mutantIds values
+    let flooding = (layoutWorld values){worldOutputBytes = Map.singleton (digits killed) (outputLimitBytes + 1)}
+        reported :: [ByteString.ByteString]
+        reported = ["\"status\": \"output-limit\"", "\"output-limit\": 1,", "\"exit-code\": 2"]
+    (outcome, after) <- campaign flooding (arguments <> ["--mutant", digits killed])
+    (summaryLine outcome, exitStatusCode (snd (outcomeExit outcome)), mutantRuns after) @?= (["infector: 1 output-limit"], 2, [(suiteId, digits killed)])
+    [(recordMutant record, recordObservation record) | record <- journalRecords after] @?= [(killed, RunObservation ExceededOutputLimit Witnessed)]
+    case reportOf after of
+        Just (RegularFile bytes) -> filter (`ByteString.isInfixOf` bytes) reported @?= reported
+        _ -> assertFailure "expected the report"
 
 {- | The fixture scores one third and leaves one result inconclusive.
 The two thresholds straddle the exact score, so the status changes from 2 to 1 without another measurement.
@@ -1125,6 +1200,30 @@ finishedUnderShorterDeadline = do
     mutantRuns afterSecond @?= [(suiteId, digits survived)]
     (snd (outcomeExit second), summaryLine second, reportOf afterSecond) @?= (snd (outcomeExit reference), summaryLine reference, reportOf afterReference)
 
+{- | The survived mutant's run takes 7 seconds under baselines that give the default deadline of 5 seconds, so its first record is a timeout.
+A campaign with a floor of 12 seconds runs that mutant alone again, since its record's deadline is shorter, and the next campaign with that floor runs none.
+A campaign with a floor of 6 seconds then runs the mutant again, since its record's time exceeds that deadline.
+Each of the two ends as a first campaign under its options does.
+-}
+recordsUnderTimeoutOptions :: Assertion
+recordsUnderTimeoutOptions = do
+    values <- either assertFailure pure fixture
+    (_, survived, _, _) <- mutantIds values
+    let slow = (layoutWorld values){worldDurations = Map.singleton (digits survived) 7000000000}
+        longer = arguments <> ["--timeout-floor", "12"]
+        shorter = arguments <> ["--timeout-factor", "1", "--timeout-floor", "6"]
+        ended :: (RunOutcome, World) -> (ExitStatus, [Text], Maybe Entry)
+        ended (outcome, world) = (snd (outcomeExit outcome), summaryLine outcome, reportOf world)
+    (_, afterFirst) <- campaign slow arguments
+    longerReference <- campaign slow longer
+    shorterReference <- campaign slow shorter
+    second@(_, afterSecond) <- campaign (nextCampaign 17 afterFirst) longer
+    (_, afterThird) <- campaign (nextCampaign 33 afterSecond) longer
+    fourth@(_, afterFourth) <- campaign (nextCampaign 49 afterThird) shorter
+    map mutantRuns [afterSecond, afterThird, afterFourth] @?= [[(suiteId, digits survived)], [], [(suiteId, digits survived)]]
+    (ended second, ended fourth) @?= (ended longerReference, ended shorterReference)
+    assertBool "expected the two floors to give different reports" (reportOf afterSecond /= reportOf afterFourth)
+
 {- | Three campaigns of the project of two suites, where the second can't read the executable of @layout:test:layout-doctests@.
 The second campaign's line names that suite as one whose executable the campaign can't read.
 That campaign runs the suite's mutants again without a record of their runs.
@@ -1534,6 +1633,37 @@ usageErrors = do
         , (complete <> ["extra"], UnexpectedArgument "extra")
         , (["run", "--plugin-package-db", "/work/db", "--plugin-unit-id", "x\xDCFF"], UnitIdNotUnicode)
         ]
+
+-- | The first line, the status's number, and the requests of a campaign of the default project with these further options.
+refusedWith :: [String] -> IO ([Text], Int, [Event])
+refusedWith options = do
+    values <- either assertFailure pure fixture
+    (outcome, world) <- campaign (layoutWorld values) (arguments <> options)
+    pure (take 1 (fst (outcomeExit outcome)), exitStatusCode (snd (outcomeExit outcome)), worldLog world)
+
+{- | A factor that's no unsigned decimal number of at least 1 ends the run before any request, and so does a second factor.
+The line names the value as inert text.
+-}
+timeoutFactorErrors :: Assertion
+timeoutFactorErrors = do
+    let malformed :: [(String, Text)]
+        malformed = [(value, Text.pack value) | value <- ["0", "0.999999", "00.9", "-3", "+3", "3.", ".5", "1.5.0", "3e0", "0x3", " 3", "3 ", "\xFF13", "NaN", "--help"]] <> [("3\n", "3<U+000A>")]
+    results <- traverse (\(value, _) -> refusedWith ["--timeout-factor", value]) malformed
+    results @?= [(["infector: expected a decimal number of at least 1 for --timeout-factor: " <> shown], 64, []) | (_, shown) <- malformed]
+    repeated <- refusedWith ["--timeout-factor=2", "--timeout-factor", "2"]
+    repeated @?= (["infector: repeated option: --timeout-factor"], 64, [])
+
+{- | A floor that's no unsigned decimal number of seconds with at most six fractional digits ends the run before any request.
+A second floor does too, and the line names the value as inert text.
+-}
+timeoutFloorErrors :: Assertion
+timeoutFloorErrors = do
+    let malformed :: [(String, Text)]
+        malformed = [(value, Text.pack value) | value <- ["-5", "+5", "5.", ".5", "5s", "5.0000000", "0.0000001", "1.5.0", "5e0", "0x5", " 5", "5 ", "\xFF15", "Infinity", "--help"]] <> [("5\n", "5<U+000A>")]
+    results <- traverse (\(value, _) -> refusedWith ["--timeout-floor", value]) malformed
+    results @?= [(["infector: expected an unsigned decimal number of seconds with at most 6 fractional digits for --timeout-floor: " <> shown], 64, []) | (_, shown) <- malformed]
+    repeated <- refusedWith ["--timeout-floor=5", "--timeout-floor", "5"]
+    repeated @?= (["infector: repeated option: --timeout-floor"], 64, [])
 
 projectShape :: Assertion
 projectShape = do

@@ -59,7 +59,6 @@ A path that isn't valid Unicode needs its own encoding in the native report.
 
 ```text
 infector run [SCOPE...] [--suite NAME]... [--operators LIST]
-             [--timeout-factor X] [--timeout-floor DUR]
              [--report github]
              [--builddir DIR] [--cabal-arg ARG]...
 infector list [SCOPE...] ...
@@ -69,7 +68,6 @@ infector show ID [--patch]
 A scope is a file, a directory, a module, or a package.
 `--suite` narrows the suites, and `--operators` chooses the operators.
 The plugin embeds every validated mutant of every operator, so the CLI would apply the operator selection at run time.
-Issue [#54](https://github.com/34dipity/infector/issues/54) tracks `--timeout-factor` and `--timeout-floor`.
 Each `--cabal-arg` value joins the one `cabal test` invocation of a campaign.
 The values follow the arguments of infector in their own order.
 The architecture document named `--builddir DIR` in its synopsis and gave the option no description.

@@ -95,8 +95,7 @@ import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture, WriteFailure
 import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy))
 import Infector.Core.ProcessEnding (ProcessEnding)
-import Infector.Core.Result (RunEnding (TimedOut))
-import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), deadlineRunEnding)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), deadlineRunEnding, polledEnding)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
 import Infector.Protocol.Digest (fingerprintOf, renderDigest)
 
@@ -156,6 +155,10 @@ data World = World
     , worldDurations :: Map String Integer
     {- ^ The nanoseconds that an active run with this value of @INFECTOR_ACTIVE@ takes, where a run without an entry takes none.
     A run that takes its deadline or longer times out at its deadline.
+    -}
+    , worldOutputBytes :: Map String Integer
+    {- ^ The bytes that an active run with this value of @INFECTOR_ACTIVE@ writes to its two output files together, where a run without an entry writes none.
+    A run that writes more than the cap ends at the output limit, unless it reaches its deadline.
     -}
     , worldDeadlines :: [Int]
     -- ^ The active runs' deadlines in microseconds, in reverse order.
@@ -396,12 +399,14 @@ answer world step = case step of
     counted :: World -> World
     counted later = later{worldWaits = worldWaits world + 1}
 
--- | Limit a suite run to its deadline and advance the model clock by the time it took.
+-- | Limit a suite run to its deadline and its output cap, as the interpreter's poll does, and advance the model clock by the time it took.
 timedRun :: World -> Int -> SuiteRun -> FilePath -> FilePath -> Either String (Maybe DeadlineRunEnding, World)
 timedRun world deadline run stdout stderr = do
     let limit = 1000 * toInteger deadline
-        took = maybe 0 (\active -> Map.findWithDefault 0 active (worldDurations world)) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
-        ending started = if took >= limit then RunEndedAs TimedOut else deadlineRunEnding started
+        ofRun :: Map String Integer -> Integer
+        ofRun values = maybe 0 (\active -> Map.findWithDefault 0 active values) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
+        took = ofRun (worldDurations world)
+        ending started = maybe (deadlineRunEnding started) RunEndedAs (polledEnding deadline took (ofRun (worldOutputBytes world)))
     (started, later) <- runSuite world{worldDeadlines = deadline : worldDeadlines world} run stdout stderr
     pure (fmap ending started, later{worldElapsed = worldElapsed later + min took limit})
 

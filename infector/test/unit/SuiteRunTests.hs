@@ -13,19 +13,22 @@ import Hedgehog (Gen, PropertyT, cover, evalEither, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
+import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor, defaultDeadlinePolicy, parseTimeoutFactor, parseTimeoutFloor)
 import Infector.Core.EnvironmentChange (VariableChange (SetTo))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate))
-import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
 import Infector.Core.SuiteRun (
     DeadlineRunEnding (RunEndedAs, RunEndedBySignal),
     ProcessEnding (ExitedWith, KilledBy),
     SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory),
     SuiteSetup (SuiteSetup, setupArguments, setupChanges, setupEnvironment, setupExecutable, setupWorkingDirectory),
     baselineRun,
-    deadlineMicroseconds,
     deadlineRunEnding,
+    deadlineUnder,
     mutantRun,
     observeMutantRun,
+    outputLimitBytes,
+    polledEnding,
     runEndingOf,
  )
 import Infector.Protocol.MutantIdentity (MutantId, parseMutantId, renderMutantId)
@@ -76,8 +79,28 @@ suiteRunTests =
                 setup = setupWith environment
             Map.toList (runEnvironment (baselineRun setup trace)) === Map.toList expected
             Map.toList (runEnvironment (mutantRun setup trace mutant)) === Map.toList (Map.insert "INFECTOR_ACTIVE" (Text.unpack (renderMutantId mutant)) expected)
-        , testCase "bounds a mutant by the slower baseline with a five second floor" $
-            map deadlineMicroseconds [0, 1666666666, 1666666667, 2000000000, 10 ^ (30 :: Int)] @?= [5000000, 5000000, 5000001, 6000000, maxBound]
+        , testCase "bounds a mutant by the larger of a policy's floor and its factor times the slower baseline, rounded up and capped" $ do
+            let policy :: String -> String -> Maybe DeadlinePolicy
+                policy factor floorSeconds = parseTimeoutFactor factor defaultDeadlinePolicy >>= parseTimeoutFloor floorSeconds
+                deadlines :: Maybe DeadlinePolicy -> Maybe [Int]
+                deadlines = fmap (\chosen -> map (deadlineUnder chosen) [0, 1666666666, 1666666667, 2000000000, 10 ^ (30 :: Int)])
+            deadlines (Just defaultDeadlinePolicy) @?= Just [5000000, 5000000, 5000001, 6000000, maxBound]
+            deadlines (policy "1" "0") @?= Just [0, 1666667, 1666667, 2000000, maxBound]
+            deadlines (policy "1.0000001" "0.000001") @?= Just [1, 1666667, 1666667, 2000001, maxBound]
+            deadlines (policy "99999999999999999999" "0") @?= Just [0, maxBound, maxBound, maxBound, maxBound]
+            deadlines (policy "1" "9223372036854.775806") @?= Just [maxBound - 1, maxBound - 1, maxBound - 1, maxBound - 1, maxBound]
+            deadlines (policy "1" "99999999999999999999") @?= Just (replicate 5 maxBound)
+        , testCase "reads the default's factor and floor from the values 3 and 5 in each spelling" $ do
+            let bounds :: DeadlinePolicy -> (Rational, Integer)
+                bounds chosen = (deadlineFactor chosen, deadlineFloor chosen)
+                spelled :: [Maybe DeadlinePolicy]
+                spelled = [parseTimeoutFactor factor defaultDeadlinePolicy >>= parseTimeoutFloor floorSeconds | (factor, floorSeconds) <- [("3", "5"), ("003.0", "5.000000")]]
+            bounds defaultDeadlinePolicy @?= (3, 5000000)
+            map (fmap bounds) spelled @?= replicate 2 (Just (3, 5000000))
+        , testCase "ends a polled run at its deadline or beyond the output cap, and at its deadline when both hold" $ do
+            outputLimitBytes @?= 64 * 1048576
+            [polledEnding 5000000 elapsed captured | elapsed <- [4999999999, 5000000000], captured <- [0, outputLimitBytes, outputLimitBytes + 1]]
+                @?= [Nothing, Nothing, Just ExceededOutputLimit, Just TimedOut, Just TimedOut, Just TimedOut]
         , testCase "observes a run of a mutant by its process's ending and its trace's names" $ do
             mutant <- mutantIdOfDigits "0123456789abcdef"
             [observeMutantRun mutant "layout:test:layout-test" ending names | (ending, names, _) <- observations] @?= [Right expected | (_, _, expected) <- observations]

@@ -16,21 +16,25 @@ module Infector.Core.SuiteRun (
     DeadlineRunEnding (..),
     deadlineRunEnding,
     runEndingOf,
-    deadlineMicroseconds,
+    outputLimitBytes,
+    polledEnding,
+    deadlineUnder,
 ) where
 
 import Data.Kind (Type)
 import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Ratio ((%))
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.CaptureProtocol (isInfectorName)
+import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor)
 import Infector.Core.EnvironmentChange (VariableChange)
 import Infector.Core.Interruption (InterruptingSignal)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), interruptingSignalOf)
-import Infector.Core.Result (RunEnding (Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
 import Infector.Core.Workspace (suiteCoverageFile, suiteTemporaryDirectory)
 import Infector.Protocol.MutantIdentity (MutantId, renderMutantId)
 
@@ -138,6 +142,25 @@ runEndingOf ending = case ending of
     RunEndedAs runEnding -> runEnding
     RunEndedBySignal _ -> Failed
 
--- | Allow three times the slower baseline, with a five-second minimum.
-deadlineMicroseconds :: Integer -> Int
-deadlineMicroseconds nanoseconds = fromInteger (min (toInteger (maxBound :: Int)) (max 5000000 ((3 * nanoseconds + 999) `div` 1000)))
+{- | The cap in bytes on the two output files of one run with a deadline, taken together: 64 mebibytes.
+The tool's own code fixes it, so the journal's @tool@ input covers it.
+-}
+outputLimitBytes :: Integer
+outputLimitBytes = 67108864
+
+{- | What a poll decides for a running suite from its deadline in microseconds, the nanoseconds since its start, and the bytes of both output files.
+A run at or past its deadline timed out, whatever it wrote, since @timeout@ outranks @output-limit@ among the verdicts.
+Any other run beyond the cap exceeded the output limit, and every other run goes on.
+-}
+polledEnding :: Int -> Integer -> Integer -> Maybe RunEnding
+polledEnding deadline elapsed captured
+    | elapsed >= 1000 * toInteger deadline = Just TimedOut
+    | captured > outputLimitBytes = Just ExceededOutputLimit
+    | otherwise = Nothing
+
+{- | A suite's deadline in microseconds under this policy, from the nanoseconds of the suite's slower baseline.
+It's the larger of the policy's floor and its factor times the baseline, rounded up to a whole microsecond.
+The largest 'Int' caps it.
+-}
+deadlineUnder :: DeadlinePolicy -> Integer -> Int
+deadlineUnder policy nanoseconds = fromInteger (min (toInteger (maxBound :: Int)) (max (deadlineFloor policy) (ceiling (deadlineFactor policy * (nanoseconds % 1000)))))

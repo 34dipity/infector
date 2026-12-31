@@ -17,6 +17,7 @@ import Data.ByteString qualified as ByteString
 import Data.Foldable (traverse_)
 import Data.Kind (Type)
 import Data.List (intercalate, sort)
+import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -24,18 +25,19 @@ import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
 import Data.Text.Read (decimal)
 import Infector.Adapter.CampaignInterpreter (perform)
-import Infector.Core.CampaignProgram (Step (RunSuite, RunWithDeadline))
+import Infector.Core.CampaignProgram (ScheduledRun (ScheduledRun), Step (AwaitRun, RunSuite, RunWithDeadline))
 import Infector.Core.Interruption (Waited (Answered))
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
-import Infector.Core.Result (RunEnding (TimedOut))
+import Infector.Core.Result (RunEnding (ExceededOutputLimit, Passed, TimedOut))
 import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun))
-import InterpreterTree (answer, answered, expectedBytes, namesIn, withBase)
+import InterpreterTree (answer, answered, expectedBytes, namesIn, superuser, withBase)
 import ProcessLock (exclusively)
+import StandInPipes (endedWithin, patience, startChildren, startedWithin, withStandInPipes, within)
 import System.Directory (createDirectory, doesFileExist, doesPathExist, getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
 import System.IO (IOMode (ReadWriteMode), hPutStrLn, withFile)
 import System.IO.Error (isEOFError, isFullError)
-import System.Posix.Files (createNamedPipe)
+import System.Posix.Files (createNamedPipe, fileSize, getFileStatus, setFileMode)
 import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (nonBlock), OpenMode (ReadOnly), closeFd, createPipe, defaultFileFlags, dup, dupTo, fdToHandle, openFd, setFdOption, stdInput)
 import System.Posix.IO.ByteString qualified as Posix
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
@@ -55,6 +57,10 @@ interpreterRunTests =
         , testCase "answers that a suite didn't start for each failure before the process exists, and no process ran" notStarted
         , testCase "ends the suite's process when an exception interrupts the wait, and passes the exception on" interruptedWait
         , testCase "a deadline ends the suite and its child" deadlineEndsChild
+        , testCase "ends a suite and its children once its two output files together pass the output cap, before its deadline" outputCapEndsGroup
+        , testCase "ends a suite of a concurrent request and its children at the output cap too, before its deadline" scheduledOutputCap
+        , testCase "counts an output file that the suite removed by its path as its first action, and ends the suite and its children at the output cap" removedOutputCap
+        , testCase "answers that a suite didn't start for an output file that the user can write and can't read, and no process ran" unreadableOutput
         , testCase "gives the suite its three standard streams and no other descriptor of the test" noOtherDescriptor
         ]
 
@@ -141,6 +147,82 @@ deadlineEndsChild = withBase $ \base -> do
             childStarted <- doesFileExist started
             closed <- timeout 1000000 (waitForClose descriptor)
             (ending, childStarted, closed) @?= (Just (RunEndedAs TimedOut), True, Just True)
+
+{- | The cap in bytes on the two output files of one run together, as its decision record states it.
+The case restates the value, so a change of the cap fails here until this line follows it.
+-}
+outputCap :: Int
+outputCap = 67108864
+
+{- | The stand-in starts two children that hold its liveness pipe, and it waits for them after its writes.
+It writes half of the cap to its standard output and one byte more than the other half to its standard error.
+Neither file alone passes the cap, and the deadline is an hour, so the cap on both files together ends the run.
+A run that the cap leaves alone gives no answer before the wait's bound, and the case then compares nothing with the expected ending.
+The stand-in writes a bounded amount, since an endless write would fill the disk of a host whose interpreter has no cap.
+-}
+outputCapEndsGroup :: Assertion
+outputCapEndsGroup = floodedBy (const []) (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
+
+{- | The same stand-in as the one run of a concurrent request, which the campaign sends for its check of interference.
+The worker that waits for the run ends its group at the cap and answers as the single request does.
+-}
+scheduledOutputCap :: Assertion
+scheduledOutputCap = floodedBy (const []) (\run output errors -> AwaitRun (ScheduledRun (30 * patience) run output errors (\_ _ reply -> reply) :| []))
+
+{- | The stand-in removes its standard output file by its path as its first action, before it starts its children.
+It then floods both streams, and its standard output goes through the descriptor that it got at its start.
+The removed file keeps growing, so the cap ends the run as it ends any other.
+The interpreter opened both files for reading before the process existed, so the verdict depends on no order of the two processes.
+An interpreter that reads the sizes by the two paths fails the request at its first poll after the removal.
+-}
+removedOutputCap :: Assertion
+removedOutputCap = floodedBy removingOutput (\run output errors -> RunWithDeadline (30 * patience) run output errors id)
+
+{- | An output file that the interpreter can write and can't read, first as the standard output and then as the standard error.
+Each request answers that the suite didn't start, since the interpreter opens both files for reading before the process exists.
+The stand-in makes a sentinel file as its first action, and no sentinel may exist after the requests.
+A process that the interpreter ends before that action leaves no sentinel either, so each unreadable file must keep its seven bytes too.
+The interpreter truncates an output file on its way to the process's start, after both opens for reading.
+The superuser reads any file, so for that user both requests run the stand-in, and each file ends empty.
+-}
+unreadableOutput :: Assertion
+unreadableOutput = withBase $ \base -> do
+    let suite = base </> "sentinel-suite"
+        sentinel = base </> "sentinel"
+        unreadable = [base </> "stdout-1", base </> "stderr-2"]
+        request (output, errors) = RunWithDeadline patience (plainRun base suite []) output errors id
+    standIn suite [": > " <> quoted sentinel, "exit 0"]
+    traverse_ (\path -> ByteString.writeFile path "earlier" >> setFileMode path 0o200) unreadable
+    results <- traverse (exclusively . perform . request) [(base </> "stdout-1", base </> "stderr-1"), (base </> "stdout-2", base </> "stderr-2")]
+    ran <- doesPathExist sentinel
+    sizes <- traverse (fmap fileSize . getFileStatus) unreadable
+    root <- superuser
+    (results, ran, sizes) @?= if root then (replicate 2 (Right (Answered (Just (RunEndedAs Passed)))), True, [0, 0]) else (replicate 2 (Right (Answered Nothing)), False, [7, 7])
+
+-- | The writes of a stand-in that floods both streams: half of the cap to its standard output, and one byte more than the other half to its standard error.
+bothStreams :: [String]
+bothStreams = [flood "standard-output-line" (outputCap `div` 2), flood "standard-error-line" (outputCap - outputCap `div` 2 + 1) <> " 1>&2"]
+
+-- | The first line of a stand-in that removes the file at this path, its standard output, before any other action.
+removingOutput :: FilePath -> [String]
+removingOutput standardOutput = ["/bin/rm " <> quoted standardOutput]
+
+-- | A command that writes this many bytes of this line, repeated, to its standard output.
+flood :: String -> Int -> String
+flood line count = "/usr/bin/yes " <> line <> " | /usr/bin/head -c " <> show count
+
+{- | The flooding stand-in under the request that this function gives for its run and its two output files.
+The stand-in begins with the first lines for its standard output's path, and then it starts its children and floods both streams.
+-}
+floodedBy :: (FilePath -> [String]) -> (SuiteRun -> FilePath -> FilePath -> Step (Waited (Maybe DeadlineRunEnding))) -> Assertion
+floodedBy first requested = withBase $ \base -> withStandInPipes base "flood" $ \pipes -> exclusively $ do
+    let suite = base </> "flooding-suite"
+        run = requested (plainRun base suite []) (base </> "stdout") (base </> "stderr")
+    standIn suite (first (base </> "stdout") <> startChildren "flood" pipes <> bothStreams <> ["wait \"$!\""])
+    ending <- within (perform run)
+    started <- startedWithin pipes
+    ended <- endedWithin pipes
+    (ending, started, ended) @?= (Just (Right (Answered (Just (RunEndedAs ExceededOutputLimit)))), Just "flood", True)
 
 -- | A minimal run of this stand-in with these arguments in the base directory.
 plainRun :: FilePath -> FilePath -> [String] -> SuiteRun

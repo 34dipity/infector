@@ -39,7 +39,7 @@ It must honor the module's `Infector.Plugin` session option so that Cabal config
 `infector run --help` and `infector help run` print the same text.
 
 ```text
-Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...
+Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]...
        infector --version
 
 Find changes to Haskell source that the project's tests miss.
@@ -52,6 +52,8 @@ Skip test execution for Boolean edits proven equivalent.
   --mutate-package PACKAGE select mutable sources from this local Cabal package
   --mutant ID              run only this mutant against the current tests
   --group-duplicates       measure one representative of proven duplicate edits
+  --timeout-factor X       end a run after X times its suite's baseline (a decimal number of at least 1, default 3)
+  --timeout-floor SECONDS  end no run before SECONDS (a decimal number with at most 6 fractional digits, default 5)
   --jobs N                 run at most N suites at once (default 1)
   --min-score PCT          fail when the score falls below PCT percent (0 to 100)
   --fresh                  reuse no journaled run and start another journal
@@ -199,6 +201,13 @@ Each measured mutant then gets a line once the campaign decides its status, such
 An empty package or changed-line selection prints `0 mutants selected`.
 An absent `--mutant ID` exits with status 64 and identifies the missing ID.
 
+Each suite's deadline is the larger of 5 seconds and 3 times the suite's longer baseline time.
+Use `--timeout-factor X` to change the factor and `--timeout-floor SECONDS` to change the floor, as in `infector run --timeout-factor 4 --timeout-floor 10`.
+`X` is a decimal number of at least 1, and `SECONDS` is a decimal number of seconds with at most six fractional digits.
+A malformed or repeated value exits with status 64 before the build and prints the expected form with the value.
+A run whose two output files together exceed 64 mebibytes ends at that point, and the report counts its mutant under `output-limit`.
+Like `timeout`, `output-limit` is an inconclusive result.
+
 The checker compares the Boolean result and the order of first demands on local variables.
 For example, replacing `p && p` with `p || p` preserves both, including when evaluating `p` throws or diverges.
 The fragment includes Boolean literals, local variables, Prelude negation and connectives, and conditionals within 64 nodes and eight variables per expression.
@@ -280,6 +289,7 @@ If `cabal path` reports a different `abi-tag` for the compiler or stops reportin
 Keep the directories in `PATH` in the same order between runs.
 Changing the order can make Cabal reconfigure packages even when the journal still supplies every mutant result.
 A journaled run also needs a time within the suite's new deadline, or for a run that timed out, a deadline at least as long.
+A changed `--timeout-factor` or `--timeout-floor` changes each deadline, so the next invocation can measure a journaled mutant again.
 If a busy machine slowed a run, a shorter deadline on the next invocation can cause another measurement even when the executable stayed the same.
 The selection isn't an input, so `--mutant` and `--since` keep the journal.
 `--mutate-package` decides which packages the build instruments, so in a project of more than one package, another package selection reuses nothing.

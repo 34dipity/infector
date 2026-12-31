@@ -117,8 +117,7 @@ import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterf
 import Infector.Core.Interruption (Waited (Answered, InterruptedBy), waited)
 import Infector.Core.Pipeline (outputBytes, projectLockWaitLine)
 import Infector.Core.ProcessEnding (ProcessEnding, endingOfCode)
-import Infector.Core.Result (RunEnding (TimedOut))
-import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), deadlineRunEnding)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (runArguments, runEnvironment, runExecutable, runTraceDirectory, runWorkingDirectory), deadlineRunEnding, polledEnding)
 import Infector.Protocol.Digest (fingerprintOf, renderDigest)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, findExecutable, getCurrentDirectory, listDirectory, makeAbsolute, removeDirectoryRecursive, removeFile, renameFile)
 import System.Environment (getEnvironment, getExecutablePath)
@@ -127,7 +126,7 @@ import System.FilePath (dropExtension, equalFilePath, isRelative, makeRelative, 
 import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, hFlush, stderr, withBinaryFile)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Directory (closeDirStream, openDirStream)
-import System.Posix.Files (FileStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, isRegularFile)
+import System.Posix.Files (FileStatus, fileSize, getFdStatus, getFileStatus, getSymbolicLinkStatus, isDirectory, isRegularFile)
 import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (append, cloexec, creat, exclusive, nofollow), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, openFd, setFdOption)
 import System.Posix.IO.ByteString qualified as ByteStringIO
 import System.Posix.Temp (mkdtemp)
@@ -186,7 +185,7 @@ performWith supervisor inspect workers step = case step of
     ReadChangedLines root commit paths continue -> answered (continue <$> wait (changedLines supervisor root commit paths))
     MonotonicNanoseconds continue -> answered (continue . toInteger <$> getMonotonicTimeNSec)
     RunSuite run output errors continue -> answered (continue <$> wait (childEnding supervisor (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (startSuite supervisor run output errors)))
-    RunWithDeadline deadline run output errors continue -> answered (continue <$> wait (childEnding supervisor (deadlineEnding supervisor deadline) (startSuite supervisor run output errors)))
+    RunWithDeadline deadline run output errors continue -> answered (continue <$> wait (runWithDeadline supervisor deadline run output errors))
     AwaitRun runs -> answered (awaitRun supervisor workers runs)
     WriteProgress progress next -> Right next <$ writeProgress progress
   where
@@ -444,20 +443,35 @@ startSuite supervisor run standardOutput standardError =
     suite :: CreateProcess
     suite = (proc (runExecutable run) (runArguments run)){cwd = Just (runWorkingDirectory run), env = Just (Map.toList (runEnvironment run))}
 
-{- | The ending of a suite's run with a deadline in microseconds from the run's start.
-A run past its deadline ends its group with @SIGKILL@ and timed out.
+{- | The answer of 'RunWithDeadline': the ending of the suite's run, or nothing when the suite didn't start.
+The interpreter opens both output files for reading before the process exists, and it creates a file that a path doesn't name yet.
+'startSuite' then truncates those same files, so each descriptor reads the size of a file that the suite writes.
+A file that the run removes or replaces thus keeps its place in the sum, as the run keeps its own descriptor.
+A file that the interpreter can't open for reading is a failure before the process exists, so the suite didn't start.
+Both descriptors close once the run ended, whether by an answer or by an exception, and the first closes when the second open fails.
 -}
-deadlineEnding :: Supervisor -> Int -> Child -> IO DeadlineRunEnding
-deadlineEnding supervisor microseconds child = do
-    start <- toInteger <$> getMonotonicTimeNSec
-    let expires :: Integer
-        expires = start + 1000 * toInteger microseconds
+runWithDeadline :: Supervisor -> Int -> SuiteRun -> FilePath -> FilePath -> IO (Maybe DeadlineRunEnding)
+runWithDeadline supervisor microseconds run standardOutput standardError =
+    reading standardOutput $ \output -> reading standardError $ \errors ->
+        childEnding supervisor (deadlineEnding supervisor microseconds output errors) (startSuite supervisor run standardOutput standardError)
+  where
+    reading :: FilePath -> (Fd -> IO (Maybe DeadlineRunEnding)) -> IO (Maybe DeadlineRunEnding)
+    reading path wait = bracket (try (openFd path ReadOnly defaultFileFlags{creat = Just 0o666, cloexec = True})) (traverse_ closeFd) (either (\(_ :: IOException) -> pure Nothing) wait)
 
-        expired :: IO (Maybe DeadlineRunEnding)
-        expired = do
+{- | The ending of a suite's run with a deadline in microseconds from the run's start and with descriptors that read its two output files.
+Each poll of a run that goes on reads the clock and the sizes of both files through those descriptors, and 'polledEnding' decides from them.
+A run past its deadline or beyond the output cap ends its group with @SIGKILL@, and the answer names the bound that ended the run.
+A size that a poll can't read fails the request, after the group ended.
+-}
+deadlineEnding :: Supervisor -> Int -> Fd -> Fd -> Child -> IO DeadlineRunEnding
+deadlineEnding supervisor microseconds output errors child = do
+    start <- toInteger <$> getMonotonicTimeNSec
+    let polled :: IO (Maybe DeadlineRunEnding)
+        polled = do
             now <- toInteger <$> getMonotonicTimeNSec
-            if now >= expires then Just (RunEndedAs TimedOut) <$ endChild supervisor child else pure Nothing
-    watchChild supervisor child expired (deadlineRunEnding . endingOfCode . exitCodeNumber)
+            captured <- sum <$> traverse (fmap (toInteger . fileSize) . getFdStatus) [output, errors]
+            traverse (\ending -> RunEndedAs ending <$ endChild supervisor child) (polledEnding microseconds (now - start) captured)
+    watchChild supervisor child polled (deadlineRunEnding . endingOfCode . exitCodeNumber)
 
 {- | The threads of a scope's outstanding suite runs by trace directory, and the completions that they deliver.
 Only the interpreter's thread reads or changes the map, and each worker writes exactly one completion, so no worker needs a lock that the interpreter holds.
@@ -527,7 +541,7 @@ startWorker supervisor (Workers running completions) (ScheduledRun deadline run 
         pure (start, finish, reply)
 
     attempt :: IO (Maybe DeadlineRunEnding)
-    attempt = childEnding supervisor (deadlineEnding supervisor deadline) (startSuite supervisor run output errors)
+    attempt = runWithDeadline supervisor deadline run output errors
 
 {- | Runs the program @cabal@ that infector's own search path names, with exactly these arguments, this environment, and this working directory, and answers its ending.
 A search path without @cabal@ answers that cabal didn't start.

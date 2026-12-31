@@ -10,6 +10,13 @@ module Infector.Core.CommandLine (
     runJournal,
     runJobs,
     runMinimumScore,
+    runDeadlinePolicy,
+    DeadlinePolicy,
+    defaultDeadlinePolicy,
+    deadlineFactor,
+    deadlineFloor,
+    parseTimeoutFactor,
+    parseTimeoutFloor,
     MinimumScore,
     parseMinimumScore,
     renderMinimumScore,
@@ -21,6 +28,7 @@ module Infector.Core.CommandLine (
     ReportRequest (..),
     parseCommandLine,
     replayCommand,
+    replayCommandUnder,
     UsageError (..),
     renderUsageError,
     usageText,
@@ -34,6 +42,7 @@ import Data.Char (isAlphaNum, isAscii, isDigit, ord)
 import Data.Kind (Type)
 import Data.List (isPrefixOf)
 import Data.Maybe (catMaybes, maybeToList)
+import Data.Ratio ((%))
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
@@ -78,14 +87,16 @@ data RunSettings = GatedRunSettings
     -- ^ The positive limit on simultaneous suite runs.
     , runMinimumScore :: Maybe MinimumScore
     -- ^ The threshold from @--min-score@, or 'Nothing' for the default gate.
+    , runDeadlinePolicy :: DeadlinePolicy
+    -- ^ The factor and the floor of each suite's deadline, which @--timeout-factor@ and @--timeout-floor@ give.
     }
     deriving stock (Eq, Show)
 
--- | Match any settings or construct settings with the default gate.
+-- | Match any settings or construct settings with the default gate and the default deadlines.
 pattern RunSettings :: Grouping -> JournalUse -> Int -> RunSettings
-pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _
+pattern RunSettings grouping journal jobs <- GatedRunSettings grouping journal jobs _ _
   where
-    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing
+    RunSettings grouping journal jobs = GatedRunSettings grouping journal jobs Nothing defaultDeadlinePolicy
 
 {-# COMPLETE RunSettings #-}
 
@@ -94,30 +105,71 @@ type MinimumScore :: Type
 data MinimumScore = MinimumScore Text Integer Integer
     deriving stock (Eq, Show)
 
-{- | Parse an unsigned decimal percentage from 0 to 100 inclusive.
-The integer part needs at least one ASCII digit.
-A period requires at least one fractional digit.
+{- | Parse an unsigned decimal percentage from 0 to 100 inclusive, which 'unsignedDecimal' reads.
 The parser preserves leading and trailing zeros.
 -}
 parseMinimumScore :: String -> Maybe MinimumScore
-parseMinimumScore value = case break (== '.') value of
-    (whole, []) -> percentage whole ""
-    (whole, _ : fraction@(_ : _)) -> percentage whole fraction
+parseMinimumScore value = do
+    (numerator, places) <- unsignedDecimal value
+    let scale :: Integer
+        scale = 10 ^ places
+    if numerator <= 100 * scale then Just (MinimumScore (Text.pack value) numerator scale) else Nothing
+
+{- | The digits of an unsigned decimal number as one integer, and the count of its fractional digits.
+The integer part needs at least one ASCII digit.
+A period requires at least one fractional digit.
+-}
+unsignedDecimal :: String -> Maybe (Integer, Int)
+unsignedDecimal value = case break (== '.') value of
+    (whole, []) -> digitsOf whole ""
+    (whole, _ : fraction@(_ : _)) -> digitsOf whole fraction
     _ -> Nothing
   where
-    percentage :: String -> String -> Maybe MinimumScore
-    percentage whole fraction
+    digitsOf :: String -> String -> Maybe (Integer, Int)
+    digitsOf whole fraction
         -- 'isDigit' accepts the ASCII digits alone.
-        | not (null whole) && all isDigit digits && numerator <= 100 * scale = Just (MinimumScore (Text.pack value) numerator scale)
+        | not (null whole) && all isDigit (whole <> fraction) = Just (foldl' (\total digit -> 10 * total + toInteger (ord digit - ord '0')) 0 (whole <> fraction), length fraction)
         | otherwise = Nothing
-      where
-        digits = whole <> fraction
 
-        numerator :: Integer
-        numerator = foldl' (\total digit -> 10 * total + toInteger (ord digit - ord '0')) 0 digits
+{- | The factor and the floor in microseconds that give each suite's deadline, each with the spelling of the option that named it.
+'parseTimeoutFactor' alone changes the factor, so it's at least 1, and 'parseTimeoutFloor' alone changes the floor, so it isn't negative.
+A bound without a spelling is the default's, and 'replayCommandUnder' repeats each spelling as the command line gave it.
+-}
+type DeadlinePolicy :: Type
+data DeadlinePolicy = DeadlinePolicy (Rational, Maybe String) (Integer, Maybe String)
+    deriving stock (Eq, Show)
 
-        scale :: Integer
-        scale = 10 ^ length fraction
+-- | The policy of a campaign without a timeout option: a factor of 3 and a floor of five seconds.
+defaultDeadlinePolicy :: DeadlinePolicy
+defaultDeadlinePolicy = DeadlinePolicy (3, Nothing) (5000000, Nothing)
+
+-- | The factor that a suite's baseline duration takes, which is at least 1.
+deadlineFactor :: DeadlinePolicy -> Rational
+deadlineFactor (DeadlinePolicy (factor, _) _) = factor
+
+-- | The floor of a deadline in microseconds, which isn't negative.
+deadlineFloor :: DeadlinePolicy -> Integer
+deadlineFloor (DeadlinePolicy _ (floorMicroseconds, _)) = floorMicroseconds
+
+{- | The policy with the factor that this value spells: an unsigned decimal number of at least 1, which 'unsignedDecimal' reads.
+A factor below 1 would end a run that takes as long as its baseline.
+The policy keeps the value as the factor's spelling.
+-}
+parseTimeoutFactor :: String -> DeadlinePolicy -> Maybe DeadlinePolicy
+parseTimeoutFactor value (DeadlinePolicy _ floored) = do
+    (digits, places) <- unsignedDecimal value
+    let factor :: Rational
+        factor = digits % 10 ^ places
+    if factor >= 1 then Just (DeadlinePolicy (factor, Just value) floored) else Nothing
+
+{- | The policy with the floor that this value spells: an unsigned decimal number of seconds, which 'unsignedDecimal' reads.
+At most six fractional digits may follow the period, so the floor is a whole number of microseconds.
+The policy keeps the value as the floor's spelling.
+-}
+parseTimeoutFloor :: String -> DeadlinePolicy -> Maybe DeadlinePolicy
+parseTimeoutFloor value (DeadlinePolicy factored _) = do
+    (digits, places) <- unsignedDecimal value
+    if places <= 6 then Just (DeadlinePolicy factored (digits * 10 ^ (6 - places), Just value)) else Nothing
 
 -- | The exact spelling of the threshold.
 renderMinimumScore :: MinimumScore -> Text
@@ -181,6 +233,8 @@ The two plugin options may be supplied together to override the bundled plugin.
 @--group-duplicates@ and @--fresh@ take no value, and each may appear once.
 @--jobs@ takes a positive decimal value that fits in an 'Int' and defaults to one.
 @--min-score@ takes a percentage that 'parseMinimumScore' accepts, and it may appear once.
+@--timeout-factor@ takes an unsigned decimal number of at least 1, which may have a fraction, and it may appear once.
+@--timeout-floor@ takes an unsigned decimal number of seconds with at most six fractional digits, and it may appear once.
 An empty value fails with 'EmptyValue' before any other rule for that value, and an unknown option fails with 'UnknownOption' whether a value follows it or not.
 A bare @--@ is an unknown option too, since @run@ takes no argument that isn't an option.
 A value of @--plugin-unit-id@ with a lone surrogate, which GHC gives for bytes that aren't UTF-8, fails with 'UnitIdNotUnicode'.
@@ -220,7 +274,7 @@ hasHelpFlag (argument : rest)
 
 -- | An option of @run@.
 type RunOption :: Type
-data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore
+data RunOption = PluginPackageDb | PluginUnitId | Mutant | MutatePackage | Since | Report | Group | Fresh | Jobs | MinScore | TimeoutFactor | TimeoutFloor
     deriving stock (Bounded, Enum, Eq)
 
 -- | The name of an option on the command line.
@@ -236,6 +290,8 @@ optionName option = case option of
     Fresh -> "--fresh"
     Jobs -> "--jobs"
     MinScore -> "--min-score"
+    TimeoutFactor -> "--timeout-factor"
+    TimeoutFloor -> "--timeout-floor"
 
 -- | Each option of @run@ that takes a value by its name on the command line.
 runOptionNames :: [(String, RunOption)]
@@ -245,9 +301,16 @@ runOptionNames = [(optionName option, option) | option <- [minBound .. maxBound]
 valuelessOptions :: [RunOption]
 valuelessOptions = [Group, Fresh]
 
--- | Replay one reported mutant with the campaign's local package and plugin.
+-- | Replay one reported mutant with the campaign's local package and plugin, under the default deadlines.
 replayCommand :: RunOptions -> MutantId -> Text
-replayCommand options identifier = case catMaybes bindings of
+replayCommand = replayCommandUnder defaultDeadlinePolicy
+
+{- | Replay one reported mutant with the campaign's local package and plugin, under the deadlines of the campaign's policy.
+Both timeout options change a mutant's verdict, so the command repeats each one that the policy got from the command line.
+It gives the option its spelling there, and the factor comes before the floor.
+-}
+replayCommandUnder :: DeadlinePolicy -> RunOptions -> MutantId -> Text
+replayCommandUnder (DeadlinePolicy (_, factor) (_, floorSeconds)) options identifier = case catMaybes bindings of
     [] -> command
     setup ->
         let script = Text.intercalate " && " (setup <> ["exec " <> command <> " \"$@\""])
@@ -255,7 +318,8 @@ replayCommand options identifier = case catMaybes bindings of
   where
     command = Text.unwords (["infector", "run"] <> arguments)
     (bindings, arguments) = unzip (map flag flags)
-    flags = package <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options)
+    flags = package <> [(Mutant, Text.unpack (renderMutantId identifier))] <> foldMap plugin (optionPlugin options) <> timeouts
+    timeouts = [(option, spelling) | (option, Just spelling) <- [(TimeoutFactor, factor), (TimeoutFloor, floorSeconds)]]
     package = [(MutatePackage, Text.unpack name) | name <- maybeToList (optionMutatePackage options)]
     plugin (PluginLocation database (UnitId unit)) = [(PluginPackageDb, database), (PluginUnitId, Text.unpack unit)]
     flag (option, value)
@@ -320,10 +384,15 @@ runCommand values = do
     grouping <- flagOf Group MeasureIndividually GroupDuplicates values
     jobs <- maybe (Right 1) jobCount =<< optionalValue Jobs
     minimumScore <- traverse minimumScoreOf =<< optionalValue MinScore
-    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore) options)
+    factored <- timeoutOf InvalidTimeoutFactor parseTimeoutFactor defaultDeadlinePolicy =<< optionalValue TimeoutFactor
+    policy <- timeoutOf InvalidTimeoutFloor parseTimeoutFloor factored =<< optionalValue TimeoutFloor
+    pure (CampaignCommand (GatedRunSettings grouping journal jobs minimumScore policy) options)
   where
     minimumScoreOf :: String -> Either UsageError MinimumScore
     minimumScoreOf value = maybe (Left (InvalidMinimumScore value)) Right (parseMinimumScore value)
+
+    timeoutOf :: (String -> UsageError) -> (String -> DeadlinePolicy -> Maybe DeadlinePolicy) -> DeadlinePolicy -> Maybe String -> Either UsageError DeadlinePolicy
+    timeoutOf invalid parsed policy = maybe (Right policy) (\value -> maybe (Left (invalid value)) Right (parsed value policy))
 
     plugin :: Either UsageError (Maybe PluginLocation)
     plugin = case (valuesOf PluginPackageDb, valuesOf PluginUnitId) of
@@ -407,6 +476,10 @@ data UsageError
       InvalidJobs String
     | -- | The score threshold isn't an unsigned decimal percentage from 0 to 100.
       InvalidMinimumScore String
+    | -- | The deadline's factor isn't an unsigned decimal number of at least 1.
+      InvalidTimeoutFactor String
+    | -- | The deadline's floor isn't an unsigned decimal number of seconds with at most six fractional digits.
+      InvalidTimeoutFloor String
     deriving stock (Eq, Show)
 
 {- | The usage error as one line that starts with @infector: @, names the error, and then names the offending argument after a colon.
@@ -418,6 +491,8 @@ renderUsageError failure = case failure of
     InvalidMutantId value -> naming "expected a mutant ID of 16 lowercase hexadecimal digits" value
     InvalidJobs value -> naming "expected a positive decimal integer for --jobs" value
     InvalidMinimumScore value -> naming "expected a decimal percentage from 0 to 100 for --min-score" value
+    InvalidTimeoutFactor value -> naming "expected a decimal number of at least 1 for --timeout-factor" value
+    InvalidTimeoutFloor value -> naming "expected an unsigned decimal number of seconds with at most 6 fractional digits for --timeout-floor" value
     NoCommand -> "infector: no command"
     UnknownCommand argument -> naming "unknown command" argument
     UnknownOption argument -> naming "unknown option" argument
@@ -449,7 +524,7 @@ versionLine = "infector " <> Text.pack (showVersion version)
 usageText :: Text
 usageText =
     Text.unlines
-        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
+        [ "Usage: infector run [--plugin-package-db DIR --plugin-unit-id ID] [--mutate-package PACKAGE] [--mutant ID] [--since REF] [--group-duplicates] [--timeout-factor X] [--timeout-floor SECONDS] [--jobs N] [--min-score PCT] [--fresh] [--report FORMAT=PATH]..."
         , "       infector --version"
         , ""
         , "Find changes to Haskell source that the project's tests miss."
@@ -462,6 +537,8 @@ usageText =
         , "  --mutate-package PACKAGE select mutable sources from this local Cabal package"
         , "  --mutant ID              run only this mutant against the current tests"
         , "  --group-duplicates       measure one representative of proven duplicate edits"
+        , "  --timeout-factor X       end a run after X times its suite's baseline (a decimal number of at least 1, default 3)"
+        , "  --timeout-floor SECONDS  end no run before SECONDS (a decimal number with at most 6 fractional digits, default 5)"
         , "  --jobs N                 run at most N suites at once (default 1)"
         , "  --min-score PCT          fail when the score falls below PCT percent (0 to 100)"
         , "  --fresh                  reuse no journaled run and start another journal"
