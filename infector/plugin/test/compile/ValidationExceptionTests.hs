@@ -1,20 +1,25 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Exceptions that the validation of a candidate raises, which the manifest keeps apart from the rejections that validation decides.
+{- | Exceptions that the validation of a candidate raises, which the manifest keeps apart from the rejections that validation decides.
+One case holds that the preprocessor runs of a validation leave no file behind.
+-}
 module ValidationExceptionTests (validationExceptionTests) where
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
+import Data.Foldable (for_)
+import Data.List (isPrefixOf)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8Lenient)
 import Data.Text.IO qualified as Text
-import Harness.Session (Harness, Optimisation (O0))
-import Harness.Workspace (copyFixture, withWorkspace)
-import PluginSessions (interfaceOf, manifestSuffix)
-import SwitchBuilds (buildInstrumented, buildWith, catalogPlugin)
-import SwitchPrograms (Program (programDirectory), conversionCatalog, preprocessed, validation)
-import System.Directory (getPermissions, setOwnerExecutable, setPermissions)
+import Harness.Session (CompileResult (resultOutcome), Diagnostic (diagnosticText), Harness, Optimisation (O0), Outcome (Compiled), PluginUse (WithPlugin), compileWithTemporaryDirectory)
+import Harness.Workspace (Workspace (workspaceRoot), copyFixture, withWorkspace)
+import Outcomes (assertCompiled)
+import PluginSessions (filesBelow, interfaceOf, manifestSuffix)
+import SwitchBuilds (buildInstrumented, buildWith, catalogPlugin, instrumentedRequest, programSession)
+import SwitchPrograms (Program (programDirectory, programModules), conversionCatalog, literate, preprocessed, validation)
+import System.Directory (createDirectory, getPermissions, setOwnerExecutable, setPermissions)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
@@ -46,6 +51,14 @@ validationExceptionTests harness =
             (result, _) <- buildInstrumented harness workspace O0 preprocessed ["Macro.hs"]
             manifest <- ByteString.readFile . (<> manifestSuffix) =<< interfaceOf result "Macro"
             rejections manifest @?= [("span-text-mismatch", "preprocessed replacement"), ("span-text-mismatch", "preprocessed replacement"), ("span-text-mismatch", "preprocessed")]
+        , testCase "leaves no edited copy of a preprocessed or a literate module among GHC's temporary files" . for_ [preprocessed, literate] $ \program -> withWorkspace $ \workspace -> do
+            let temporary = workspaceRoot workspace </> "temporary"
+            createDirectory temporary
+            session <- programSession workspace program (programModules program)
+            result <- compileWithTemporaryDirectory temporary harness (instrumentedRequest WithPlugin workspace O0 program session)
+            assertCompiled result
+            [diagnosticText message | Compiled messages <- [resultOutcome result], message <- messages, "WARNING" `isPrefixOf` diagnosticText message] @?= []
+            filesBelow temporary >>= (@?= [])
         ]
 
 {- | The reason of each rejected candidate that the manifest lists, with its detail up to the first colon.
