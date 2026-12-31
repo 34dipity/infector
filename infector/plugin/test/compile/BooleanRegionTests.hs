@@ -15,7 +15,7 @@ import Data.ByteString qualified as ByteString
 import Data.Char (isDigit)
 import Data.Foldable (for_)
 import Data.Kind (Type)
-import Data.List (intercalate, nub)
+import Data.List (intercalate, nub, sort)
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -110,11 +110,38 @@ booleanRegionTests harness =
             filter ((== "@") . take 1) (nub (map (Text.unpack . snd) (proofMembers "original" manifest))) @?= ["@?tuu"]
             filter ((== "@") . take 1) (readings long) @?= []
             nub runs @?= [printing (functionLines [long])]
+        , testCase "certifies no mutant by taking the failure of the last guard for the result False" $ do
+            let source :: [String]
+                source =
+                    [ "{-# LANGUAGE MultiWayIf #-}"
+                    , "module Main (main) where"
+                    , "import Control.Exception (PatternMatchFail (PatternMatchFail), evaluate, try)"
+                    , "decide, matched, chosen, repeated, mixed, kept :: Bool -> Bool -> Bool"
+                    , "decide a b"
+                    , "    | a && not b = True"
+                    , "    | b && a = False"
+                    , "decide _ _ = True"
+                    , "matched a b = case a of { _ | a && not b -> True | b && a -> False; _ -> True }"
+                    , "chosen a b = if | a && not b -> True | b && a -> False"
+                    , "repeated a b | a && a = True | b = False"
+                    , "repeated _ _ = True"
+                    , "mixed a b | a && not b = True | True, b && a = False"
+                    , "mixed _ _ = True"
+                    , "kept a _ | a = a | True = a"
+                    , "main :: IO ()"
+                    , "main = mapM_ observe [function a b | function <- [decide, matched, chosen, repeated, mixed, kept], a <- [False, True], b <- [False, True]]"
+                    , "  where observe result = try (evaluate result) >>= putStrLn . either (\\(PatternMatchFail _) -> \"none\") show"
+                    ]
+                write workspace = Program (workspaceRoot workspace) ["Main.hs"] [] <$ writeFile (workspaceRoot workspace </> "Main.hs") (unlines source)
+            (manifest, runs, _) <- certifiedRuns harness O1 write
+            nub runs @?= [printing (concat [["True", "True", "True", "False"], ["True", "True", "True", "False"], ["none", "none", "True", "False"], ["True", "False", "True", "True"], ["True", "True", "True", "False"], ["False", "False", "True", "True"]])]
+            sort (nub (map (canonical . Text.unpack . snd) (proofMembers "original" manifest))) @?= ["%?&/0[A]/0[A]Pt?/1[A]Pfu", "?00?t0f"]
         , freeKindsTest
         , testProperty "gives each certified mutant over the integers a reading of its function and the lines of the original" (numericProjection harness)
         ]
 
-{- | The plugin's proof inputs for a generated program, whose last function always has a certified mutant.
+{- | The plugin's proof inputs for a generated program, whose last two functions always have one certified mutant each.
+The first of the two holds guards that can fail, so a reading of that failure as a result gives a term of no function.
 The original term of each input in the Boolean notation is the term of one function or of one of its subterms.
 The comparison is up to the names of the slots, which the plugin assigns in the order of GHC's names.
 A function of more than 64 nodes is outside the notation, so the plugin proves its mutants over a subterm or with another notation.
@@ -125,12 +152,12 @@ projection :: Harness -> Property
 projection harness = withTests 8 . withShrinks 0 . property $ do
     generated <- forAll (Gen.list (Range.linear 1 3) (Gen.choice [repeating, Gen.resize 24 (snd <$> genPair 3)]))
     optimisation <- forAll Gen.enumBounded
-    let terms = generated <> [And (Input 0) (Input 0)]
+    let terms = generated <> [If (Input 0) (Constant True) (If (And (Input 1) (Input 1)) (Constant False) (Constant True)), And (Input 0) (Input 0)]
     (manifest, runs, paired) <- evalIO (certifiedRuns harness optimisation (`written` terms))
     let inputs = proofMembers "original" manifest
     annotateShow inputs
     for_ paired (uncurry (===))
-    cover 50 "more certified mutants than the one of the last function" (length (nub (map fst inputs)) > 1)
+    cover 50 "more certified mutants than those of the last two functions" (length (nub (map fst inputs)) > 2)
     assert (not (null inputs))
     for_ [original | (_, original) <- inputs, not (any (`Text.isPrefixOf` original) ["%", "~", "@", "#"])] $ \original ->
         assert (renamed (Text.unpack original) `elem` map (renamed . notation) (concatMap subterms terms))
@@ -396,12 +423,14 @@ expectedLines terms = [shown (outcome (\slot -> maybe (Failed slot) Value (choic
         Value value -> show value
         Failed slot -> show slot
 
--- | Writes the program of these terms into the workspace and gives it with its one module.
+{- | Writes the program of these terms into the workspace and gives it with its one module.
+A function writes two nested conditions as guards, whose failure falls through to a second equation, unless the second condition is the constant @True@.
+-}
 written :: Workspace -> [Term] -> IO Program
 written workspace terms = do
     writeFile (workspaceRoot workspace </> "Main.hs") . unlines $
         ["module Main (main) where", "import Control.Exception (ErrorCall (ErrorCall), evaluate, try)"]
-            <> concat [[name <> " :: Bool -> Bool -> Bool -> Bool", name <> " a b c = " <> expression term] | (name, term) <- zip names terms]
+            <> concat [(name <> " :: Bool -> Bool -> Bool -> Bool") : map ((name <> " a b c") <>) (bodies term) | (name, term) <- zip names terms]
             <> [ "main :: IO ()"
                , "main = mapM_ observe [function (pick 0 x) (pick 1 y) (pick 2 z) | function <- [" <> intercalate ", " (take (length terms) names) <> "], (x, y, z) <- " <> show [(code x, code y, code z) | [x, y, z] <- arguments] <> "]"
                , "  where"
@@ -414,6 +443,9 @@ written workspace terms = do
     names = ["function" <> show index | index <- [0 :: Int ..]]
     code :: Maybe Bool -> Int
     code = maybe 2 fromEnum
+    bodies term = case term of
+        If test yes (If other no rest) | other /= Constant True -> [" | " <> expression test <> " = " <> expression yes <> " | " <> expression other <> " = " <> expression no, " = " <> expression rest]
+        _ -> [" = " <> expression term]
     expression term = case term of
         Constant value -> show value
         Input slot -> [toEnum (fromEnum 'a' + slot)]
