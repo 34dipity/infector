@@ -3,29 +3,31 @@
 -- | The decisions that the adapter of @infector run@ would otherwise make on its own.
 module PipelineTests (pipelineTests) where
 
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
-import Hedgehog (assert, forAll, property, (===))
+import Hedgehog (Gen, assert, cover, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import InertTextTests (steers)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CabalInvocation (CabalTestRequest (CabalTestRequest, requestBuildDirectory, requestExtraArguments, requestPluginPackageDb, requestPluginUnitId, requestSessionFile, requestTestWrapper))
 import Infector.Core.CampaignFailure (CampaignFailure (BuildFailedWithStatus, MissingManifests, ModuleInternalError, MutantWithoutStatus, PathNotAbsolute, PathNotUnicode, PluginProvisionFailed, UnexpectedCaptureEntry, UnreadableFile, UnservedToolchain, UnusableRandomBytes))
-import Infector.Core.CampaignProgram (ProjectCompiler (ProjectCompiler), Step (RandomBytes), abortLine)
+import Infector.Core.CampaignProgram (GitCommit (GitCommit), ProjectCompiler (ProjectCompiler), Step (RandomBytes), abortLine)
 import Infector.Core.CaptureProtocol (renderSalt, saltFromBytes)
 import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, cabalRequest, campaignCompletedWith, captureEntries, currentHashes, interpretedExit, markerLine, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, reportTargets, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), CompilerSettings (CompilerSettings), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, bundledPluginUnit, cabalRequest, campaignCompletedWith, candidateLibraries, captureEntries, changedRanges, compilerSettings, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, renderPluginLibraryFailure, reportTargets, reportedCompiler, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
@@ -50,6 +52,36 @@ pipelineTests =
                 code <- forAll (Gen.int (Range.linearFrom 0 (-64) 255))
                 endingOfCode code === (if code < 0 then KilledBy (negate code) else ExitedWith code)
             ]
+        , testGroup
+            "hunk headers"
+            [ testCase "takes a missing count as one line and a count of zero as no line, and refuses a malformed header" $
+                map changedRanges ["@@ -1 +1 @@\n-a\n+b\n", "@@ -4,2 +3,0 @@\n-a\n-b\n", "@@ -1 +1,2,3 @@\n+a\n+b\n", ""]
+                    @?= [Right [(1, 1)], Right [], Left (MalformedHunkHeader "@@ -1 +1,2,3 @@"), Right []]
+            , testCase "refuses each header with a first line or a count that holds a sign, parentheses, a foreign digit, or a number beyond an Int, and each with a missing part" $ do
+                let unreadable :: [String]
+                    unreadable = ["-2", "+2", "(2)", "\1634", "", "9223372036854775808"]
+                    malformed :: [String]
+                    malformed =
+                        concat [["@@ -1 +" <> number <> " @@", "@@ -1 +1," <> number <> " @@", "@@ -" <> number <> " +1 @@", "@@ -1," <> number <> " +1 @@"] | number <- unreadable]
+                            <> ["@@ -1 +9223372036854775807,2 @@", "@@ 1 +1 @@", "@@ -1 1 @@", "@@ +1 @@", "@@ -1 +1", "@@ -1 +1 @@text", "@@ "]
+                [changedRanges ("@@ -1 +1 @@\n" <> header <> "\n") | header <- malformed] @?= [Left (MalformedHunkHeader header) | header <- malformed]
+            , testCase "takes a line and a count up to the largest Int, and every line of a file without a patch" $ do
+                map changedRanges ["@@ -1 +9223372036854775807 @@", "@@ -1 +1,9223372036854775807 @@"] @?= [Right [(maxBound, maxBound)], Right [(1, maxBound)]]
+                everyLine @?= [(1, maxBound)]
+            , testProperty "gives the ranges of the headers that the property wrote between lines of content" $ property $ do
+                hunks <- forAll (Gen.list (Range.linear 0 8) ((,,) <$> writtenRange <*> writtenRange <*> Gen.list (Range.linear 0 4) contentLine))
+                heading <- forAll (Gen.element ["", " module Layout where", " @@ -3 +3 @@"])
+                let counts = [count | (_, (_, count), _) <- hunks]
+                    header before after = "@@ -" <> rangeText before <> " +" <> rangeText after <> " @@" <> heading
+                cover 10 "a header has no count" (Nothing `elem` counts)
+                cover 10 "a header has a count of zero" (Just 0 `elem` counts)
+                cover 10 "a line of content reads as a header after its prefix" (or [drop 1 line == "@@ -9 +9 @@" | (_, _, content) <- hunks, line <- content])
+                changedRanges (unlines ("--- a/src/Layout.hs" : "+++ b/src/Layout.hs" : concat [header before after : content | (before, after, content) <- hunks]))
+                    === Right [(start, start + fromMaybe 1 count - 1) | (_, (start, count), _) <- hunks, count /= Just 0]
+            ]
+        , testCase "names the commit on the one line that git rev-parse prints, and no commit for none or two lines" $
+            [(\(GitCommit commit) -> commit) <$> namedCommit output | output <- ["0123456789abcdef0123456789abcdef01234567\n", "", "0123456789abcdef\nfedcba9876543210\n"]]
+                @?= [Just "0123456789abcdef0123456789abcdef01234567", Nothing, Nothing]
         , testGroup
             "protocol paths"
             [ testCase "takes an absolute path in Unicode, refuses a path that isn't Unicode before one that isn't absolute, and converts nothing lossily" $ do
@@ -98,6 +130,54 @@ pipelineTests =
                         , Left (UnservedToolchain prerelease)
                         , Left (PluginProvisionFailed "cabal path reported no binary interface tag for ghc-9.14.2")
                         ]
+            ]
+        , testGroup
+            "answer of cabal path"
+            [ testCase "reads the compiler, its toolchain, and the tag of its binary interface" $
+                fmap parts (reportedCompiler "{\"cabal-version\":\"3.18.2.0\",\"compiler\":{\"id\":\"ghc-9.14.2\",\"path\":\"/toolchain/ghc\",\"abi-tag\":\"ghc-9.14.2-aaaa\"}}\n")
+                    @?= Right ("/toolchain/ghc", Toolchain "ghc-9.14.2" "3.18.2.0", Just "ghc-9.14.2-aaaa")
+            , testCase "reads a missing tag and a tag of null as no tag" $
+                [fmap parts (reportedCompiler ("{\"cabal-version\":\"3.16.0.0\",\"compiler\":{\"id\":\"ghc-9.14.2\",\"path\":\"/toolchain/ghc\"" <> tag <> "}}")) | tag <- ["", ",\"abi-tag\":null"]]
+                    @?= replicate 2 (Right ("/toolchain/ghc", Toolchain "ghc-9.14.2" "3.16.0.0", Nothing))
+            , testCase "refuses an answer without a compiler, without a path, with a tag that is no string, and in no JSON" $
+                [ either (const Nothing) (Just . parts) (reportedCompiler answer)
+                | answer <- ["{\"cabal-version\":\"3.18.2.0\"}", "{\"cabal-version\":\"3.18.2.0\",\"compiler\":{\"id\":\"ghc-9.14.2\"}}", "{\"cabal-version\":\"3.18.2.0\",\"compiler\":{\"id\":\"ghc-9.14.2\",\"path\":\"/toolchain/ghc\",\"abi-tag\":1}}", "compiler: ghc\n"]
+                ]
+                    @?= replicate 4 Nothing
+            ]
+        , testGroup
+            "plan of the plugin's build"
+            [ testCase "selects the one local plugin library beside a global one, the plugin's sublibrary and test suite, and another package" $
+                bundledPluginUnit (planWith [("infector-plugin-0-protocol", "infector-plugin", "local", "lib:protocol"), pluginLibrary, ("infector-plugin-0-global", "infector-plugin", "global", "lib"), ("infector-plugin-0-test", "infector-plugin", "local", "test:infector-plugin-test"), ("layout-0-inplace", "layout", "local", "lib")])
+                    @?= Right ("ghc-9.14.2", UnitId "infector-plugin-0-inplace")
+            , testCase "refuses a plan without a plugin library, one with two, and a text that is no plan" $
+                map bundledPluginUnit [planWith [], planWith [pluginLibrary, ("infector-plugin-1-inplace", "infector-plugin", "local", "lib")], "plan"]
+                    @?= replicate 3 (Left "the offline build plan did not identify one plugin library")
+            ]
+        , testGroup
+            "plugin library"
+            [ testCase "reads the first library directory and the first version from the settings of ghc --info" $
+                compilerSettings " [(\"Project name\",\"The Glorious Glasgow Haskell Compilation System\")\n ,(\"Project version\",\"9.14.2\")\n ,(\"LibDir\",\"/toolchain/lib\")\n ,(\"Project version\",\"9.12.4\")\n ,(\"LibDir\",\"/other/lib\")\n ]\n"
+                    @?= Right (CompilerSettings "/toolchain/lib" "9.14.2")
+            , testCase "refuses settings without a library directory, without a version, with a malformed version, and in another syntax" $
+                map compilerSettings ["[(\"Project version\",\"9.14.2\")]", "[(\"LibDir\",\"/toolchain/lib\")]", "[(\"Project version\",\"9.14.x\"),(\"LibDir\",\"/toolchain/lib\")]", "LibDir: /toolchain/lib\n", ""]
+                    @?= replicate 5 (Left UnreportedSettings)
+            , testCase "gives each failure on the way to the shared library its own detail" $
+                map renderPluginLibraryFailure [UnreportedSettings, UnreadableRegistration (UnitId "infector-plugin-0-inplace"), NoSharedLibrary (UnitId "infector-plugin-0-inplace")]
+                    @?= [ "the selected GHC did not report its library directory and version"
+                        , "cannot read the registration for unit infector-plugin-0-inplace"
+                        , "no shared library for registered unit infector-plugin-0-inplace"
+                        ]
+            , testCase "names the shared libraries of the registered unit for darwin, for linux, and for a third system" $
+                [candidatesOn system "infector-plugin-0-inplace" "\"/work/plugin db\" /opt/lib" | system <- ["darwin", "linux", "freebsd"]]
+                    @?= [ Right [directory <> "/lib" <> library <> "-ghc9.14.2" <> extension | directory <- ["/work/plugin db", "/opt/lib"], library <- ["HSinfector-plugin", "HSextra"]]
+                        | extension <- [".dylib", ".so", ".so"]
+                        ]
+            , testCase "adds no second slash to a directory of the registration, and names no library without a directory" $
+                map (candidatesOn "linux" "infector-plugin-0-inplace") ["/work/db/", ""] @?= [Right ["/work/db/libHSinfector-plugin-ghc9.14.2.so", "/work/db/libHSextra-ghc9.14.2.so"], Right []]
+            , testCase "refuses the registration of another unit, an empty directory, and a text that is no registration" $
+                [candidatesOn "linux" "infector-plugin-1-inplace" "/work/db", candidatesOn "linux" "infector-plugin-0-inplace" "\"\"", candidateLibraries (OperatingSystem "linux") (CompilerSettings "/toolchain/lib" "9.14.2") (UnitId "infector-plugin-0-inplace") "ghc-pkg: no unit\n"]
+                    @?= replicate 3 (Left (UnreadableRegistration (UnitId "infector-plugin-0-inplace")))
             ]
         , testGroup
             "failure markers"
@@ -274,6 +354,32 @@ pipelineTests =
   where
     orFail :: Maybe a -> IO a
     orFail = maybe (assertFailure "expected an absolute path") pure
+
+    parts :: ProjectCompiler -> (FilePath, Toolchain, Maybe Text)
+    parts (ProjectCompiler path toolchain tag) = (path, toolchain, tag)
+
+    pluginLibrary :: (Text, Text, Text, Text)
+    pluginLibrary = ("infector-plugin-0-inplace", "infector-plugin", "local", "lib")
+
+    planWith :: [(Text, Text, Text, Text)] -> ByteString
+    planWith units = encodeUtf8 ("{\"compiler-id\":\"ghc-9.14.2\",\"install-plan\":[" <> Text.intercalate "," (map unit units) <> "]}")
+      where
+        unit :: (Text, Text, Text, Text) -> Text
+        unit (identifier, package, style, component) = "{\"type\":\"configured\",\"id\":\"" <> identifier <> "\",\"pkg-name\":\"" <> package <> "\",\"style\":\"" <> style <> "\",\"component-name\":\"" <> component <> "\"}"
+
+    candidatesOn :: String -> String -> String -> Either PluginLibraryFailure [FilePath]
+    candidatesOn system unit directories =
+        candidateLibraries (OperatingSystem system) (CompilerSettings "/toolchain/lib" "9.14.2") (UnitId "infector-plugin-0-inplace") . unlines $
+            ["name: infector-plugin", "version: 0", "id: " <> unit, "key: " <> unit, "dynamic-library-dirs: " <> directories, "hs-libraries: HSinfector-plugin HSextra"]
+
+    writtenRange :: Gen (Int, Maybe Int)
+    writtenRange = (,) <$> Gen.int (Range.linear 0 100000) <*> Gen.frequency [(1, pure Nothing), (1, pure (Just 0)), (2, Just <$> Gen.int (Range.linear 1 200))]
+
+    rangeText :: (Int, Maybe Int) -> String
+    rangeText (start, count) = show start <> maybe "" ((',' :) . show) count
+
+    contentLine :: Gen String
+    contentLine = (:) <$> Gen.element ['+', '-', ' ', '\\'] <*> Gen.choice [pure "@@ -9 +9 @@", Gen.string (Range.linear 0 12) (Gen.filter (/= '\n') Gen.unicode)]
 
     -- Two mutable files: one with two mutants, and one without any.
     twoMutants :: IO (SourcePath, SourcePath, MutantRecord, MutantRecord)
