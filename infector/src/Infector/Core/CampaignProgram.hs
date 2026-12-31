@@ -16,6 +16,7 @@ module Infector.Core.CampaignProgram (
     ScheduledRun (..),
     Step (..),
     request,
+    capturedBytes,
     temporaryPath,
     abortLine,
 ) where
@@ -264,6 +265,11 @@ data Step next
       The process gets its three standard streams and no other descriptor of infector.
       -}
       RunSuite SuiteRun SuiteOutputPaths (Waited (Maybe ProcessEnding) -> next)
+    | {- | The bytes of a run's two output files together, by the sizes of the files alone.
+      A path that leads nowhere counts none, since a suite can remove its own output.
+      Any other failure ends the run.
+      -}
+      CapturedBytes SuiteOutputPaths (Integer -> next)
     | -- | The commit that Git resolves this reference to in the project at this root.
       ResolveGitCommit FilePath String (Waited (Maybe GitCommit) -> next)
     | -- | Inclusive working tree line intervals for each source compared with the resolved commit.
@@ -290,6 +296,10 @@ data Step next
 -- | The program that performs one request and finishes with its answer.
 request :: Step a -> Program a
 request step = Perform (fmap Finish step)
+
+-- | The program that performs one @CapturedBytes@ of these output files.
+capturedBytes :: SuiteOutputPaths -> Program Integer
+capturedBytes outputs = request (CapturedBytes outputs id)
 
 -- | The temporary file of a @WriteFileAtomically@ or a @WriteFileDurably@ of the file at this path: a full stop, the file's name, and @.tmp@, in the file's directory.
 temporaryPath :: FilePath -> FilePath
@@ -337,6 +347,7 @@ abortLine step = case step of
     RunWithDeadline _ run _ _ -> line ("can't run the suite " <> inert (runExecutable run))
     AwaitRun _ -> line "can't run suites concurrently"
     RunSuite run _ _ -> line ("can't run the suite " <> inert (runExecutable run))
+    CapturedBytes outputs _ -> line ("can't read the sizes of " <> inert (suiteStandardOutput outputs) <> " and " <> inert (suiteStandardError outputs))
     WriteProgress _ _ -> line "can't write to standard error"
   where
     line :: Text -> Text

@@ -15,6 +15,7 @@ import Infector.Core.CampaignProgram (
         AwaitRun,
         CanonicalPath,
         CanonicalWorkingDirectory,
+        CapturedBytes,
         DirectoriesIn,
         DirectoryEntries,
         EnvironmentEntries,
@@ -99,6 +100,8 @@ campaignProgramTests =
         , (RunWithDeadline 5000000 (suiteAt "/work/layout/layout-test") outputs (const ()), "infector: can't run the suite /work/layout/layout-test")
         , (AwaitRun (ScheduledRun 5000000 (suiteAt "/work/suite") outputs (\_ _ _ -> ()) :| []), "infector: can't run suites concurrently")
         , (RunSuite (suiteAt "/work/a\nb") outputs (const ()), "infector: can't run the suite /work/a<U+000A>b")
+        , (CapturedBytes outputs (const ()), "infector: can't read the sizes of /work/run/baseline/1.stdout and /work/run/baseline/1.stderr")
+        , (CapturedBytes SuiteOutputPaths{suiteStandardOutput = "/a\nb.stdout", suiteStandardError = "/a\nb.stderr"} (const ()), "infector: can't read the sizes of /a<U+000A>b.stdout and /a<U+000A>b.stderr")
         , (WriteProgress ["infector: checking the build's mutants"] (), "infector: can't write to standard error")
         ]
 

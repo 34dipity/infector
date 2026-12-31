@@ -129,7 +129,7 @@ That end starts where a line starts, since the cut drops the rest of a line that
 Where the last line alone is longer than 4096 bytes, the end starts inside that line, at a character of UTF-8.
 The interpreter writes that end to standard error before the request's own line, and a helper that ends with 0 adds nothing.
 The compiler's read of an interface still gets `/dev/null` as its standard error, since a failed read answers the request.
-The other twelve requests act on the real file system and real processes.
+The other requests act on the real file system and real processes.
 One shared handler gives a request's fixed line for each `IOException` that the request didn't answer.
 A regular file is what a status that follows symbolic links calls one, so a directory, a dangling link, and a loop of links never count.
 A path leads to no entry when its check fails for a missing entry, a part of the path that's no directory, or a loop of links.
@@ -1505,6 +1505,11 @@ When both files together exceed 67,108,864 bytes, which is 64 mebibytes, the CLI
 A run at or past its deadline at the same poll counts as `timeout`, and a run that ended before the poll keeps its own ending.
 The cap bounds every run with a deadline, including the concurrent baselines of the interference check, and the two isolated baselines run without it.
 A run can pass the cap by what it writes between two polls, which come up to ten milliseconds apart.
+After each isolated baseline, the request `CapturedBytes` adds the sizes of the files at its two output paths, and a file that the suite removed counts none.
+The campaign takes the larger of a suite's two baselines and compares it with the cap by the rule of the poll.
+The poll takes the sizes from the files that it opened for the run.
+A suite that truncates, replaces, or removes its output gets no line, and its later runs can still end at the cap.
+A suite beyond the cap gets a progress line before the first mutant runs, and its reach and its deadline stay the same.
 The record [cap the captured output of a run at 64 mebibytes](adr/cap-the-captured-output-of-a-run-at-64-mebibytes.md) explains the value.
 
 ### Process supervision
@@ -1825,6 +1830,7 @@ Other output can precede it: the line of a wait for the project's lock, the outp
 After cabal's test command, `infector: checking the build's mutants` starts the inspection of the build.
 A campaign with a mutant to measure names the number of suites before its two baseline passes.
 After them, it names each suite's longer baseline and its deadline, in ascending order of the suites' ids.
+A suite whose larger baseline exceeds the [output cap](#output-cap) gets a second line with the bytes of that baseline and the cap.
 The count line then names the selected mutants and those to measure.
 It adds those that no suite reached and those proved equivalent only when there are any.
 Each measured mutant then gets a line once the mutant phase decides its status.
@@ -2327,6 +2333,7 @@ The world counts a suite's run and its acts by the lexical path, and scenarios p
 A scenario with a `bin-file` that links to the executable pins the match by canonical path, since no lexical rule makes the two paths one.
 The world is stricter than the interpreter in a few places, and it refuses what the interpreter answers there.
 It refuses a read of a path that no scenario prepared, and the real request answers nothing for a missing path or a dangling link.
+It refuses the size of an output file that no suite run wrote, and the real request counts such a file as none.
 It refuses a write and a suite's output below a missing directory, since the program must make that directory first.
 The real requests answer false and that the suite didn't start.
 It refuses a link in the middle of a path, as in a directory made, listed, or checked below a link, and the real requests follow the link.

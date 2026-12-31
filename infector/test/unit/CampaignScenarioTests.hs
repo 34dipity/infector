@@ -69,28 +69,30 @@ import Infector.Core.CampaignFailure (
         UnwritableFile
     ),
  )
-import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), request, temporaryPath)
-import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, saltFromBytes, snapshotOf)
+import Infector.Core.CampaignProgram (Program, Step (AppendDurably, DirectoryEntries, MakeDirectories, ReadFileBytes, RegularFilesBelow, RemoveRuns, RunCabal, RunSuite, RunWithDeadline), SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput), capturedBytes, request, temporaryPath)
+import Infector.Core.CaptureProtocol (RunId (RunId), cabalEnvironment, runIdOf, saltFromBytes, snapshotOf)
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName, decideCapture)
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants), exitStatusCode)
-import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), signalName)
+import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), Waited (Answered), signalName)
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy))
 import Infector.Core.Report (BaselineStatus (BaselineNotRun, BaselinePassed), ReportAnnotations (ReportAnnotations))
 import Infector.Core.Result (MutantStatus (Duplicate, Ignored, Killed, NotActivated, NotReached, Pending, Survived), RunEnding (ExceededOutputLimit, Failed, Passed), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed), renderMutantStatus, summarize, summaryCount)
 import Infector.Core.RunCampaign (runCampaign)
-import Infector.Core.SuiteRun (SuiteRun (SuiteRun), outputLimitBytes)
+import Infector.Core.SuiteRun (DeadlineRunEnding (RunEndedAs), SuiteRun (SuiteRun), outputLimitBytes)
 import Infector.Core.Workspace (
     BaselineOutputPaths (BaselineOutputPaths),
     JournalLine (JournalEntry),
     JournalRecord (recordExecutable, recordMutant, recordNumber, recordObservation, recordRun, recordSuite),
+    MutantRunPaths (mutantRunStandardOutput),
     baselineOutputPaths,
     decodeJournal,
     gitignoreContent,
     journalPath,
+    mutantRunPaths,
     runDirectory,
     runsDirectory,
  )
@@ -152,6 +154,10 @@ campaignScenarioTests =
             , testCase "walks a link to a directory through its target and follows no link below it" linkedWalk
             , testCase "appends to a file and creates a missing one, answers false for a directory and an unwritable path, and refuses a missing parent" worldAppends
             , testCase "stops a program after this many requests with the world at that point, and finishes one that makes fewer" worldStop
+            , testCase "ends a run with a deadline and without an active mutant at the output cap once its two output files together pass it by one byte" cappedRuns
+            , testCase "refuses the size of an output file that no suite run wrote" $ do
+                values <- either assertFailure pure fixture
+                assertRefused "which no suite run wrote" (interpret (layoutWorld values) (capturedBytes (outputsBeside (root </> "run"))))
             ]
         , testGroup
             "completed campaigns"
@@ -230,6 +236,8 @@ campaignScenarioTests =
             , testCase "writes a mutant's line after its last run in two suites and before the next mutant's first run" twoSuiteProgress
             , testCase "writes only the line after cabal for a campaign that starts no suite" progressWithoutSuites
             , testCase "writes the phase lines before a baseline that fails" progressBeforeFailedBaseline
+            , testCase "names a suite whose larger baseline passes the output cap right after its baseline line, and goes on" baselineBeyondCap
+            , testCase "names a suite beyond the output cap once per campaign, before the interference check and beside the journal's line" floodingSuite
             ]
         , testGroup
             "ignore directives"
@@ -463,9 +471,28 @@ cabalBeforeSession = do
         program = void $ request (RunCabal (cabalTestArguments (CabalTestRequest (root </> "dist-infector") "/work/db" (UnitId "x") (sessionFile values) "/work/bin/infector" [])) Map.empty root id)
     assertRefused "the session file doesn't exist" (interpret (layoutWorld values) program)
 
+-- | The two output files beside this trace directory.
+outputsBeside :: FilePath -> SuiteOutputPaths
+outputsBeside trace = SuiteOutputPaths{suiteStandardOutput = trace <> ".stdout", suiteStandardError = trace <> ".stderr"}
+
 -- | Runs a suite whose two output files sit beside this trace directory.
 suiteBeside :: FilePath -> SuiteRun -> Program ()
-suiteBeside trace run = void $ request (RunSuite run SuiteOutputPaths{suiteStandardOutput = trace <> ".stdout", suiteStandardError = trace <> ".stderr"} id)
+suiteBeside trace run = void $ request (RunSuite run (outputsBeside trace) id)
+
+-- | The output files of the first run hold the cap's bytes together, and those of the second hold one byte more.
+cappedRuns :: Assertion
+cappedRuns = do
+    values <- either assertFailure pure fixture
+    let half = outputLimitBytes `div` 2
+        within = runDirectoryOf values </> "within"
+        beyond = runDirectoryOf values </> "beyond"
+        world = (layoutWorld values){worldOutputBytes = Map.fromList [(within <> ".stdout", half), (within <> ".stderr", half), (beyond <> ".stdout", half), (beyond <> ".stderr", half + 1)]}
+        runIn :: FilePath -> Program (Waited (Maybe DeadlineRunEnding))
+        runIn trace = do
+            request (MakeDirectories [trace] ())
+            request (RunWithDeadline 5000000 (SuiteRun suiteExecutable suiteArguments root (Map.singleton "INFECTOR_TRACE" trace) trace) (outputsBeside trace) id)
+    (endings, _) <- either assertFailure pure (interpret world (traverse runIn [within, beyond]))
+    endings @?= [Answered (Just (RunEndedAs Passed)), Answered (Just (RunEndedAs ExceededOutputLimit))]
 
 reusedTraceDirectory :: Assertion
 reusedTraceDirectory = do
@@ -783,7 +810,7 @@ floodedMutant :: Assertion
 floodedMutant = do
     values <- either assertFailure pure fixture
     (killed, _, _, _) <- mutantIds values
-    let flooding = (layoutWorld values){worldOutputBytes = Map.singleton (digits killed) (outputLimitBytes + 1)}
+    let flooding = (layoutWorld values){worldOutputBytes = Map.singleton (mutantRunStandardOutput (mutantRunPaths (runDirectoryOf values) killed 1)) (outputLimitBytes + 1)}
         reported :: [ByteString.ByteString]
         reported = ["\"status\": \"output-limit\"", "\"output-limit\": 1,", "\"exit-code\": 2"]
     (outcome, after) <- campaign flooding (arguments <> ["--mutant", digits killed])
@@ -1606,6 +1633,47 @@ progressBeforeFailedBaseline = do
         CampaignStopped (BaselineFailedIn suite (ExitedWith 1) _ _) -> suite @?= suiteId
         _ -> assertFailure (show outcome)
     progressLog world @?= ["cabal", "infector: checking the build's mutants", "infector: running 1 suite twice without a mutation", "run layout:test:layout-test"]
+
+{- | The default project, where each baseline writes half of the output cap to each of its two files.
+One byte more in either baseline adds one line to the lines of a campaign whose suite writes nothing, and the outcome stays the same.
+-}
+baselineBeyondCap :: Assertion
+baselineBeyondCap = do
+    values <- either assertFailure pure fixture
+    (outcome, silent) <- campaign (layoutWorld values) arguments
+    let half = outputLimitBytes `div` 2
+        written :: FilePath -> Integer -> [(FilePath, Integer)]
+        written directory extra = let BaselineOutputPaths output errors = baselineOutputPaths directory 1 in [(output, half), (errors, half + extra)]
+        beyond :: Text
+        beyond = "infector: baseline layout:test:layout-test wrote 67108865 bytes, beyond the output cap of 67108864 bytes, so its later runs can end as output-limit"
+    for_ [(0, 0, False), (0, 1, True), (1, 0, True)] $ \(first, second, named) -> do
+        let world = (layoutWorld values){worldOutputBytes = Map.fromList (written (runDirectoryOf values) first <> written (runDirectoryOf values </> "repeat") second)}
+        (flooded, after) <- campaign world arguments
+        (flooded, progressLog after) @?= (outcome, [shown | line <- progressLog silent, shown <- line : [beyond | named, "infector: baseline" `Text.isPrefixOf` line]])
+
+{- | The project of two suites, whose second suite passes the output cap in a baseline of each of two campaigns and in its first probe for interference.
+The second campaign takes every mutant's result from the journal.
+-}
+floodingSuite :: Assertion
+floodingSuite = do
+    values <- either assertFailure pure fixture
+    laterRun <- maybe (assertFailure "16 bytes make no salt") (pure . runDirectory root . runIdOf) (saltFromBytes (ByteString.pack [17 .. 32]))
+    let flooded = [baselineOutputPaths (runDirectoryOf values) 2, baselineOutputPaths (runDirectoryOf values </> "concurrent") 3, baselineOutputPaths laterRun 2]
+        world = (twoSuiteScenario values){worldOutputBytes = Map.fromList [(output, outputLimitBytes + 1) | BaselineOutputPaths output _ <- flooded]}
+        afterBaselines :: World -> [Text]
+        afterBaselines after = drop 2 [line | line <- progressLog after, "infector: " `Text.isPrefixOf` line, not ("infector: [" `Text.isPrefixOf` line)]
+        shared :: [Text]
+        shared =
+            [ "infector: baseline layout:test:layout-doctests 0.0 s, deadline 5.0 s"
+            , "infector: baseline layout:test:layout-test 0.0 s, deadline 5.0 s"
+            , "infector: baseline layout:test:layout-test wrote 67108865 bytes, beyond the output cap of 67108864 bytes, so its later runs can end as output-limit"
+            , "infector: 4 mutants selected: 3 to measure, 1 not-reached"
+            ]
+    (_, first) <- campaign world (arguments <> ["--jobs=2"])
+    afterBaselines first @?= shared <> ["infector: checking 2 suites for interference with up to 2 runs at once", "infector: running layout:test:layout-test alone after a failed interference check"]
+    (_, second) <- campaign (nextCampaign 17 first) arguments
+    mutantRuns second @?= []
+    afterBaselines second @?= shared <> ["infector: the journal decides 3 of the 3 mutants to measure"]
 
 usageErrors :: Assertion
 usageErrors = do

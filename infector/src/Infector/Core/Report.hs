@@ -49,6 +49,7 @@ import Infector.Core.EnvironmentChange (
 import Infector.Core.ExitStatus (ExitStatus, completedExitStatus, exitStatusCode)
 import Infector.Core.InertText (LineFeeds (EscapeLineFeeds), inertText)
 import Infector.Core.Result (MutantStatus (Duplicate, Equivalent, Ignored, Killed, NotActivated, NotReached, OutputLimit, Pending, Survived, Timeout), RunObservation, Summary, observationStatus, renderMutantStatus, summarize, summaryCount, summaryScore)
+import Infector.Core.SuiteRun (outputLimitBytes)
 import Infector.Core.Workspace (CampaignInput, MutantRunPaths (mutantRunStandardError, mutantRunStandardOutput), inputName)
 import Infector.Protocol.Json (Json (JsonArray, JsonNumber, JsonObject, JsonString), renderJson)
 import Infector.Protocol.Manifest (IgnoreDirective (directiveReason, directiveSpan), MutantRecord (mutantBoundaryOperand, mutantOperator, mutantOriginal, mutantReplacement, mutantSpan, mutantVariant), RejectedCandidate, directiveMembers, mutantKeyMembers, mutantOrder, mutantRecordId, reportedCandidateJson)
@@ -185,6 +186,8 @@ data CampaignProgress
       RunningBaselines Int
     | -- | The suite with this id, the longer of its two baselines, and the deadline of its runs with an active mutant.
       BaselineMeasured Text Nanoseconds Microseconds
+    | -- | The suite with this id, whose larger baseline wrote these bytes to its two output files together, which is more than the output cap.
+      BaselineBeyondOutputLimit Text Integer
     | -- | The selected mutants that the campaign measures, those that no suite reached, and those proved equivalent.
       MutantsSelected Int Int Int
     | {- | The measured mutant at this position of this many, its status, its file and span, its id, and the time of its runs.
@@ -225,6 +228,8 @@ progressLine progress =
         CheckingMutants -> "checking the build's mutants"
         RunningBaselines suites -> "running " <> counted suites "suite" <> " twice without a mutation"
         BaselineMeasured suite elapsed deadline -> "baseline " <> inert suite <> " " <> seconds elapsed <> ", deadline " <> seconds (inNanoseconds deadline)
+        BaselineBeyondOutputLimit suite written ->
+            "baseline " <> inert suite <> " wrote " <> bytes written <> ", beyond the output cap of " <> bytes outputLimitBytes <> ", so its later runs can end as " <> renderMutantStatus OutputLimit
         MutantsSelected measured unreached equivalent -> selection measured unreached equivalent 0
         MutantsSelectedWithIgnored measured unreached equivalent ignored -> selection measured unreached equivalent ignored
         MutantMeasured position total status path site mutant elapsed ->
@@ -256,6 +261,9 @@ progressLine progress =
 
     number :: Int -> Text
     number = Text.pack . show
+
+    bytes :: Integer -> Text
+    bytes count = Text.pack (show count) <> " bytes"
 
     inert :: Text -> Text
     inert = inertText EscapeLineFeeds . Text.unpack

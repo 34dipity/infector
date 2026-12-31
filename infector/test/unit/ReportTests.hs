@@ -26,7 +26,7 @@ import Infector.Core.ExitStatus (ExitStatus (Interrupted))
 import Infector.Core.Interruption (InterruptingSignal (Interrupt))
 import Infector.Core.Report (
     BaselineStatus (BaselinePassed),
-    CampaignProgress (BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, StaleDirective, SuitesChanged),
+    CampaignProgress (BaselineBeyondOutputLimit, BaselineMeasured, CheckingMutants, InputsChanged, JournalDecided, JournalUnreadable, MutantMeasured, MutantsSelected, MutantsSelectedWithIgnored, ProvisioningPlugin, RunningBaselines, StaleDirective, SuitesChanged),
     Report (Report, reportFiles, reportSuites),
     ReportAnnotations (ReportAnnotations),
     ReportedMutant (ReportedMutant),
@@ -315,8 +315,9 @@ progressTests =
             path <- valid (parseSourcePath "src/A\nB\x1b.hs")
             site <- valid (sourceSpan 2 3 2 4)
             identifier <- valid (parseMutantId "0123456789abcdef")
-            map progressLine [BaselineMeasured "layout:test:a\nb\x202e" 0 5000000, MutantMeasured 2 3 Timeout path site identifier 0, SuitesChanged ["layout:test:a\nb", "layout:test:c"] ["layout:test:d\ne"], JournalUnreadable "/work/a\nb/journal.jsonl"]
+            map progressLine [BaselineMeasured "layout:test:a\nb\x202e" 0 5000000, BaselineBeyondOutputLimit "layout:test:a\nb\x202e" 70000000, MutantMeasured 2 3 Timeout path site identifier 0, SuitesChanged ["layout:test:a\nb", "layout:test:c"] ["layout:test:d\ne"], JournalUnreadable "/work/a\nb/journal.jsonl"]
                 @?= [ "infector: baseline layout:test:a<U+000A>b<U+202E> 0.0 s, deadline 5.0 s"
+                    , "infector: baseline layout:test:a<U+000A>b<U+202E> wrote 70000000 bytes, beyond the output cap of 67108864 bytes, so its later runs can end as output-limit"
                     , "infector: [2/3] timeout src/A<U+000A>B<U+001B>.hs:2:3 0123456789abcdef 0.0 s"
                     , "infector: the executables of 3 suites changed since the journal or can't be read: layout:test:a<U+000A>b, layout:test:c, layout:test:d<U+000A>e (can't be read)"
                     , "infector: can't read the journal /work/a<U+000A>b/journal.jsonl, so this campaign takes none of its records"

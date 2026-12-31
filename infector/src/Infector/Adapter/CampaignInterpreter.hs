@@ -78,6 +78,7 @@ import Infector.Core.CampaignProgram (
         AwaitRun,
         CanonicalPath,
         CanonicalWorkingDirectory,
+        CapturedBytes,
         DirectoriesIn,
         DirectoryEntries,
         EnvironmentEntries,
@@ -187,6 +188,7 @@ performWith supervisor inspect workers step = case step of
     ReadChangedLines root commit paths continue -> answered (continue <$> wait (changedLines supervisor root commit paths))
     MonotonicNanoseconds continue -> answered (continue <$> monotonicReading)
     RunSuite run outputs continue -> answered (continue <$> wait (childEnding supervisor (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (startSuite supervisor run outputs)))
+    CapturedBytes outputs continue -> answered (continue . sum <$> traverse sizeOrNone [suiteStandardOutput outputs, suiteStandardError outputs])
     RunWithDeadline deadline run outputs continue -> answered (continue <$> wait (runWithDeadline supervisor deadline run outputs))
     AwaitRun runs -> answered (awaitRun supervisor workers runs)
     WriteProgress progress next -> Right next <$ writeProgress progress
@@ -601,6 +603,10 @@ A path that leads to no entry leads to no regular file, and any other failure of
 -}
 isRegularPath :: FilePath -> IO Bool
 isRegularPath path = either (const False) isRegularFile <$> tryJust (guard . leadsNowhere) (getFileStatus path)
+
+-- | The bytes of the file at this path by its status, or none when the path leads to no entry.
+sizeOrNone :: FilePath -> IO Integer
+sizeOrNone path = either (const 0) (toInteger . fileSize) <$> tryJust (guard . leadsNowhere) (getFileStatus path)
 
 {- | Whether a failure says that a path leads to no entry.
 That's a missing entry, a dangling symbolic link, a part of the path that's no directory, or a loop of symbolic links.

@@ -10,6 +10,7 @@ The world resolves @.@ and @..@ segments lexically before it follows links, so s
 
 The world is stricter than the interpreter in a few places, and the interpreter answers those requests as their documentation says.
 It refuses a read of a path that no scenario prepared, and a write, an append, or a suite's output file below a directory that doesn't exist.
+It also refuses the size of an output file that no suite run wrote, which the interpreter counts as none.
 A correct program never asks for those, so a program that does has a defect that the tests catch.
 It also refuses a symbolic link in the middle of a path, as in a directory made, listed, or checked below a link.
 When a link is the last part of a listed or checked directory's path, the world answers an empty list or set instead.
@@ -57,6 +58,7 @@ import Infector.Core.CampaignProgram (
         AwaitRun,
         CanonicalPath,
         CanonicalWorkingDirectory,
+        CapturedBytes,
         DirectoriesIn,
         DirectoryEntries,
         EnvironmentEntries,
@@ -158,9 +160,9 @@ data World = World
     {- ^ The nanoseconds that an active run with this value of @INFECTOR_ACTIVE@ takes, where a run without an entry takes none.
     A run that takes its deadline or longer times out at its deadline.
     -}
-    , worldOutputBytes :: Map String Integer
-    {- ^ The bytes that an active run with this value of @INFECTOR_ACTIVE@ writes to its two output files together, where a run without an entry writes none.
-    A run that writes more than the cap ends at the output limit, unless it reaches its deadline.
+    , worldOutputBytes :: Map FilePath Integer
+    {- ^ The bytes that a suite run writes to the output file at this path, where a file without an entry stays empty.
+    A run with a deadline that writes more than the cap to its two files together ends at the output limit, unless it reaches its deadline.
     -}
     , worldDeadlines :: [Int]
     -- ^ The active runs' deadlines in microseconds, in reverse order.
@@ -386,7 +388,15 @@ answer world step = case step of
         pure (continue (Nanoseconds start) (Nanoseconds (start + worldElapsed after - worldElapsed world)) ending, after)
     WriteProgress written next -> pure (next, logged (WroteProgress written) world)
     RunSuite run outputs continue -> waitFor "RunSuite" continue (runSuite world run outputs)
+    CapturedBytes outputs continue -> do
+        sizes <- traverse sizeOf [suiteStandardOutput outputs, suiteStandardError outputs]
+        pure (continue (sum sizes), world)
   where
+    sizeOf :: FilePath -> Either String Integer
+    sizeOf path = case Map.lookup path (worldEntries world) of
+        Just (RegularFile bytes) -> Right (toInteger (ByteString.length bytes))
+        _ -> Left ("the program asked for the size of " <> path <> ", which no suite run wrote")
+
     {- The answer of a request that waits, given the name of its constructor and its own answer with the world after its work.
     The world's interruption replaces the answer from its request that waits on, and the work stays only when it happened before the signal.
     -}
@@ -405,12 +415,15 @@ answer world step = case step of
 timedRun :: World -> Microseconds -> SuiteRun -> SuiteOutputPaths -> Either String (Maybe DeadlineRunEnding, World)
 timedRun world deadline run outputs = do
     let limit = inNanoseconds deadline
-        ofRun :: Map String Integer -> Integer
-        ofRun values = maybe 0 (\active -> Map.findWithDefault 0 active values) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
-        took = Nanoseconds (ofRun (worldDurations world))
-        ending started = maybe (deadlineRunEnding started) RunEndedAs (polledEnding deadline took (ofRun (worldOutputBytes world)))
+        took = Nanoseconds (maybe 0 (\active -> Map.findWithDefault 0 active (worldDurations world)) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run)))
+        written = sum (map (writtenBytes world) [suiteStandardOutput outputs, suiteStandardError outputs])
+        ending started = maybe (deadlineRunEnding started) RunEndedAs (polledEnding deadline took written)
     (started, later) <- runSuite world{worldDeadlines = microsecondsCount deadline : worldDeadlines world} run outputs
     pure (fmap ending started, later{worldElapsed = worldElapsed later + nanosecondsCount (min took limit)})
+
+-- | The bytes that a suite run writes to the output file at this path.
+writtenBytes :: World -> FilePath -> Integer
+writtenBytes world path = Map.findWithDefault 0 path (worldOutputBytes world)
 
 {- | The ending of a run of a suite and the world after it, or nothing when the suite didn't start.
 The world checks the run's trace directory, its capture, and the rest of what the run assumes.
@@ -445,9 +458,12 @@ runSuite world run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteS
         ran =
             if null started
                 then world
-                else foldl (\state name -> insert (trace </> name) (RegularFile "") state) (insert standardError (RegularFile "") (insert standardOutput (RegularFile "") world)) traced
+                else foldl (\state name -> insert (trace </> name) (RegularFile "") state) (foldl (\state path -> insert path (written path) state) world [standardOutput, standardError]) traced
     pure (started, logged (RanSuite view standardOutput standardError) ran)
   where
+    written :: FilePath -> Entry
+    written path = RegularFile (ByteString.replicate (fromInteger (writtenBytes world path)) 0)
+
     uncreatable :: FilePath -> Bool
     uncreatable path = Set.member path (worldUnwritable world) || isDirectory world path
 

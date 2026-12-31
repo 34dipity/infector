@@ -207,6 +207,14 @@ Use `--timeout-factor X` to change the factor and `--timeout-floor SECONDS` to c
 A malformed or repeated value exits with status 64 before the build and prints the expected form with the value.
 A run whose two output files together exceed 64 mebibytes ends at that point, and the report counts its mutant under `output-limit`.
 Like `timeout`, `output-limit` is an inconclusive result.
+The two baseline runs have no such limit.
+When a suite's larger baseline exceeds 64 mebibytes, the campaign prints the following line before the first mutant runs and goes on.
+
+```text
+infector: baseline eligibility:test:ages wrote 70000000 bytes, beyond the output cap of 67108864 bytes, so its later runs can end as output-limit
+```
+
+Reduce what that suite prints until the line disappears, such as by removing debug traces or lowering the verbosity of its test runner.
 
 The checker compares the Boolean result and the order of first demands on local variables.
 For example, replacing `p && p` with `p || p` preserves both, including when evaluating `p` throws or diverges.
