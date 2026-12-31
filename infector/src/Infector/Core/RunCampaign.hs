@@ -80,11 +80,13 @@ import Infector.Core.CampaignProgram (
         WriteFileDurably,
         WriteProgress
     ),
+    SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput),
     request,
  )
 import Infector.Core.CaptureFile (CaptureFile (captureExecutable), CaptureFileFailure, decodeCaptureFile)
 import Infector.Core.CaptureProtocol (RunId, runIdOf, saltLength, snapshotOf, snapshotVariables)
 import Infector.Core.CommandLine (Command (CampaignCommand, ShowHelp), Grouping (GroupDuplicates, MeasureIndividually), JournalUse (DiscardJournal, ReuseJournal), ReportRequest (JsonReport, StrykerReport, reportDestination), RunOptions (optionMutant, optionMutatePackage, optionPlugin, optionReports, optionSince), RunSettings (RunSettings, runDeadlinePolicy, runJournal, runMinimumScore), UsageError (ConflictingReportDestination), parseCommandLine)
+import Infector.Core.Duration (Microseconds, Nanoseconds)
 import Infector.Core.ExitStatus (ExitStatus (Interrupted), scoredExitStatus)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy), waited)
 import Infector.Core.MutableSources (ComponentSources (sourcesComponent), MutableSources (mutablePaths), SourceComponent (Executable, ForeignLibrary, PublicLibrary, SubLibrary), candidatePaths, configuredSources, mutableSources, testsBuildLibrary)
@@ -565,7 +567,7 @@ data PhaseEnd = PhaseEnd (Map MutantId MutantStatus) (Map MutantId MutantId) (Ma
 A duplicate gets its line at once with a time of zero, since it has no run.
 A signal that cuts a mutant's phase ends the measurement with the statuses decided before it.
 -}
-measureGroups :: Journaling -> Map MutantId (SourcePath, SourceSpan) -> Carried -> Set.Set (MutantId, MutantId) -> Map MutantId (Map Text ((Int, SuiteSetup), Int)) -> Campaign PhaseEnd
+measureGroups :: Journaling -> Map MutantId (SourcePath, SourceSpan) -> Carried -> Set.Set (MutantId, MutantId) -> Map MutantId (Map Text ((Int, SuiteSetup), Microseconds)) -> Campaign PhaseEnd
 measureGroups journaling sites start pairs reach = measure (PhaseEnd Map.empty Map.empty Nothing start) (Map.toAscList reach)
   where
     peers = peersOf pairs
@@ -608,7 +610,7 @@ Elapsed time starts with the mutant's first run in the current campaign and ends
 Without a run the time is zero.
 A signal ends the starts, and the runs still in flight complete and decide before the phase ends with the signal.
 -}
-measureConcurrently :: Journaling -> Map MutantId (SourcePath, SourceSpan) -> Carried -> Int -> Set.Set Text -> Map MutantId MutantId -> Map MutantId (Map Text ((Int, SuiteSetup), Int)) -> Campaign PhaseEnd
+measureConcurrently :: Journaling -> Map MutantId (SourcePath, SourceSpan) -> Carried -> Int -> Set.Set Text -> Map MutantId MutantId -> Map MutantId (Map Text ((Int, SuiteSetup), Microseconds)) -> Campaign PhaseEnd
 measureConcurrently journaling sites start jobs alone heads reach = uncurry (react 0 (PhaseEnd Map.empty Map.empty Nothing start) Map.empty Map.empty) (startSchedule jobs alone reused heads reach)
   where
     root :: FilePath
@@ -618,35 +620,53 @@ measureConcurrently journaling sites start jobs alone heads reach = uncurry (rea
     reused mutant suite = recordObservation <$> Map.lookup (mutant, suite) (journalingReused journaling)
 
     -- Take the events at this reading of the clock, given the start of each mutant's first run, and then wait for the next completion.
-    react :: Integer -> PhaseEnd -> Map MutantId Integer -> Map MutantId (ScheduledRun Completion) -> [Event ((Int, SuiteSetup), Int)] -> Schedule ((Int, SuiteSetup), Int) -> Campaign PhaseEnd
+    react :: Nanoseconds -> PhaseEnd -> Map MutantId Nanoseconds -> Map MutantId (ScheduledRun Completion) -> [Event ((Int, SuiteSetup), Microseconds)] -> Schedule ((Int, SuiteSetup), Microseconds) -> Campaign PhaseEnd
     react now end starts flights events schedule = do
         (taken, waiting) <- foldM (apply now starts) (end, flights) events
         case nonEmpty (Map.elems waiting) of
             Nothing -> pure taken
             Just runs -> do
-                Completion mutant suite setup number deadline paths attempt began ended answer <- ask (AwaitRun runs)
-                let others = Map.delete mutant waiting
+                completion <- ask (AwaitRun runs)
+                let mutant = completedMutant completion
+                    suite = completedSuite completion
+                    paths = completedPaths completion
+                    began = completedStart completion
+                    ended = completedEnd completion
+                    others = Map.delete mutant waiting
                     PhaseEnd statuses duplicates cut carried = taken
-                case answer of
+                case completedAnswer completion of
                     InterruptedBy signal -> react now (PhaseEnd statuses duplicates (Just (fromMaybe signal cut)) carried) starts others [] (stopSchedule schedule)
                     Answered started -> do
-                        ending <- decided (startedSuite suite (setupExecutable setup) started)
-                        (observation, record) <- observeRun journaling mutant suite number deadline (mutantRunTrace paths) ending (ended - began)
-                        let kept = not (holdsTimeout attempt observation)
+                        ending <- decided (startedSuite suite (setupExecutable (completedSetup completion)) started)
+                        (observation, record) <- observeRun journaling mutant suite (completedFileNumber completion) (completedDeadline completion) (mutantRunTrace paths) ending (ended - began)
+                        let kept = not (holdsTimeout (completedAttempt completion) observation)
                             after
                                 | kept = carried{carriedExecutions = executed mutant suite (SuiteExecution observation paths) (carriedExecutions carried), carriedRecords = maybeToList record <> carriedRecords carried}
                                 | otherwise = carried
                         when kept (traverse_ (appendRecord root) record)
                         uncurry (react ended (PhaseEnd statuses duplicates cut after) (Map.insertWith (\_ first' -> first') mutant began starts) others) (completeRun mutant observation schedule)
 
-    apply :: Integer -> Map MutantId Integer -> (PhaseEnd, Map MutantId (ScheduledRun Completion)) -> Event ((Int, SuiteSetup), Int) -> Campaign (PhaseEnd, Map MutantId (ScheduledRun Completion))
+    apply :: Nanoseconds -> Map MutantId Nanoseconds -> (PhaseEnd, Map MutantId (ScheduledRun Completion)) -> Event ((Int, SuiteSetup), Microseconds) -> Campaign (PhaseEnd, Map MutantId (ScheduledRun Completion))
     apply now starts (end@(PhaseEnd statuses duplicates cut carried), flights) event = case event of
         Started mutant suite ((number, setup), deadline) attempt -> do
             let shown = if attempt == Confirming then number + Map.size (journalingExecutables journaling) else number
                 paths = mutantRunPaths (runDirectory root (journalingRun journaling)) mutant shown
                 trace = mutantRunTrace paths
             prepareSuiteDirectories trace
-            pure (end, Map.insert mutant (ScheduledRun deadline (mutantRun setup trace mutant) (mutantRunStandardOutput paths) (mutantRunStandardError paths) (Completion mutant suite setup shown deadline paths attempt)) flights)
+            let completion began ended answer =
+                    Completion
+                        { completedMutant = mutant
+                        , completedSuite = suite
+                        , completedSetup = setup
+                        , completedFileNumber = shown
+                        , completedDeadline = deadline
+                        , completedPaths = paths
+                        , completedAttempt = attempt
+                        , completedStart = began
+                        , completedEnd = ended
+                        , completedAnswer = answer
+                        }
+            pure (end, Map.insert mutant (ScheduledRun deadline (mutantRun setup trace mutant) (mutantOutputs paths) completion) flights)
         Reused mutant suite ->
             let execution record = SuiteExecution (recordObservation record) (journalRunPaths root record)
              in pure (PhaseEnd statuses duplicates cut (maybe carried (\record -> carried{carriedExecutions = executed mutant suite (execution record) (carriedExecutions carried)}) (Map.lookup (mutant, suite) (journalingReused journaling))), flights)
@@ -659,28 +679,39 @@ measureConcurrently journaling sites start jobs alone heads reach = uncurry (rea
             announced <- announce sites (carriedLines carried) mutant Duplicate 0
             pure (PhaseEnd (Map.insert mutant Duplicate statuses) (Map.insert mutant representative duplicates) cut carried{carriedLines = announced}, flights)
 
-{- | A completed run carries the mutant, suite, setup, file number, deadline, paths, and attempt.
-The interpreter supplies two clock readings and the answer.
+{- | A completed run of a mutant in a suite.
+The interpreter supplies the last three fields, two readings of the clock and the answer.
 It has no 'Show' instance, since the setup holds an environment.
 -}
 type Completion :: Type
-data Completion = Completion MutantId Text SuiteSetup Int Int MutantRunPaths Attempt Integer Integer (Waited (Maybe DeadlineRunEnding))
+data Completion = Completion
+    { completedMutant :: MutantId
+    , completedSuite :: Text
+    , completedSetup :: SuiteSetup
+    , completedFileNumber :: Int
+    , completedDeadline :: Microseconds
+    , completedPaths :: MutantRunPaths
+    , completedAttempt :: Attempt
+    , completedStart :: Nanoseconds
+    , completedEnd :: Nanoseconds
+    , completedAnswer :: Waited (Maybe DeadlineRunEnding)
+    }
 
 {- | The suites that failed or timed out beside other runs, from runs without an active mutant in this directory, at most this many at once.
 Each run gets its own number among the directory's baselines and the deadline of its suite's runs, and the next run starts as one ends.
 The check never reads a trace, so it changes neither the reach nor any deadline.
 A suite that doesn't start fails the campaign, and a signal ends it before the first mutant run.
 -}
-interferingSuites :: FilePath -> Int -> [(Text, ((Int, SuiteSetup), Int))] -> Campaign (Set.Set Text)
+interferingSuites :: FilePath -> Int -> [(Text, ((Int, SuiteSetup), Microseconds))] -> Campaign (Set.Set Text)
 interferingSuites directory jobs = check Set.empty Map.empty . zip [1 ..]
   where
-    check :: Set.Set Text -> Map Int (ScheduledRun (Waited (Int, Text, FilePath, Maybe DeadlineRunEnding))) -> [(Int, (Text, ((Int, SuiteSetup), Int)))] -> Campaign (Set.Set Text)
+    check :: Set.Set Text -> Map Int (ScheduledRun (Waited (Int, Text, FilePath, Maybe DeadlineRunEnding))) -> [(Int, (Text, ((Int, SuiteSetup), Microseconds)))] -> Campaign (Set.Set Text)
     check failing flights queue = case queue of
         (index, (suite, ((_, setup), deadline))) : rest | Map.size flights < jobs -> do
             let trace = baselineTraceDirectory directory index
                 output = baselineOutputPaths directory index
             prepareSuiteDirectories trace
-            check failing (Map.insert index (ScheduledRun deadline (baselineRun setup trace) (baselineOutputStandardOutput output) (baselineOutputStandardError output) (\_ _ answer -> (index,suite,setupExecutable setup,) <$> answer)) flights) rest
+            check failing (Map.insert index (ScheduledRun deadline (baselineRun setup trace) (baselineOutputs output) (\_ _ answer -> (index,suite,setupExecutable setup,) <$> answer)) flights) rest
         _ -> case nonEmpty (Map.elems flights) of
             Nothing -> pure failing
             Just runs -> do
@@ -825,9 +856,9 @@ unattestedInterfaceSources compiler verified paths = do
     source UnknownInterface = Nothing
 
 {- | The baseline run of the suite with this id, number, and setup, in a trace directory made just before the run.
-The elapsed time is measured in nanoseconds and includes the lifetime of the suite process.
+The elapsed time includes the lifetime of the suite process.
 -}
-baseline :: FilePath -> Text -> (Int, SuiteSetup) -> Campaign (BaselineRun, Integer)
+baseline :: FilePath -> Text -> (Int, SuiteSetup) -> Campaign (BaselineRun, Nanoseconds)
 baseline run suite (number, setup) = do
     let trace :: FilePath
         trace = baselineTraceDirectory run number
@@ -835,11 +866,19 @@ baseline run suite (number, setup) = do
         output = baselineOutputPaths run number
     prepareSuiteDirectories trace
     start <- ask (MonotonicNanoseconds id)
-    ending <- decided . startedSuite suite (setupExecutable setup) =<< await (RunSuite (baselineRun setup trace) (baselineOutputStandardOutput output) (baselineOutputStandardError output) id)
+    ending <- decided . startedSuite suite (setupExecutable setup) =<< await (RunSuite (baselineRun setup trace) (baselineOutputs output) id)
     decided (requireBaselineSuccess suite ending output)
     end <- ask (MonotonicNanoseconds id)
     traced <- ask (DirectoryEntries trace id)
     pure (BaselineRun ending traced output, end - start)
+
+-- | The output files of a suite's baseline.
+baselineOutputs :: BaselineOutputPaths -> SuiteOutputPaths
+baselineOutputs output = SuiteOutputPaths{suiteStandardOutput = baselineOutputStandardOutput output, suiteStandardError = baselineOutputStandardError output}
+
+-- | The output files of a run of a mutant.
+mutantOutputs :: MutantRunPaths -> SuiteOutputPaths
+mutantOutputs paths = SuiteOutputPaths{suiteStandardOutput = mutantRunStandardOutput paths, suiteStandardError = mutantRunStandardError paths}
 
 -- | What the mutant phase needs to take the journal's records instead of runs and to journal its own runs.
 type Journaling :: Type
@@ -874,13 +913,13 @@ The result ends with what the phase carries on.
 A mutant's time runs from the clock reading before this process's first run of it to one at its decision, and it's zero without such a run.
 A signal that interrupts a run ends the phase with the statuses decided before it, and the interrupted run gets no record.
 -}
-mutantPhase :: Journaling -> Map MutantId (SourcePath, SourceSpan) -> Carried -> MutantPhase ((Int, SuiteSetup), Int) -> Campaign PhaseEnd
+mutantPhase :: Journaling -> Map MutantId (SourcePath, SourceSpan) -> Carried -> MutantPhase ((Int, SuiteSetup), Microseconds) -> Campaign PhaseEnd
 mutantPhase journaling sites = phase Nothing Map.empty
   where
     root :: FilePath
     root = journalingRoot journaling
 
-    phase :: Maybe Integer -> Map MutantId MutantStatus -> Carried -> MutantPhase ((Int, SuiteSetup), Int) -> Campaign PhaseEnd
+    phase :: Maybe Nanoseconds -> Map MutantId MutantStatus -> Carried -> MutantPhase ((Int, SuiteSetup), Microseconds) -> Campaign PhaseEnd
     phase started statuses carried step = case step of
         PhaseComplete complete -> pure (PhaseEnd complete Map.empty Nothing carried)
         MutantDecided mutant status next
@@ -898,7 +937,7 @@ mutantPhase journaling sites = phase Nothing Map.empty
                     trace = mutantRunTrace paths
                 prepareSuiteDirectories trace
                 before <- ask (MonotonicNanoseconds id)
-                answer <- ask (RunWithDeadline deadline (mutantRun setup trace mutant) (mutantRunStandardOutput paths) (mutantRunStandardError paths) id)
+                answer <- ask (RunWithDeadline deadline (mutantRun setup trace mutant) (mutantOutputs paths) id)
                 case answer of
                     InterruptedBy signal -> pure (PhaseEnd statuses Map.empty (Just signal) carried)
                     Answered started' -> do
@@ -910,9 +949,9 @@ mutantPhase journaling sites = phase Nothing Map.empty
 
 {- | The observation of a finished run of a mutant from its ending and its trace directory's entries, and the record that the journal takes of it.
 A run whose process an interrupting signal ended gets no record, and neither does a run of a suite whose executable the campaign couldn't read.
-The record holds the run's number among the run's files, and the deadline or these nanoseconds of the run.
+The record holds the run's number among the run's files, and the deadline or this time of the run.
 -}
-observeRun :: Journaling -> MutantId -> Text -> Int -> Int -> FilePath -> DeadlineRunEnding -> Integer -> Campaign (RunObservation, Maybe JournalRecord)
+observeRun :: Journaling -> MutantId -> Text -> Int -> Microseconds -> FilePath -> DeadlineRunEnding -> Nanoseconds -> Campaign (RunObservation, Maybe JournalRecord)
 observeRun journaling mutant suite number deadline trace ending elapsed = do
     observation <- decided . observeRunEnding mutant suite (runEndingOf ending) =<< ask (DirectoryEntries trace id)
     pure . (observation,) $ case (ending, Map.lookup suite (journalingExecutables journaling)) of
@@ -977,7 +1016,7 @@ shownDigest = digestOf . encodeUtf8 . Text.pack . show
 {- | Write the line of a measured mutant's decision after this many lines, and give the count with that line.
 A mutant that no suite reached has no site in the map, so it gets no line and leaves the count unchanged.
 -}
-announce :: Map MutantId (SourcePath, SourceSpan) -> Int -> MutantId -> MutantStatus -> Integer -> Campaign Int
+announce :: Map MutantId (SourcePath, SourceSpan) -> Int -> MutantId -> MutantStatus -> Nanoseconds -> Campaign Int
 announce sites written mutant status elapsed = case Map.lookup mutant sites of
     Nothing -> pure written
     Just (path, site) -> (written + 1) <$ progress [MutantMeasured (written + 1) (Map.size sites) status path site mutant elapsed]

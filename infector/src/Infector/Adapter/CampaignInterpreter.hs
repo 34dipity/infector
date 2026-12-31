@@ -109,10 +109,12 @@ import Infector.Core.CampaignProgram (
         WriteFileDurably,
         WriteProgress
     ),
+    SuiteOutputPaths (suiteStandardError, suiteStandardOutput),
     abortLine,
     temporaryPath,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
+import Infector.Core.Duration (Microseconds, Nanoseconds (Nanoseconds))
 import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
 import Infector.Core.Interruption (Waited (Answered, InterruptedBy), waited)
 import Infector.Core.Pipeline (outputBytes, projectLockWaitLine)
@@ -183,9 +185,9 @@ performWith supervisor inspect workers step = case step of
     RefreshCabalRegistration root compiler unit directory next -> answered (next <$ refreshCabalRegistration root compiler unit directory)
     ResolveGitCommit root reference continue -> answered (continue <$> wait (resolveCommit supervisor root reference))
     ReadChangedLines root commit paths continue -> answered (continue <$> wait (changedLines supervisor root commit paths))
-    MonotonicNanoseconds continue -> answered (continue . toInteger <$> getMonotonicTimeNSec)
-    RunSuite run output errors continue -> answered (continue <$> wait (childEnding supervisor (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (startSuite supervisor run output errors)))
-    RunWithDeadline deadline run output errors continue -> answered (continue <$> wait (runWithDeadline supervisor deadline run output errors))
+    MonotonicNanoseconds continue -> answered (continue <$> monotonicReading)
+    RunSuite run outputs continue -> answered (continue <$> wait (childEnding supervisor (fmap (endingOfCode . exitCodeNumber) . awaitChild supervisor) (startSuite supervisor run outputs)))
+    RunWithDeadline deadline run outputs continue -> answered (continue <$> wait (runWithDeadline supervisor deadline run outputs))
     AwaitRun runs -> answered (awaitRun supervisor workers runs)
     WriteProgress progress next -> Right next <$ writeProgress progress
   where
@@ -435,10 +437,10 @@ refreshCabalRegistration root compiler (UnitId unit) directory =
 Its two output streams go to the two files, and the interpreter creates or truncates each of them.
 An output file that the interpreter can't open is a failure before the process exists, so the suite didn't start.
 -}
-startSuite :: Supervisor -> SuiteRun -> FilePath -> FilePath -> IO (Maybe Child)
-startSuite supervisor run standardOutput standardError =
-    withBinaryFile standardOutput WriteMode $ \output ->
-        withBinaryFile standardError WriteMode (fmap Just . startWithStreams supervisor KilledAtOnce suite output)
+startSuite :: Supervisor -> SuiteRun -> SuiteOutputPaths -> IO (Maybe Child)
+startSuite supervisor run outputs =
+    withBinaryFile (suiteStandardOutput outputs) WriteMode $ \output ->
+        withBinaryFile (suiteStandardError outputs) WriteMode (fmap Just . startWithStreams supervisor KilledAtOnce suite output)
   where
     suite :: CreateProcess
     suite = (proc (runExecutable run) (runArguments run)){cwd = Just (runWorkingDirectory run), env = Just (Map.toList (runEnvironment run))}
@@ -450,27 +452,31 @@ A file that the run removes or replaces thus keeps its place in the sum, as the 
 A file that the interpreter can't open for reading is a failure before the process exists, so the suite didn't start.
 Both descriptors close once the run ended, whether by an answer or by an exception, and the first closes when the second open fails.
 -}
-runWithDeadline :: Supervisor -> Int -> SuiteRun -> FilePath -> FilePath -> IO (Maybe DeadlineRunEnding)
-runWithDeadline supervisor microseconds run standardOutput standardError =
-    reading standardOutput $ \output -> reading standardError $ \errors ->
-        childEnding supervisor (deadlineEnding supervisor microseconds output errors) (startSuite supervisor run standardOutput standardError)
+runWithDeadline :: Supervisor -> Microseconds -> SuiteRun -> SuiteOutputPaths -> IO (Maybe DeadlineRunEnding)
+runWithDeadline supervisor deadline run outputs =
+    reading (suiteStandardOutput outputs) $ \output -> reading (suiteStandardError outputs) $ \errors ->
+        childEnding supervisor (deadlineEnding supervisor deadline output errors) (startSuite supervisor run outputs)
   where
     reading :: FilePath -> (Fd -> IO (Maybe DeadlineRunEnding)) -> IO (Maybe DeadlineRunEnding)
     reading path wait = bracket (try (openFd path ReadOnly defaultFileFlags{creat = Just 0o666, cloexec = True})) (traverse_ closeFd) (either (\(_ :: IOException) -> pure Nothing) wait)
 
-{- | The ending of a suite's run with a deadline in microseconds from the run's start and with descriptors that read its two output files.
+-- | A reading of the monotonic clock.
+monotonicReading :: IO Nanoseconds
+monotonicReading = Nanoseconds . toInteger <$> getMonotonicTimeNSec
+
+{- | The ending of a suite's run with a deadline from the run's start and with descriptors that read its two output files.
 Each poll of a run that goes on reads the clock and the sizes of both files through those descriptors, and 'polledEnding' decides from them.
 A run past its deadline or beyond the output cap ends its group with @SIGKILL@, and the answer names the bound that ended the run.
 A size that a poll can't read fails the request, after the group ended.
 -}
-deadlineEnding :: Supervisor -> Int -> Fd -> Fd -> Child -> IO DeadlineRunEnding
-deadlineEnding supervisor microseconds output errors child = do
-    start <- toInteger <$> getMonotonicTimeNSec
+deadlineEnding :: Supervisor -> Microseconds -> Fd -> Fd -> Child -> IO DeadlineRunEnding
+deadlineEnding supervisor deadline output errors child = do
+    start <- monotonicReading
     let polled :: IO (Maybe DeadlineRunEnding)
         polled = do
-            now <- toInteger <$> getMonotonicTimeNSec
+            now <- monotonicReading
             captured <- sum <$> traverse (fmap (toInteger . fileSize) . getFdStatus) [output, errors]
-            traverse (\ending -> RunEndedAs ending <$ endChild supervisor child) (polledEnding microseconds (now - start) captured)
+            traverse (\ending -> RunEndedAs ending <$ endChild supervisor child) (polledEnding deadline (now - start) captured)
     watchChild supervisor child polled (deadlineRunEnding . endingOfCode . exitCodeNumber)
 
 {- | The threads of a scope's outstanding suite runs by trace directory, and the completions that they deliver.
@@ -480,9 +486,9 @@ A run stays in the map until the interpreter takes its completion, which may wai
 type Workers :: Type
 data Workers = Workers (IORef (Map FilePath ThreadId)) (Chan (FilePath, Either SomeException ScheduledAnswer))
 
--- | The monotonic readings in nanoseconds before the start and after the wait, and the answer that 'RunWithDeadline' would give.
+-- | The monotonic readings before the start and after the wait, and the answer that 'RunWithDeadline' would give.
 type ScheduledAnswer :: Type
-type ScheduledAnswer = (Integer, Integer, Waited (Maybe DeadlineRunEnding))
+type ScheduledAnswer = (Nanoseconds, Nanoseconds, Waited (Maybe DeadlineRunEnding))
 
 {- | Give the action its own workers and stop any that remain when it ends.
 Each worker ends its child's group before it delivers its one answer.
@@ -513,21 +519,21 @@ awaitRun supervisor workers@(Workers running completions) runs = do
         pure delivered
     (start, finish, reply) <- either throwIO pure completion
     case Map.lookup trace scheduled of
-        Just (ScheduledRun _ _ _ _ continue) -> pure (continue start finish reply)
+        Just (ScheduledRun _ _ _ continue) -> pure (continue start finish reply)
         Nothing -> ioError (userError "a completed run isn't among the concurrent runs")
   where
     scheduled :: Map FilePath (ScheduledRun next)
     scheduled = Map.fromList [(traceOf run, run) | run <- toList runs]
 
     traceOf :: ScheduledRun next -> FilePath
-    traceOf (ScheduledRun _ run _ _ _) = runTraceDirectory run
+    traceOf (ScheduledRun _ run _ _) = runTraceDirectory run
 
 {- | Starts a worker that runs the suite as 'RunWithDeadline' does, between two monotonic readings, and delivers the result or the exception.
 A failed start gets one retry after another check for interruption.
 The worker runs unmasked and masks delivery so the interpreter can always collect the answer.
 -}
 startWorker :: Supervisor -> Workers -> ScheduledRun next -> IO ()
-startWorker supervisor (Workers running completions) (ScheduledRun deadline run output errors _) = mask_ $ do
+startWorker supervisor (Workers running completions) (ScheduledRun deadline run outputs _) = mask_ $ do
     worker <- forkIOWithUnmask $ \unmask -> do
         answer <- try (unmask measured)
         uninterruptibleMask_ (writeChan completions (runTraceDirectory run, answer))
@@ -535,13 +541,13 @@ startWorker supervisor (Workers running completions) (ScheduledRun deadline run 
   where
     measured :: IO ScheduledAnswer
     measured = do
-        start <- toInteger <$> getMonotonicTimeNSec
+        start <- monotonicReading
         reply <- waiting supervisor (attempt >>= maybe (interruptIfRecorded supervisor >> attempt) (pure . Just))
-        finish <- toInteger <$> getMonotonicTimeNSec
+        finish <- monotonicReading
         pure (start, finish, reply)
 
     attempt :: IO (Maybe DeadlineRunEnding)
-    attempt = runWithDeadline supervisor deadline run output errors
+    attempt = runWithDeadline supervisor deadline run outputs
 
 {- | Runs the program @cabal@ that infector's own search path names, with exactly these arguments, this environment, and this working directory, and answers its ending.
 A search path without @cabal@ answers that cabal didn't start.

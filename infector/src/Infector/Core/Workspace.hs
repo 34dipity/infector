@@ -69,6 +69,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Infector.Core.CaptureProtocol (RunId (RunId))
+import Infector.Core.Duration (Microseconds (Microseconds, microsecondsCount), Nanoseconds, roundedUp)
 import Infector.Core.JsonMembers (Fault, formatFault, integer, member, objectOf, string)
 import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation, runEnding, runWitness), Witness (Unwitnessed, Witnessed))
 import Infector.Protocol.Digest (Digest, parseDigest, renderDigest)
@@ -278,32 +279,32 @@ data JournalRecord = JournalRecord
     , recordNumber :: Int
     -- ^ The suite's number in that run.
     , recordObservation :: RunObservation
-    , recordMicroseconds :: Int
+    , recordMicroseconds :: Microseconds
     {- ^ The time that decides under which deadlines a later campaign takes the record, which 'recordedMicroseconds' gives.
     It's the deadline of a run that timed out, and the time of any other run.
     -}
     }
     deriving stock (Eq, Show)
 
-{- | The microseconds of a record of a run with this deadline in microseconds, these elapsed nanoseconds, and this ending.
+{- | The microseconds of a record of a run with this deadline, this elapsed time, and this ending.
 A run that timed out keeps its deadline, and any other run keeps its time rounded up to whole microseconds.
 A time within a deadline thus stays within it.
 -}
-recordedMicroseconds :: Int -> Integer -> RunEnding -> Int
+recordedMicroseconds :: Microseconds -> Nanoseconds -> RunEnding -> Microseconds
 recordedMicroseconds deadline elapsed ending = case ending of
     TimedOut -> deadline
     Passed -> spent
     Failed -> spent
     ExceededOutputLimit -> spent
   where
-    spent :: Int
-    spent = fromInteger (min (toInteger (maxBound :: Int)) (max 0 ((elapsed + 999) `div` 1000)))
+    spent :: Microseconds
+    spent = roundedUp 1 elapsed
 
-{- | Whether a run under this deadline in microseconds ends as the record says.
+{- | Whether a run under this deadline ends as the record says.
 A run that ended, by itself or at the output limit, does so again when its time is within the deadline.
 A run that timed out does so again when its deadline is at least as long, and both hold at equality.
 -}
-holdsUnder :: Int -> JournalRecord -> Bool
+holdsUnder :: Microseconds -> JournalRecord -> Bool
 holdsUnder deadline record = case runEnding (recordObservation record) of
     TimedOut -> recordMicroseconds record >= deadline
     Passed -> within
@@ -341,7 +342,7 @@ encodeJournalRecord record =
             <> "number" .= recordNumber record
             <> "ending" .= endingName ending
             <> "witness" .= witnessName (runWitness (recordObservation record))
-            <> Key.fromText (timeName ending) .= recordMicroseconds record
+            <> Key.fromText (timeName ending) .= microsecondsCount (recordMicroseconds record)
     ending :: RunEnding
     ending = runEnding (recordObservation record)
 
@@ -406,7 +407,7 @@ decodeJournal = map decodeLine . reverse . drop 1 . reverse . Char8.split '\n'
             <*> member "run" (fmap RunId . digest) members
             <*> member "number" (integer >=> positive) members
             <*> (RunObservation ending <$> member "witness" (named witnessName <=< string) members)
-            <*> member (timeName ending) (integer >=> nonNegative) members
+            <*> (Microseconds <$> member (timeName ending) (integer >=> nonNegative) members)
 
     readInputs :: Object -> Either (Fault ()) CampaignInputs
     readInputs members = do
@@ -467,10 +468,10 @@ data JournalReuse = JournalReuse
     deriving stock (Eq, Show)
 
 {- | What these records give a campaign with these inputs, these executables and deadlines of its suites, these runs present, and this requested mutant.
-The campaign takes the record that 'keptRecords' keeps for a pair when it read the suite's executable and the suite's deadline in microseconds holds the record.
+The campaign takes the record that 'keptRecords' keeps for a pair when it read the suite's executable and the suite's deadline holds the record.
 The selection of mutants plays no part except that the requested mutant always runs.
 -}
-journalReuse :: CampaignInputs -> Map Text (Maybe Digest) -> Map Text Int -> Set RunId -> Maybe MutantId -> [JournalRecord] -> JournalReuse
+journalReuse :: CampaignInputs -> Map Text (Maybe Digest) -> Map Text Microseconds -> Set RunId -> Maybe MutantId -> [JournalRecord] -> JournalReuse
 journalReuse inputs executables deadlines present requested records =
     JournalReuse
         { journalReused = Map.fromList [((recordMutant record, recordSuite record), record) | record <- keptRecords inputs executables present records, reusable record]

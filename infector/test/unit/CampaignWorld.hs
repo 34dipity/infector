@@ -88,10 +88,12 @@ import Infector.Core.CampaignProgram (
         WriteFileDurably,
         WriteProgress
     ),
+    SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput),
     temporaryPath,
  )
 import Infector.Core.CaptureProtocol (RunId (RunId))
 import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture, WriteFailureMarker), decideCapture, failureMarkerContent)
+import Infector.Core.Duration (Microseconds (microsecondsCount), Nanoseconds (Nanoseconds, nanosecondsCount), inNanoseconds)
 import Infector.Core.InterfaceUsage (InterfaceUsage (InterfaceUsage), readInterfaceUsage)
 import Infector.Core.Interruption (InterruptingSignal, Waited (Answered, InterruptedBy))
 import Infector.Core.ProcessEnding (ProcessEnding)
@@ -370,20 +372,20 @@ answer world step = case step of
     ResolveGitCommit _ _ continue -> waitFor "ResolveGitCommit" continue (Left "the scenario supplied no Git revision")
     ReadChangedLines _ _ _ continue -> waitFor "ReadChangedLines" continue (Left "the scenario supplied no Git changes")
     MonotonicNanoseconds continue -> case worldClock world of
-        [] -> pure (continue (toInteger (length (worldLog world)) + worldElapsed world), world)
-        now : later -> pure (continue now, world{worldClock = later})
-    RunWithDeadline deadline run stdout stderr continue -> waitFor "RunWithDeadline" continue (timedRun world deadline run stdout stderr)
-    AwaitRun (first@(ScheduledRun deadline run stdout stderr continue) :| others) -> do
-        let traces = [runTraceDirectory suite | ScheduledRun _ suite _ _ _ <- first : others]
+        [] -> pure (continue (Nanoseconds (toInteger (length (worldLog world)) + worldElapsed world)), world)
+        now : later -> pure (continue (Nanoseconds now), world{worldClock = later})
+    RunWithDeadline deadline run outputs continue -> waitFor "RunWithDeadline" continue (timedRun world deadline run outputs)
+    AwaitRun (first@(ScheduledRun deadline run outputs continue) :| others) -> do
+        let traces = [runTraceDirectory suite | ScheduledRun _ suite _ _ <- first : others]
             observed = logged (AwaitedRuns traces) world
             start = toInteger (length (worldLog world)) + worldElapsed world
         if Set.size (Set.fromList traces) == length traces then Right () else Left "a concurrent request repeated a trace directory"
         let action :: String
             action = if Map.member "INFECTOR_ACTIVE" (runEnvironment run) then "AwaitRun" else "AwaitBaseline"
-        (ending, after) <- waitFor action id (timedRun observed deadline run stdout stderr)
-        pure (continue start (start + worldElapsed after - worldElapsed world) ending, after)
+        (ending, after) <- waitFor action id (timedRun observed deadline run outputs)
+        pure (continue (Nanoseconds start) (Nanoseconds (start + worldElapsed after - worldElapsed world)) ending, after)
     WriteProgress written next -> pure (next, logged (WroteProgress written) world)
-    RunSuite run standardOutput standardError continue -> waitFor "RunSuite" continue (runSuite world run standardOutput standardError)
+    RunSuite run outputs continue -> waitFor "RunSuite" continue (runSuite world run outputs)
   where
     {- The answer of a request that waits, given the name of its constructor and its own answer with the world after its work.
     The world's interruption replaces the answer from its request that waits on, and the work stays only when it happened before the signal.
@@ -400,21 +402,21 @@ answer world step = case step of
     counted later = later{worldWaits = worldWaits world + 1}
 
 -- | Limit a suite run to its deadline and its output cap, as the interpreter's poll does, and advance the model clock by the time it took.
-timedRun :: World -> Int -> SuiteRun -> FilePath -> FilePath -> Either String (Maybe DeadlineRunEnding, World)
-timedRun world deadline run stdout stderr = do
-    let limit = 1000 * toInteger deadline
+timedRun :: World -> Microseconds -> SuiteRun -> SuiteOutputPaths -> Either String (Maybe DeadlineRunEnding, World)
+timedRun world deadline run outputs = do
+    let limit = inNanoseconds deadline
         ofRun :: Map String Integer -> Integer
         ofRun values = maybe 0 (\active -> Map.findWithDefault 0 active values) (Map.lookup "INFECTOR_ACTIVE" (runEnvironment run))
-        took = ofRun (worldDurations world)
+        took = Nanoseconds (ofRun (worldDurations world))
         ending started = maybe (deadlineRunEnding started) RunEndedAs (polledEnding deadline took (ofRun (worldOutputBytes world)))
-    (started, later) <- runSuite world{worldDeadlines = deadline : worldDeadlines world} run stdout stderr
-    pure (fmap ending started, later{worldElapsed = worldElapsed later + min took limit})
+    (started, later) <- runSuite world{worldDeadlines = microsecondsCount deadline : worldDeadlines world} run outputs
+    pure (fmap ending started, later{worldElapsed = worldElapsed later + nanosecondsCount (min took limit)})
 
 {- | The ending of a run of a suite and the world after it, or nothing when the suite didn't start.
 The world checks the run's trace directory, its capture, and the rest of what the run assumes.
 -}
-runSuite :: World -> SuiteRun -> FilePath -> FilePath -> Either String (Maybe ProcessEnding, World)
-runSuite world run standardOutput standardError = do
+runSuite :: World -> SuiteRun -> SuiteOutputPaths -> Either String (Maybe ProcessEnding, World)
+runSuite world run SuiteOutputPaths{suiteStandardOutput = standardOutput, suiteStandardError = standardError} = do
     let environment = runEnvironment run
         view = RunView (runExecutable run) (runArguments run) (runWorkingDirectory run) (Map.toList environment) (runTraceDirectory run)
     trace <- maybe (Left "a suite run without INFECTOR_TRACE") Right (Map.lookup "INFECTOR_TRACE" environment)

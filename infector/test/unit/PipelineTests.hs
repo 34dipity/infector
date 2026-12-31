@@ -27,7 +27,7 @@ import Infector.Core.CaptureWrapper (unnamedFailureMarker)
 import Infector.Core.CommandLine (JournalUse (DiscardJournal, ReuseJournal), PluginLocation (PluginLocation), ReportRequest (JsonReport), UsageError (UnknownCommand), parseMinimumScore, usageText)
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, InfrastructureError, Interrupted, UndetectedMutants, UsageError), exitStatusCode)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate), Waited (Answered, InterruptedBy))
-import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), CompilerSettings (CompilerSettings), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, bundledPluginUnit, cabalRequest, campaignCompletedWith, candidateLibraries, captureEntries, changedRanges, compilerSettings, currentHashes, everyLine, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, renderPluginLibraryFailure, reportTargets, reportedCompiler, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit)
+import Infector.Core.Pipeline (CaptureEntries (CaptureEntries), CompilerSettings (CompilerSettings), InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), MalformedHunkHeader (MalformedHunkHeader), OperatingSystem (OperatingSystem), PluginLibraryFailure (NoSharedLibrary, UnreadableRegistration, UnreportedSettings), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), bundledPluginAbi, bundledPluginUnit, cabalRequest, campaignCompletedWith, candidateLibraries, captureEntries, changedRanges, compilerSettings, currentHashes, interpretedExit, markerLine, namedCommit, outcomeAfterProjectLock, outcomeExit, projectLockWaitLine, protocolPath, relayedError, relayedErrorLimit, renderPluginLibraryFailure, reportTargets, reportedCompiler, reportedFiles, saltOfAnswer, standardErrorBytes, unexpectedFailureExit, untrackedRanges)
 import Infector.Core.ProcessEnding (ProcessEnding (ExitedWith, KilledBy), endingOfCode)
 import Infector.Core.Result (MutantStatus (Ignored, Killed, NotReached, Pending, Survived, Timeout), summarize)
 import Infector.Core.Toolchain (Toolchain (Toolchain))
@@ -65,9 +65,8 @@ pipelineTests =
                         concat [["@@ -1 +" <> number <> " @@", "@@ -1 +1," <> number <> " @@", "@@ -" <> number <> " +1 @@", "@@ -1," <> number <> " +1 @@"] | number <- unreadable]
                             <> ["@@ -1 +9223372036854775807,2 @@", "@@ 1 +1 @@", "@@ -1 1 @@", "@@ +1 @@", "@@ -1 +1", "@@ -1 +1 @@text", "@@ "]
                 [changedRanges ("@@ -1 +1 @@\n" <> header <> "\n") | header <- malformed] @?= [Left (MalformedHunkHeader header) | header <- malformed]
-            , testCase "takes a line and a count up to the largest Int, and every line of a file without a patch" $ do
+            , testCase "takes a line and a count up to the largest Int" $
                 map changedRanges ["@@ -1 +9223372036854775807 @@", "@@ -1 +1,9223372036854775807 @@"] @?= [Right [(maxBound, maxBound)], Right [(1, maxBound)]]
-                everyLine @?= [(1, maxBound)]
             , testProperty "gives the ranges of the headers that the property wrote between lines of content" $ property $ do
                 hunks <- forAll (Gen.list (Range.linear 0 8) ((,,) <$> writtenRange <*> writtenRange <*> Gen.list (Range.linear 0 4) contentLine))
                 heading <- forAll (Gen.element ["", " module Layout where", " @@ -3 +3 @@"])
@@ -79,6 +78,8 @@ pipelineTests =
                 changedRanges (unlines ("--- a/src/Layout.hs" : "+++ b/src/Layout.hs" : concat [header before after : content | (before, after, content) <- hunks]))
                     === Right [(start, start + fromMaybe 1 count - 1) | (_, (start, count), _) <- hunks, count /= Just 0]
             ]
+        , testCase "takes every line of a file that git ls-files names as untracked, and leaves a file with an empty answer to its patch" $
+            map untrackedRanges ["src/Layout.hs\0", ""] @?= [Just [(1, maxBound)], Nothing]
         , testCase "names the commit on the one line that git rev-parse prints, and no commit for none or two lines" $
             [(\(GitCommit commit) -> commit) <$> namedCommit output | output <- ["0123456789abcdef0123456789abcdef01234567\n", "", "0123456789abcdef\nfedcba9876543210\n"]]
                 @?= [Just "0123456789abcdef0123456789abcdef01234567", Nothing, Nothing]

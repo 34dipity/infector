@@ -13,10 +13,12 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Data.Typeable (typeOf)
 import Hedgehog (Gen, PropertyT, cover, evalEither, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.CaptureProtocol (RunId (RunId))
+import Infector.Core.Duration (Microseconds (Microseconds))
 import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation, runEnding), Witness (Unwitnessed, Witnessed))
 import Infector.Core.Workspace (
     BaselineOutputPaths (BaselineOutputPaths),
@@ -110,6 +112,9 @@ workspaceTests =
             , testCase "names the inputs in which the newest record differs, and with equal inputs each suite whose newest record has another executable" changes
             , testCase "keeps the requested mutant's records and reuses none of them" requestedMutant
             , testCase "reuses a record of a run that ended while its time is within the deadline, and of one that timed out while its deadline is at least as long" deadlineBoundary
+            , testCase "takes a run's elapsed time in nanoseconds, and a deadline and the time of a record in microseconds" $
+                (show (typeOf recordedMicroseconds), show (typeOf holdsUnder), show (typeOf recordMicroseconds))
+                    @?= ("Microseconds -> Nanoseconds -> RunEnding -> Microseconds", "Microseconds -> JournalRecord -> Bool", "JournalRecord -> Microseconds")
             , testCase "records a run's time rounded up to whole microseconds, and the deadline of a run that timed out" recordedTimes
             , testCase "keeps a record of a suite whose executable the campaign couldn't read, and takes none" unreadableExecutable
             , testProperty "reuses the same records of distinct pairs in any order of the journal" (property anyOrder)
@@ -195,7 +200,7 @@ genRecord = do
         <*> (RunId <$> genDigest)
         <*> Gen.int (Range.linear 1 40)
         <*> (RunObservation <$> Gen.enumBounded <*> Gen.enumBounded)
-        <*> Gen.int (Range.linear 0 maxBound)
+        <*> (Microseconds <$> Gen.int (Range.linear 0 maxBound))
 
 roundTrip :: PropertyT IO ()
 roundTrip = do
@@ -327,7 +332,7 @@ A run that ended holds while its time is within the deadline, and a run that tim
 deadlineBoundary :: Assertion
 deadlineBoundary = do
     record <- sampleRecord
-    let deadline :: Int
+    let deadline :: Microseconds
         deadline = 2000000
         endings = [Passed, Failed, ExceededOutputLimit, TimedOut]
         records = [record{recordObservation = RunObservation ending Witnessed, recordMicroseconds = deadline + offset} | ending <- endings, offset <- [-1, 0, 1]]
@@ -355,7 +360,7 @@ unreadableExecutable = do
     record <- sampleRecord
     present <- presentRuns
     let suite = recordSuite record
-        deadlines :: Map.Map Text Int
+        deadlines :: Map.Map Text Microseconds
         deadlines = Map.singleton suite 2000000
     [ (keptRecords (recordInputs record) executables present [record], journalReuse (recordInputs record) executables deadlines present Nothing [record])
       | executables <- [Map.singleton suite Nothing, Map.empty]
@@ -370,7 +375,7 @@ anyOrder :: PropertyT IO ()
 anyOrder = do
     inputs <- forAll genInputs
     records <- forAll (Gen.list (Range.linear 0 6) genRecord)
-    deadline <- forAll (Gen.int (Range.linear 0 maxBound))
+    deadline <- forAll (Microseconds <$> Gen.int (Range.linear 0 maxBound))
     let byPair = Map.fromList [((recordMutant record, recordSuite record), record{recordInputs = inputs}) | record <- records]
         matching = Map.elems byPair
         executables = Map.fromList [(recordSuite record, Just (recordExecutable record)) | record <- matching]

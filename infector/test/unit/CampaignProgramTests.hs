@@ -6,6 +6,7 @@ module CampaignProgramTests (campaignProgramTests) where
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Typeable (typeOf)
 import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (
     ScheduledRun (ScheduledRun),
@@ -22,6 +23,7 @@ import Infector.Core.CampaignProgram (
         InterfaceUsesManifest,
         MakeDirectories,
         MakeNewDirectory,
+        MonotonicNanoseconds,
         RandomBytes,
         ReadFileBytes,
         ReadInterfaceEvidence,
@@ -34,10 +36,12 @@ import Infector.Core.CampaignProgram (
         RemoveTemporary,
         RunCabal,
         RunSuite,
+        RunWithDeadline,
         WriteFileAtomically,
         WriteFileDurably,
         WriteProgress
     ),
+    SuiteOutputPaths (SuiteOutputPaths, suiteStandardError, suiteStandardOutput),
     abortLine,
     temporaryPath,
  )
@@ -54,6 +58,9 @@ campaignProgramTests =
         [ testCase "names a fixed line for every request, with its path through inert text" $ do
             run <- either (assertFailure . show) (pure . RunId) (parseDigest "0123456789abcdef")
             [abortLine step | (step, _) <- requests run] @?= [line | (_, line) <- requests run]
+        , testCase "gives each time of a request in the unit of its type" $
+            (show (typeOf (MonotonicNanoseconds @())), show (typeOf (RunWithDeadline @())), show (typeOf (ScheduledRun @())))
+                @?= ("(Nanoseconds -> ()) -> Step ()", "Microseconds -> SuiteRun -> SuiteOutputPaths -> (Waited (Maybe DeadlineRunEnding) -> ()) -> Step ()", "Microseconds -> SuiteRun -> SuiteOutputPaths -> (Nanoseconds -> Nanoseconds -> Waited (Maybe DeadlineRunEnding) -> ()) -> ScheduledRun ()")
         , testCase "places the temporary file of a durable write beside the file, its name between a full stop and .tmp" $
             map temporaryPath ["/work/layout/dist-infector/infector/journal.jsonl", "journal.jsonl", "/journal.jsonl"]
                 @?= ["/work/layout/dist-infector/infector/.journal.jsonl.tmp", ".journal.jsonl.tmp", "/.journal.jsonl.tmp"]
@@ -87,8 +94,16 @@ campaignProgramTests =
         , (RegularFilesBelow "/work/layout/dist-infector/build" (const ()), "infector: can't walk /work/layout/dist-infector/build")
         , (RegularFilesInSubtrees "/work/build" mempty (const ()), "infector: can't walk /work/build")
         , (RefreshCabalRegistration "/work/dist" "ghc" (UnitId "example") "/work/dist/build/example" (), "infector: can't refresh the Cabal registration for /work/dist/build/example")
-        , (RunSuite (SuiteRun "/work/layout/layout-test" [] "/work/layout" Map.empty "/work/run/baseline/1") "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr" (const ()), "infector: can't run the suite /work/layout/layout-test")
-        , (AwaitRun (ScheduledRun 5000000 (SuiteRun "/work/suite" [] "/work" Map.empty "/work/trace") "/work/out" "/work/err" (\_ _ _ -> ()) :| []), "infector: can't run suites concurrently")
-        , (RunSuite (SuiteRun "/work/a\nb" [] "/work/layout" Map.empty "/work/run/baseline/1") "/work/run/baseline/1.stdout" "/work/run/baseline/1.stderr" (const ()), "infector: can't run the suite /work/a<U+000A>b")
+        , (RunSuite (suiteAt "/work/layout/layout-test") outputs (const ()), "infector: can't run the suite /work/layout/layout-test")
+        , (MonotonicNanoseconds (const ()), "infector: can't read the monotonic clock")
+        , (RunWithDeadline 5000000 (suiteAt "/work/layout/layout-test") outputs (const ()), "infector: can't run the suite /work/layout/layout-test")
+        , (AwaitRun (ScheduledRun 5000000 (suiteAt "/work/suite") outputs (\_ _ _ -> ()) :| []), "infector: can't run suites concurrently")
+        , (RunSuite (suiteAt "/work/a\nb") outputs (const ()), "infector: can't run the suite /work/a<U+000A>b")
         , (WriteProgress ["infector: checking the build's mutants"] (), "infector: can't write to standard error")
         ]
+
+    suiteAt :: FilePath -> SuiteRun
+    suiteAt executable = SuiteRun executable [] "/work/layout" Map.empty "/work/run/baseline/1"
+
+    outputs :: SuiteOutputPaths
+    outputs = SuiteOutputPaths{suiteStandardOutput = "/work/run/baseline/1.stdout", suiteStandardError = "/work/run/baseline/1.stderr"}

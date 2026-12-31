@@ -9,11 +9,13 @@ import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
+import Data.Typeable (typeOf)
 import Hedgehog (Gen, PropertyT, cover, evalEither, forAll, property, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Infector.Core.CampaignFailure (CampaignFailure (ForeignTracedName))
 import Infector.Core.CommandLine (DeadlinePolicy, deadlineFactor, deadlineFloor, defaultDeadlinePolicy, parseTimeoutFactor, parseTimeoutFloor)
+import Infector.Core.Duration (Microseconds)
 import Infector.Core.EnvironmentChange (VariableChange (SetTo))
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Quit, Terminate))
 import Infector.Core.Result (RunEnding (ExceededOutputLimit, Failed, Passed, TimedOut), RunObservation (RunObservation), Witness (Unwitnessed, Witnessed))
@@ -82,7 +84,7 @@ suiteRunTests =
         , testCase "bounds a mutant by the larger of a policy's floor and its factor times the slower baseline, rounded up and capped" $ do
             let policy :: String -> String -> Maybe DeadlinePolicy
                 policy factor floorSeconds = parseTimeoutFactor factor defaultDeadlinePolicy >>= parseTimeoutFloor floorSeconds
-                deadlines :: Maybe DeadlinePolicy -> Maybe [Int]
+                deadlines :: Maybe DeadlinePolicy -> Maybe [Microseconds]
                 deadlines = fmap (\chosen -> map (deadlineUnder chosen) [0, 1666666666, 1666666667, 2000000000, 10 ^ (30 :: Int)])
             deadlines (Just defaultDeadlinePolicy) @?= Just [5000000, 5000000, 5000001, 6000000, maxBound]
             deadlines (policy "1" "0") @?= Just [0, 1666667, 1666667, 2000000, maxBound]
@@ -90,6 +92,9 @@ suiteRunTests =
             deadlines (policy "99999999999999999999" "0") @?= Just [0, maxBound, maxBound, maxBound, maxBound]
             deadlines (policy "1" "9223372036854.775806") @?= Just [maxBound - 1, maxBound - 1, maxBound - 1, maxBound - 1, maxBound]
             deadlines (policy "1" "99999999999999999999") @?= Just (replicate 5 maxBound)
+        , testCase "keeps a deadline and a time on the clock in the types of their units" $
+            (show (typeOf deadlineUnder), show (typeOf polledEnding))
+                @?= ("DeadlinePolicy -> Nanoseconds -> Microseconds", "Microseconds -> Nanoseconds -> Integer -> Maybe RunEnding")
         , testCase "reads the default's factor and floor from the values 3 and 5 in each spelling" $ do
             let bounds :: DeadlinePolicy -> (Rational, Integer)
                 bounds chosen = (deadlineFactor chosen, deadlineFloor chosen)
