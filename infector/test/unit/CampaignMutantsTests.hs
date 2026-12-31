@@ -46,7 +46,7 @@ import Infector.Protocol.Manifest (
 import Infector.Protocol.MutantIdentity (MutantId, SourcePath, SourceSpan, parseOperatorId, parseSourcePath, sourceSpan)
 import Infector.Protocol.Path (parseAbsolutePath)
 import Infector.Protocol.Session (Session, SessionDigest, encodeSession, session, sessionDigest)
-import Test.Tasty (TestTree, testGroup)
+import Test.Tasty (TestTree, localOption, mkTimeout, testGroup)
 import Test.Tasty.HUnit (Assertion, assertFailure, testCase, (@?=))
 import Test.Tasty.Hedgehog (testProperty)
 
@@ -54,7 +54,7 @@ campaignMutantsTests :: TestTree
 campaignMutantsTests =
     testGroup
         "campaign mutants"
-        [ testCase "checks both complete occurrence inventories in every unit before grouping" $ do
+        [ localOption (mkTimeout 2000000) . testCase "checks both complete occurrence inventories in every unit before grouping" $ do
             fixture <- campaign
             let file = fixtureLayout fixture
                 records = [fixtureFirst fixture, fixtureSecond fixture]
@@ -69,6 +69,9 @@ campaignMutantsTests =
             check [witness (ls <> ls) rs] (Map.keysSet keys) @?= Right Set.empty
             check [witness ls (drop 1 rs)] (Map.keysSet keys) @?= Right Set.empty
             check [witness ls rs] (Set.singleton right) @?= Right Set.empty
+            let self = PeerProof left ls ls "%?!>0[4]uu" "%?l0[4]uu"
+                single = campaignInventory (fixtureSession fixture) (fixtureHashes fixture) [("a", Just (installed [self])), ("other", Just (otherManifest fixture))]
+            (\inventory -> certifiedPairs inventory (digestOf "plugin build") (Map.keysSet keys)) <$> single @?= Right Set.empty
         , testCase "requires matching proofs in every unit with the switch" $ do
             fixture <- campaign
             let firstRecord = fixtureFirst fixture

@@ -7,7 +7,7 @@ module CampaignScenarioTests (campaignScenarioTests) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink, Unreadable),
-    Event (Appended, DrewRandom, InterruptedWait, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, RemovedRuns, RemovedTemporary, ResolvedPath, Wrote, WroteDurably, WroteProgress),
+    Event (Appended, DrewRandom, InterruptedWait, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, RefreshedLibrary, RemovedRuns, RemovedTemporary, ResolvedPath, Wrote, WroteDurably, WroteProgress),
     Interruption (Interruption),
     RunView (viewEnvironment, viewExecutable),
     SuiteAct (SuiteAct),
@@ -34,6 +34,7 @@ import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word8)
+import Infector.BundledPlugin (bundledPluginBuild)
 import Infector.Core.BuildPlan (UnitId (UnitId), decodeBuildPlan)
 import Infector.Core.CabalInvocation (CabalTestRequest (CabalTestRequest), cabalTestArguments, cabalTestCommands)
 import Infector.Core.Campaign (packageShape)
@@ -75,6 +76,7 @@ import Infector.Core.CaptureWrapper (CaptureDecision (WriteCapture), captureName
 import Infector.Core.CommandLine (JournalUse (ReuseJournal), UsageError (ConflictingReportDestination, EmptyValue, InvalidJobs, InvalidMinimumScore, MissingOption, MissingValue, NoCommand, RepeatedOption, ReportWithoutPath, UnexpectedArgument, UnitIdNotUnicode, UnknownCommand, UnknownOption, UnknownReportFormat))
 import Infector.Core.EnvironmentChange (ResolutionFailure (StaleCapture))
 import Infector.Core.ExitStatus (ExitStatus (BuildFailed, GatePassed, InconclusiveResults, Interrupted, UndetectedMutants), exitStatusCode)
+import Infector.Core.InterfaceUsage (InterfaceUsage, readInterfaceUsage)
 import Infector.Core.Interruption (InterruptingSignal (Hangup, Interrupt, Terminate), Waited (Answered), signalName)
 import Infector.Core.ManifestFile (decodeManifest)
 import Infector.Core.Pipeline (InterruptionPoint (BeforeMutantRuns, DuringMutantRuns), RunOutcome (CampaignCompleted, CampaignInterrupted, CampaignStopped, UsageFailed), outcomeExit)
@@ -96,6 +98,7 @@ import Infector.Core.Workspace (
     runDirectory,
     runsDirectory,
  )
+import Infector.Protocol.BooleanProof (RuleScope (RuleScope), encodeRuleScope)
 import Infector.Protocol.Digest (digestOf, renderDigest)
 import Infector.Protocol.Manifest (IgnoreDirective (IgnoreDirective), Instrumentation (Instrumentation), Manifest (manifestOutcome, manifestPlugin, manifestSession, manifestUnit), ModuleOutcome (Instrumented, InternalError), PluginIdentity (PluginIdentity), encodeManifest, withIgnoreDirectives)
 import Infector.Protocol.MutantIdentity (MutantId, parseSourcePath, renderMutantId, sourceSpan)
@@ -107,7 +110,7 @@ import Infector.Protocol.Session (
     sessionDigest,
  )
 import LayoutProject (
-    Fixture (fixtureIds, fixtureLayout, fixtureOther, fixtureRecords, fixtureRun, fixtureSession),
+    Fixture (fixtureDigest, fixtureIds, fixtureLayout, fixtureOther, fixtureRecords, fixtureRun, fixtureSession),
     actsOf,
     arguments,
     completedReport,
@@ -118,11 +121,13 @@ import LayoutProject (
     expectedReportWithRuns,
     fixture,
     groupedWorld,
+    internalLibraryPlan,
     interruptedGroupedReport,
     interruptedReport,
     layoutSource,
     layoutWorld,
     manifestOf,
+    mixedLibraryPlan,
     otherSource,
     planWith,
     projectWorld,
@@ -237,6 +242,7 @@ campaignScenarioTests =
         , testGroup
             "progress"
             [ testCase "writes the phase lines before the baselines, each suite's line and the count after them, and each measured mutant's line after its run" measuredProgress
+            , testCase "reports only the time since each parallel run started" parallelProgress
             , testCase "writes a mutant's line after its last run in two suites and before the next mutant's first run" twoSuiteProgress
             , testCase "writes only the line after cabal for a campaign that starts no suite" progressWithoutSuites
             , testCase "writes the phase lines before a baseline that fails" progressBeforeFailedBaseline
@@ -248,8 +254,18 @@ campaignScenarioTests =
             [ testCase "skips the runs of an ignored mutant serially, in parallel, and after an interruption, with its joined reasons and the stale directive" ignoredCampaign
             , testCase "runs no suite when directives ignore every selected mutant, and gives a requested ignored mutant's reasons" onlyIgnored
             , testCase "measures a mutant whose units disagree on its directive and reports both directives as stale" disagreeingUnits
+            , testCase "requires exactly 32 lowercase hexadecimal digits in source and dependency fingerprints" $ do
+                let response :: String -> String -> Maybe InterfaceUsage
+                    response source dependency = readInterfaceUsage (show (Just source, [("Layout.hs" :: FilePath, dependency)]))
+                    short = replicate 31 'a'
+                    valid = 'a' : short
+                isJust (response valid valid) @?= True
+                for_ [short, '0' : valid, 'A' : short, 'g' : short] $ \invalid -> do
+                    response invalid valid @?= Nothing
+                    response valid invalid @?= Nothing
             , testCase "measures a directive's mutant beside an interface without a manifest's evidence" unattestedDirective
             , testCase "groups no duplicate with an ignored representative" groupedIgnored
+            , testCase "groups peers only when every interface disables rewriting or every import is local" groupingWithRules
             ]
         , testGroup
             "failures"
@@ -285,7 +301,9 @@ campaignScenarioTests =
             , testCase "ends a baseline and a mutant's run that didn't start with the status 5, naming the suite and its executable" suitesThatDidNotStart
             , testCase "takes a missing working directory and an output file that can't be created as a suite that didn't start" failuresBeforeTheProcess
             , testCase "ends a campaign whose .gitignore or session file can't be written with the status 5 before cabal starts" unwritableWorkspace
-            , testCase "runs cabal twice after the dry run for a package with an internal library, both times with the same wrapper flag, and completes the campaign" internalLibraryRuns
+            , testCase "runs cabal twice after the dry run for a package with an internal library, both times with the same wrapper flag, and completes the campaign" (internalLibraryRuns [])
+            , testCase "consults the plan when a library under test shares its package with an executable" mixedPackagePlan
+            , testCase "builds before capture when only one of two packages has an internal library" (internalLibraryRuns ["support"])
             ]
         ]
 
@@ -402,6 +420,35 @@ unattestedDirective = do
     (_, otherFile) <- campaign (withInterface (unattested otherSource)) arguments
     reportOf otherFile @?= reportOf original
     assertBool "an unknown source or a copy of Layout prevents the exclusion" (reportOf otherFile /= reportOf after)
+
+-- | An unrelated interface can exclude a rule proof even when its source has no mutants.
+groupingWithRules :: Assertion
+groupingWithRules = do
+    values <- either assertFailure pure fixture
+    (first, second, third) <- case sort (fixtureIds values) of
+        [a, b, c, _] -> pure (a, b, c)
+        _ -> assertFailure "expected four mutants"
+    let active = [first, second, third]
+        acts = (Nothing, SuiteAct (map digits active) (Just (ExitedWith 0))) : [(Just (digits mutant), SuiteAct [digits mutant] (Just (ExitedWith 1))) | mutant <- active]
+        world = groupedWorld values (projectWorld values [("layout-test", suiteExecutable, acts)])
+        attach file source rules =
+            let path = "build/layout-0/build/" <> file
+                witness = path <> ".infector-rules"
+                scope = encodeRuleScope bundledPluginBuild (fixtureDigest values) rules
+                interface = interfaceResponse (Just source) [(root </> "dist-infector" </> witness, scope)]
+             in withOutput path (Just (RegularFile interface)) . withOutput witness (Just (RegularFile scope))
+        check left right expected = do
+            let project = attach "Layout.hi" layoutSource left (attach "Other.hi" otherSource right world)
+            (_, after) <- campaign project (arguments <> ["--group-duplicates"])
+            mutantRuns after @?= [(suiteId, digits mutant) | mutant <- expected]
+        disabled = RuleScope True Nothing
+        local = RuleScope False (Just ["layout-0-inplace"])
+        grouped = [first, third]
+    check disabled disabled grouped
+    check disabled (RuleScope False Nothing) active
+    check local (RuleScope False (Just [])) grouped
+    check local (RuleScope False Nothing) active
+    check local (RuleScope False (Just ["layout-0-inplace", "external"])) active
 
 -- | An ignored representative stands for no duplicate, so its peer runs itself.
 groupedIgnored :: Assertion
@@ -1651,6 +1698,16 @@ measuredProgress = do
                 | (position, (mutant, status, line), time) <- zip3 ["1", "2", "3"] measured ["0.3 s", "1.0 s", "15.1 s"]
                 ]
 
+-- | A run takes two seconds even when another run advanced the clock before it started.
+parallelProgress :: Assertion
+parallelProgress = do
+    values <- either assertFailure pure fixture
+    (killed, survived, _, notActivated) <- mutantIds values
+    let durations :: Map.Map String Integer
+        durations = Map.fromList [(digits mutant, 2000000000) | mutant <- [killed, survived, notActivated]]
+    (_, world) <- campaign (layoutWorld values){worldDurations = durations} (arguments <> ["--jobs=2"])
+    [Text.takeEnd 6 line | line <- progressLog world, "infector: [" `Text.isPrefixOf` line] @?= replicate 3 " 2.0 s"
+
 {- | The project of two suites, whose first suite's baselines take 1 and 1.5 seconds and whose second suite's take 2 and 1 seconds.
 The mutants' clock readings fall back to the length of the log, so each mutant's time rounds to zero.
 -}
@@ -2123,12 +2180,26 @@ unwritableWorkspace = do
     results <- traverse (\path -> campaign ((layoutWorld values){worldUnwritable = Set.singleton path}) arguments) paths
     [(outcome, ranCabal world) | (outcome, world) <- results] @?= [(stopped (UnwritableFile path), False) | path <- paths]
 
+-- | The executable outside the test build has no source in the session.
+mixedPackagePlan :: Assertion
+mixedPackagePlan = do
+    values <- either assertFailure pure fixture
+    let description = descriptionWith ["layout-test"] <> "executable print-layout\n  main-is: Print.hs\n  build-depends: base\n  default-language: Haskell2010\n"
+        world = withEntry (root </> "layout.cabal") (Just (RegularFile description)) (layoutWorld values)
+    (outcome, after) <- campaign world arguments
+    snd (outcomeExit outcome) @?= UndetectedMutants
+    [take 3 run | RanCabal run _ _ <- worldLog after, "--dry-run" `elem` run] @?= [["test", "all:tests", "--dry-run"]]
+    let mixed = withOutput "cache/plan.json" (Just (RegularFile mixedLibraryPlan)) world
+    (_, together) <- campaign mixed arguments
+    [identifier | RefreshedLibrary _ _ identifier _ <- worldLog together] @?= [UnitId "layout-0-inplace"]
+
 {- | A package whose one library is the internal library @helper@, which makes the campaign build the suites before it captures them.
 The wrapper flag belongs to each unit's configuration, so the build run carries the test run's flag, and cabal configures each unit once.
+The plan can also include a public library in a second package.
 The campaign completes with the report of the default project.
 -}
-internalLibraryRuns :: Assertion
-internalLibraryRuns = do
+internalLibraryRuns :: [Text] -> Assertion
+internalLibraryRuns dependencies = do
     values <- either assertFailure pure fixture
     let description =
             encodeUtf8 . Text.unlines $
@@ -2144,20 +2215,29 @@ internalLibraryRuns = do
                 , "  type: exitcode-stdio-1.0"
                 , "  main-is: Main.hs"
                 , "  hs-source-dirs: test"
-                , "  build-depends: base, helper"
+                , "  build-depends: " <> Text.intercalate ", " ("base" : "helper" : dependencies)
                 , "  default-language: Haskell2010"
                 ]
-        (beforeLibrary, fromLibrary) = ByteString.breakSubstring "\"lib\"" (planWith [("layout-test", suiteExecutable)])
-        plan = beforeLibrary <> "\"lib:helper\"" <> ByteString.drop 5 fromLibrary
+        support = root </> "support"
+        supportPackage :: ByteString.ByteString
+        supportPackage = "cabal-version: 3.0\nname: support\nversion: 0\nlibrary\n  exposed-modules: Support\n  default-language: Haskell2010\n"
+        base = case dependencies of
+            [] -> layoutWorld values
+            _ ->
+                withEntry support (Just Directory)
+                    . withEntry (support </> "support.cabal") (Just (RegularFile supportPackage))
+                    . withEntry (support </> "Support.hs") (Just (RegularFile "module Support where\n"))
+                    $ layoutWorld values
         world =
-            withOutput "cache/plan.json" (Just (RegularFile plan))
+            withOutput "cache/plan.json" (Just (RegularFile (internalLibraryPlan dependencies)))
                 . withEntry (root </> "layout.cabal") (Just (RegularFile description))
-                $ layoutWorld values
+                $ base
         wrapper :: String
         wrapper = "--test-wrapper=/work/bin/infector"
-    (outcome, after) <- campaign world arguments
+    (outcome, after) <- campaign world (arguments <> if null dependencies then [] else ["--mutate-package", "layout"])
     snd (outcomeExit outcome) @?= UndetectedMutants
     Map.lookup "/work/report.json" (worldEntries after) @?= Just (RegularFile (expectedReport values))
+    [identifier | RefreshedLibrary _ _ identifier _ <- reverse (worldLog after)] @?= map (UnitId . (<> "-0-inplace")) ("layout" : dependencies)
     [take 2 run <> filter ("--test-wrapper=" `isPrefixOf`) run | RanCabal run _ _ <- reverse (worldLog after)]
         @?= [["test", "all:tests"], ["build", "all:tests", wrapper], ["test", "all", wrapper]]
 
@@ -2375,19 +2455,21 @@ groupedInterrupted = do
         grouped = arguments <> ["--group-duplicates"]
         concurrent = grouped <> ["--jobs=3"]
         baselines result = length [() | RanSuite view _ _ <- worldLog result, Nothing <- [lookup "INFECTOR_ACTIVE" (viewEnvironment view)]]
+        announcements result = [(identifier, status) | WroteProgress written <- reverse (worldLog result), line <- written, "infector:" : position : status : _ : identifier : _ <- [Text.words line], "[" `Text.isPrefixOf` position]
     (_, whole) <- campaign world grouped
     mutantRuns whole @?= [(suiteId, digits first), (suiteId, digits third)]
     (_, parallel) <- campaign world concurrent
     (reportOf parallel, sort (mutantRuns parallel)) @?= (reportOf whole, mutantRuns whole)
     -- Only two of the three mutants can run at once.
     baselines parallel @?= 4
+    sort (map fst (announcements parallel)) @?= map renderMutantId [first, second, third]
     let dependent = withActs suiteExecutable ((Nothing, SuiteAct (map digits [first, second]) (Just (ExitedWith 0))) : drop 1 acts) world
     (_, waiting) <- campaign dependent concurrent
     (baselines waiting, mutantRuns waiting) @?= (2, [(suiteId, digits first)])
     (outcome, after) <- campaign (interruptedBefore Interrupt (waitsBeforeMutantRuns whole + 1) world) grouped
     let decided = Map.fromList [(first, Killed), (second, Duplicate), (third, Pending), (unreached, NotReached)]
         statuses = [Map.findWithDefault Pending mutant decided | mutant <- fixtureIds values]
-        streamed = [(identifier, status) | WroteProgress written <- reverse (worldLog after), line <- written, "infector:" : position : status : _ : identifier : _ <- [Text.words line], "[" `Text.isPrefixOf` position]
+        streamed = announcements after
     outcome @?= CampaignInterrupted Interrupt (DuringMutantRuns ReuseJournal (summarize statuses) 3)
     reportOf after @?= Just (RegularFile (interruptedGroupedReport values Interrupt (Map.singleton second first) statuses [[(suiteId, Killed) | mutant == first] | mutant <- fixtureIds values]))
     map fst streamed @?= map renderMutantId [first, second]

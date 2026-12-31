@@ -22,6 +22,8 @@ module LayoutProject (
     interruptedGroupedReport,
     reportWithAnnotations,
     groupedWorld,
+    internalLibraryPlan,
+    mixedLibraryPlan,
     planWith,
     actsOf,
     twoSuiteWorld,
@@ -274,7 +276,7 @@ groupedWorld values world = world{worldCabal = cabal{cabalOutputs = filter ((`no
     bundled manifest = manifest{manifestPlugin = PluginIdentity "0" bundledPluginBuild}
     records = map fst (fixtureRecords values)
     certified = case sort (fixtureIds values) of
-        left : right : _ -> withProofInputs (Instrumentation records [] []) (Map.singleton left [PeerProof right [1] [1] "%?!>0[4]uu" "%?l0[4]uu"])
+        left : right : _ -> withProofInputs (Instrumentation records [] []) (Map.singleton left [PeerProof right [1] [1] "%?!>01uu" "%?l01uu"])
         _ -> Instrumented (Instrumentation records [] [])
     grouped =
         [ (directory <> "Layout.hi", RegularFile (interfaceResponse Nothing [(witness, scope)]))
@@ -296,27 +298,44 @@ manifestOf values path moduleName source records =
 
 -- | The plan of the project: the library and the test suites of one local package, each suite with its executable.
 planWith :: [(Text, FilePath)] -> ByteString
-planWith suites =
+planWith = layoutPlan ["lib"] []
+
+-- | The suite depends on an internal library and the public library of each named package.
+internalLibraryPlan :: [Text] -> ByteString
+internalLibraryPlan packages = layoutPlan ["lib:helper"] packages [("layout-test", suiteExecutable)]
+
+-- | The plan lists a library and an executable in the same unit.
+mixedLibraryPlan :: ByteString
+mixedLibraryPlan = layoutPlan ["lib", "exe:print-layout"] [] [("layout-test", suiteExecutable)]
+
+layoutPlan :: [Text] -> [Text] -> [(Text, FilePath)] -> ByteString
+layoutPlan components dependencies suites =
     Lazy.toStrict . encode $
         object
             [ "compiler-id" .= ("ghc-9.14.1" :: Text)
             , "arch" .= ("aarch64" :: Text)
             , "os" .= ("osx" :: Text)
-            , "install-plan" .= (unit "layout-0-inplace" "lib" Nothing : [unit ("layout-0-inplace-" <> name) ("test:" <> name) (Just executable) | (name, executable) <- suites] :: [Value])
+            , "install-plan" .= (libraries <> tests)
             ]
   where
-    unit :: Text -> Text -> Maybe FilePath -> Value
-    unit identifier component binFile =
+    libraries = layout "layout-0-inplace" components Nothing : [unit name (root </> Text.unpack name) (name <> "-0-inplace") ["lib"] Nothing | name <- dependencies]
+    tests = [layout ("layout-0-inplace-" <> name) ["test:" <> name] (Just executable) | (name, executable) <- suites]
+    layout = unit "layout" (root <> "/.")
+    unit :: Text -> FilePath -> Text -> [Text] -> Maybe FilePath -> Value
+    unit package directory identifier names binFile =
         object $
             [ "id" .= identifier
-            , "pkg-name" .= ("layout" :: Text)
+            , "pkg-name" .= package
             , "type" .= ("configured" :: Text)
             , "style" .= ("local" :: Text)
-            , "pkg-src" .= object ["type" .= ("local" :: Text), "path" .= (root <> "/.")]
-            , "dist-dir" .= (root </> "dist-infector/build/layout-0")
-            , "component-name" .= component
+            , "pkg-src" .= object ["type" .= ("local" :: Text), "path" .= directory]
+            , "dist-dir" .= (root </> "dist-infector/build" </> (Text.unpack package <> "-0"))
             ]
-                <> maybe [] (\path -> ["depends" .= ["layout-0-inplace" :: Text], "bin-file" .= path]) binFile
+                <> ( case names of
+                        [name] -> ["component-name" .= name]
+                        _ -> ["components" .= Map.fromList [(name, object []) | name <- names]]
+                   )
+                <> maybe [] (\path -> ["depends" .= map (<> "-0-inplace") ("layout" : dependencies), "bin-file" .= path]) binFile
 
 {- | The report's bytes of a campaign with these suites by id and plan executable, each with cabal's three changes, and each mutant with its default status.
 The report names each executable as cabal spelled it when it started the suite.

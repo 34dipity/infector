@@ -9,7 +9,7 @@ module CampaignProperties (campaignProperties) where
 
 import CampaignWorld (
     Entry (Directory, RegularFile, SymbolicLink),
-    Event (Appended, AskedExecutable, AskedWorkingDirectory, AwaitedRuns, CheckedExisting, DrewRandom, InterruptedWait, ListedDirectories, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RemovedRuns, RemovedTemporary, ResolvedPath, Walked, Wrote, WroteDurably, WroteProgress),
+    Event (Appended, AskedExecutable, AskedWorkingDirectory, AwaitedRuns, CheckedExisting, DrewRandom, InterruptedWait, ListedDirectories, ListedEntries, ListedRegularFiles, MadeDirectories, MadeNewDirectory, RanCabal, RanSuite, ReadBytes, ReadEnvironment, RefreshedLibrary, RemovedRuns, RemovedTemporary, ResolvedPath, Walked, Wrote, WroteDurably, WroteProgress),
     Interruption (Interruption),
     RunView (viewArguments, viewDirectory, viewEnvironment, viewExecutable, viewTrace),
     SuiteAct (SuiteAct),
@@ -40,6 +40,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Hedgehog (Gen, PropertyT, annotate, assert, classify, cover, evalEither, evalMaybe, failure, forAll, forAllWith, property, withTests, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
+import Infector.Core.BuildPlan (UnitId (UnitId))
 import Infector.Core.CampaignProgram (Program (Finish, Perform), Step (AwaitRun), temporaryPath)
 import Infector.Core.CaptureProtocol (cabalEnvironment, runIdOf, saltFromBytes, snapshotOf)
 import Infector.Core.ExitStatus (ExitStatus (Interrupted))
@@ -226,6 +227,7 @@ noLeak = do
         RemovedTemporary path -> [path]
         Appended path _ _ -> [path]
         RanCabal cabalArguments _ directory -> directory : cabalArguments
+        RefreshedLibrary build compiler (UnitId identifier) directory -> [build, Text.unpack compiler, Text.unpack identifier, directory]
         ListedEntries directory -> [directory]
         ListedDirectories directory -> [directory]
         Walked directory -> [directory]

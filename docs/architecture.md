@@ -120,7 +120,8 @@ Cabal's two output streams get duplicates of infector's standard error, since a 
 Cabal and every suite start through one shared helper, which gives the child `/dev/null` as its standard input and no descriptor of infector apart from its three standard streams.
 Every child leads a process group of its own, and cabal a session of its own, as [Interruption](#interruption) describes.
 Five helper commands answer other requests: `cabal path`, each `git` command, the build of the bundled plugin, `ghc --info`, and `ghc-pkg describe`.
-The interpreter reads a helper's standard output through a pipe and decodes it as UTF-8 under any locale, where a byte that isn't UTF-8 becomes a lone surrogate.
+The interpreter reads a helper's standard output through a pipe.
+It decodes the output as UTF-8 in every locale and represents each invalid byte as a lone surrogate.
 A second pipe takes the helper's standard error, and the interpreter keeps the last bytes of it.
 After a failed helper's end, the interpreter reads what that pipe still holds until a read gives nothing.
 A process outside the helper's group can keep the pipe filled, so those reads also stop a second on the supervisor's clock after their start.
@@ -999,6 +1000,7 @@ The CLI never links the `ghc` library, so one executable serves every supported 
 The manifest and the session file carry format numbers, and the tests of the plugin and the CLI share the same golden files.
 Those golden files live in `infector/plugin/fixtures/contract/`.
 The private library `internal` of `infector` compiles `infector/plugin/protocol` alongside the campaign modules.
+It exposes `Infector.Protocol.BooleanKernel` to the unit suite so the tests can check the size limit on both inputs to a proof.
 The two packages share one implementation of the digest, mutation ID, session file, and source positions.
 The public library of `infector` [exposes the module `Infector` alone](adr/expose-one-module-as-the-campaign-library.md), which reexports the protocol types in campaign signatures.
 The CLI never depends on the package `infector-plugin`.
@@ -1828,7 +1830,7 @@ The first campaign's report takes each suite's executable, working directory, an
 While a campaign runs, standard error shows its progress before the terminal report, one line for each event.
 A campaign that names no plugin registration writes `infector: building the bundled plugin, or reusing its cached build`.
 That line comes before the provision of the bundled plugin, whose first build for a compiler takes the longest.
-Other output can precede it: the line of a wait for the project's lock, the output of cabal's dry run, and the line of a journal that can't be read.
+Earlier lines can report a wait for the project lock, the output of a Cabal dry run, or an error reading the journal.
 After cabal's test command, `infector: checking the build's mutants` starts the inspection of the build.
 A campaign with a mutant to measure names the number of suites before its two baseline passes.
 After them, it names each suite's longer baseline and its deadline, in ascending order of the suites' ids.
@@ -1951,7 +1953,8 @@ The CLI resolves every report destination before the plugin's provision and befo
 It resolves the destinations outside `dist-infector` first, so a run that such a destination ends makes nothing.
 It then makes `dist-infector` when a destination lies directly in that directory, and resolves those destinations.
 `--report json=dist-infector/report.json` thus works in a fresh checkout.
-The CLI tells the two kinds apart by the destination as spelled, and it resolves no `..` and no symbolic link for that.
+The CLI distinguishes the two cases by the spelling of the destination.
+It makes the distinction before resolving `..` or symbolic links.
 A destination that reaches or crosses `dist-infector` through `..`, a symbolic link, or another spelling of the working directory thus needs that directory to exist.
 That holds also beside a destination directly in `dist-infector`, since the other spelling resolves before the make.
 On macOS, an absolute destination below `/tmp` is such a spelling for a project there, since the working directory resolves to `/private/tmp`.
@@ -2088,6 +2091,13 @@ Changes to Cabal descriptions, project files, tools, or the policy package also 
 The package check uses the same component dependency and test suite rules as `repository-gates check`.
 The same changes then run `mise run test:gates`, the fast suite of the gates themselves.
 The [local verification decision](adr/run-full-verification-locally.md) describes when contributors run `mise run check:local`.
+The last task of `check:local`, `mise run test:core-mutations`, runs a self-mutation campaign outside the pull request checks.
+Cabal builds the runner in `dist-newstyle/core-campaign`.
+The runner instruments a separate copy of the `infector` package.
+The campaign runs only `infector:test:infector-test` and measures at most two mutants at once.
+The package includes the adapters, so a mutant that only an end-to-end test reaches still counts as `not-reached` in the native report.
+The [first complete run](https://github.com/34dipity/infector/issues/80#issuecomment-8222839814) killed 883 of the 1,202 mutants that counted toward the score.
+Rounding the measured 73.46% down to a whole percentage gives the 73% threshold.
 The workflow `full-verification` runs `mise run check`, `mise run e2e`, and the tasks of `mise run test:compilers` on a hosted Linux runner.
 It runs every week on `main` and on request for any ref, and no ruleset requires it.
 The record [run full verification weekly on hosted Linux](adr/run-full-verification-weekly-on-hosted-linux.md) explains the schedule.
@@ -2375,10 +2385,12 @@ Ten of those failures pin the check of the report destinations and the relayed s
 The project of the missing directory holds a `cabal.project`, so the run shows that the check comes before cabal's dry run.
 A Stryker destination in `dist-infector` beside a refused native one shows that such a run makes no directory.
 A destination spelled through `..` into `dist-infector` ends its run the same way beside one directly in that directory, also where both name one file.
-So does a destination that crosses `dist-infector` through `..` to a file outside that directory.
+The same check covers a path that crosses `dist-infector` through `..` to a file outside the directory.
 Both formats at one file directly in `dist-infector` end with the usage error and leave that directory empty.
 The failed build of the plugin writes more standard error than a pipe holds, and so does a Git stand-in that ends with 0.
-Further runs pin the line of the bundled plugin's build before the build starts, a diff with bytes beyond ASCII under `LANG=C`, and the silence of helpers that end with 0.
+Further tests check that the progress line appears before the bundled plugin build starts.
+They cover a diff with non-ASCII bytes under `LANG=C`.
+They also check that infector suppresses standard error from `cabal path`, Git, `ghc --info`, and `ghc-pkg` when each command exits with status 0.
 One run writes its report to `dist-infector/report.json` in a project without a workspace, and another completes with a Stryker report there as its one report.
 Tests send `SIGKILL` to infector alone during a Git query, a build, a baseline, and a mutant's run.
 A stand-in announces its start through a named pipe, so the test can send the signal without relying on a clock.

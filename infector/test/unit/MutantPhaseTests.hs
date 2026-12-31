@@ -79,6 +79,12 @@ mutantPhaseTests =
             "schedule"
             [ testCase "fills a freed slot with the next mutant at once" rollingRefill
             , testCase "takes a record instead of a run and starts no run after a kill" reuseAndKill
+            , testCase "waits only for an earlier representative in the schedule" $ do
+                first' <- mutantId 1
+                second <- mutantId 2
+                let runs representative = fst (scheduleOf 2 Set.empty Map.empty (Map.singleton second representative) (Map.singleton second (Set.singleton "pkg:test:a")))
+                runs first' @?= [startOf second "pkg:test:a" Shared]
+                runs second @?= [startOf second "pkg:test:a" Shared]
             , testCase "starts a duplicate's runs only after its representative's inconclusive decision, without stalling a later mutant" representativeWait
             , testCase "confirms a shared timeout alone before the mutant's next suite or journal record" timeoutConfirmation
             , testCase "starts a run of a suite that goes alone only without other runs in flight" aloneSuite

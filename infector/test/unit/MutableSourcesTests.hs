@@ -79,6 +79,7 @@ standaloneLibraryTests =
             , ("requires a plan when only a conditional branch adds the dependency", mainLibrary, [independent <> ["  if os(windows)", "    build-depends: sample"]], False)
             , ("requires a plan when the library is conditional", mainLibrary <> conditional, [linked], False)
             , ("requires a buildable main library", mainLibrary <> ["  buildable: False"], [linked], False)
+            , ("requires a declared main library even when a test depends on the package", [], [linked], False)
             , ("finds no main library in a package containing only a sublibrary", helper, [dependency "sample:helper"], False)
             , ("distinguishes a dependency on a sublibrary from the main library", mainLibrary <> helper, [dependency "sample:helper"], False)
             , ("recognizes an explicitly named main library", mainLibrary, [dependency "sample:sample"], True)

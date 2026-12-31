@@ -28,7 +28,17 @@ import Infector.Core.ManifestFile (
     MemberStep (ArrayElement, MemberKey),
     decodeManifest,
  )
-import Infector.Protocol.BooleanProof (ProofInput (LocatedProof, ProofInput), certifies)
+import Infector.Protocol.BooleanKernel qualified as Kernel
+import Infector.Protocol.BooleanProof (
+    ProofInput (LocatedProof, PeerProof, ProofInput),
+    RuleScope (RuleScope),
+    certifies,
+    certifiesPair,
+    encodeRuleScope,
+    provesPair,
+    provesRegion,
+    readRuleScope,
+ )
 import Infector.Protocol.Digest (digestOf, parseDigest)
 import Infector.Protocol.Manifest (
     IgnoreDirective (IgnoreDirective),
@@ -53,7 +63,7 @@ manifestFileTests :: TestTree
 manifestFileTests =
     testGroup
         "manifest file"
-        [ acceptedTests
+        [ localOption (mkTimeout 2000000) acceptedTests
         , malformedTests
         , schemaTests
         , memberTests
@@ -108,6 +118,20 @@ acceptedTests =
                     let identified = manifest{manifestOutcome = withProofInputs records (Map.singleton identifier [LocatedProof [1] "&00" "|00"])}
                     assertBool "selects schema 3" (ByteString.isInfixOf "\"schema\": 3" (encodeManifest identified))
                     decodeManifest (encodeManifest identified) @?= Right identified
+                    other <- valid (parseMutantId "4645e397e84d55e6")
+                    let simple = LocatedProof [1] "&00" "|00"
+                        path = LocatedProof [2] "%?tuv" "%?!fuv"
+                        plain = ProofInput 1 "&00" "|00"
+                        positions = manifest{manifestOutcome = withProofInputs records (Map.fromList [(identifier, [plain]), (other, [plain, simple])])}
+                        mixed = manifest{manifestOutcome = withProofInputs records (Map.fromList [(identifier, [simple]), (other, [simple, path])])}
+                    assertBool "selects schema 3 for one located proof among occurrence counts" (ByteString.isInfixOf "\"schema\": 3" (encodeManifest positions))
+                    decodeManifest (encodeManifest positions) @?= Right positions
+                    assertBool "selects schema 4 for one guarded path among simple proofs" (ByteString.isInfixOf "\"schema\": 4" (encodeManifest mixed))
+                    decodeManifest (encodeManifest mixed) @?= Right mixed
+                    let peer = PeerProof other [1] [1] "%u" "%u"
+                        paired = manifest{manifestOutcome = withProofInputs records (Map.singleton identifier [peer])}
+                    assertBool "selects schema 4 for a peer alone" (ByteString.isInfixOf "\"schema\": 4" (encodeManifest paired))
+                    decodeManifest (encodeManifest paired) @?= Right paired
         , testCase "sorts ignore directives by source location and preserves stale directives with or without proof inputs" $ do
             golden <- goldenBytes
             manifest <- either (fail . show) pure (decodeManifest golden)
@@ -144,13 +168,51 @@ acceptedTests =
             certifies 2 [at [1, 3]] @?= False
             certifies 2 [at [1], at []] @?= False
             certifies 0 [] @?= False
+        , testCase "rejects a rule scope from another build or session" $ do
+            let build = digestOf "compiler plugin"
+                session = sessionDigest "original session"
+                bytes = encodeRuleScope build session (RuleScope False (Just ["package"]))
+                observed plugin run = do
+                    RuleScope disabled imports <- readRuleScope plugin run bytes
+                    pure (disabled, imports)
+            observed build session @?= Just (False, Just ["package"])
+            observed (digestOf "different plugin") session @?= Nothing
+            observed build (sessionDigest "different session") @?= Nothing
         , testCase "requires bounded complete evidence for all simultaneous edits" $ do
             certifies 1 [ProofInput 1 "&00" "|00"] @?= True
             certifies 1 [ProofInput 1 "&f&0f" "|f&0f"] @?= False
             certifies 2 [ProofInput 1 "&00" "|00"] @?= False
             certifies 2 [ProofInput 2 "&ff" "&tt"] @?= False
+            certifies 2 [LocatedProof [1] "t" "t", LocatedProof [2] "t" "f"] @?= False
             certifies 1 [ProofInput 1 "8" "8"] @?= False
             certifies 1 [ProofInput 1 "0t" "0"] @?= False
+            certifies 1 [ProofInput 1 "0" "|0t"] @?= False
+            certifies 1 [ProofInput 1 "&0f" "f"] @?= False
+            certifies 1 [ProofInput 1 "f" "&0f"] @?= False
+        , testCase "requires a positive position in each region and two matching guarded paths for a pair" $ do
+            peer <- valid (parseMutantId "b7a283aa95a37618")
+            let pair = PeerProof peer [1] [1]
+            provesRegion (LocatedProof [1, 0] "t" "t") @?= False
+            provesPair (pair "%?tuu" "%?fuu") @?= False
+            provesPair (pair "t" "t") @?= False
+            provesPair (PeerProof peer [] [1] "%u" "%u") @?= False
+            provesPair (PeerProof peer [1] [] "%u" "%u") @?= False
+            provesPair (pair "%?tuv" "%?!fuv") @?= True
+            let first = pair "%u" "%u"
+                second = PeerProof peer [2] [2] "%?tuv"
+            certifiesPair peer 2 2 [first, second "%?!fuv"] @?= True
+            certifiesPair peer 2 2 [first, second "%?fuv"] @?= False
+            certifies 1 [LocatedProof [1] "&00" "|00", first] @?= True
+            certifies 1 [first] @?= False
+        , testCase "distinguishes every slot and small signed constant in an affine term" $ do
+            let slots = map Text.singleton ['0' .. '7']
+                demand :: Text.Text -> Text.Text
+                demand slot = "&" <> slot <> "f"
+                agrees l r = certifies 1 [ProofInput 1 (demand l) (demand r)]
+                terms = slots <> ["[" <> Text.pack (show n) <> "]" | n <- [-9 .. 9 :: Int]]
+            [(l, r) | l <- slots, r <- slots, agrees l r] @?= [(slot, slot) | slot <- slots]
+            [(l, r) | l <- terms, r <- terms, provesRegion (LocatedProof [1] ("~" <> l) ("~" <> r))] @?= [(t, t) | t <- terms]
+            provesRegion (LocatedProof [1] "~[ 0]" "~[0]") @?= False
         , testCase "checks guarded paths with ordered demands and affine comparisons" $ do
             let agrees left right = certifies 1 [LocatedProof [1] left right]
             agrees "%?=01u?<01uu" "%?=01u?l01uu" @?= True
@@ -167,12 +229,24 @@ acceptedTests =
             agrees "%Cc01P<01uu" "%Cc01Pl01uu" @?= True
             agrees "%Cc01uP<01u" "%Cc01uPl01u" @?= False
             agrees "%?=01uv" "%?=01uu" @?= False
+            agrees "%?>01u?<01uv" "%?>01uCc01uvu" @?= True
+            agrees "%?>01u?<01uv" "%?>01uCc01uuv" @?= False
             agrees "~++01[0]" "~+-0[0]1" @?= True
             agrees "~+0-11" "~-0-11" @?= True
             agrees "~+01" "~+10" @?= False
+            agrees "~[1]" "~[2]" @?= False
+            agrees "~[-1]" "~[-2]" @?= False
+            agrees "~0" "~+00" @?= False
             agrees "~+08" "~+08" @?= False
             let nested = "%?" <> Text.replicate 64 "!" <> "tuu"
             agrees nested nested @?= False
+        , testCase "accepts Boolean terms and guarded paths up to and including 64 tokens" $ do
+            let accepted term = certifies 1 [LocatedProof [1] term term]
+                negated n = Text.replicate n "!" <> "t"
+            accepted (negated 63) @?= True
+            accepted (negated 64) @?= False
+            accepted ("%?" <> negated 60 <> "uu") @?= True
+            accepted ("%?" <> negated 61 <> "uu") @?= False
         , localOption (mkTimeout 5000000) . testCase "restricts comparison outcomes along reachable paths behind fourteen short-circuit tests" $ do
             let prefix = "%?" <> foldMap (\n -> "|=0[" <> Text.pack (show n) <> "]") [1 .. 14 :: Int]
                 path predicate = prefix <> predicate <> "uu"
@@ -189,10 +263,30 @@ acceptedTests =
                 agrees order = certifies 1 [LocatedProof [1] left (right order)]
             agrees inputs @?= True
             agrees (reverse inputs) @?= False
+        , testCase "checks the sixty-four node bound on both sides before comparing decisions" $ do
+            let yes = Kernel.Literal True
+                no = Kernel.Literal False
+                padded count = foldr ($) yes (replicate count Kernel.Negate)
+                test = padded 62
+                rejects term = do
+                    Kernel.equivalent term yes @?= False
+                    Kernel.equivalent yes term @?= False
+                small = Kernel.Opaque 1
+                choice condition = Kernel.Decide condition small (Kernel.Opaque 2)
+            Kernel.equivalent (padded 63) no @?= True
+            Kernel.equivalent test yes @?= True
+            rejects (Kernel.Conjoin test yes)
+            rejects (Kernel.Disjoin test no)
+            rejects (Kernel.Branch test yes no)
+            Kernel.equivalent_branches (choice (padded 60)) small @?= True
+            Kernel.equivalent_branches (choice test) small @?= False
+            Kernel.equivalent_branches small (choice test) @?= False
         , testCase "checks opaque branches and bounded affine terms at the protocol boundary" $ do
             let agrees x y = certifies 1 [LocatedProof [1] x y]
             certifies 1 [ProofInput 1 "@?0u?0uu" "@?0u?0vu"] @?= False
             certifies 1 [ProofInput 1 "#+x[0]" "#-x[0]"] @?= False
+            agrees "@?fuu" "@u" @?= False
+            agrees "@?fuv" "@v" @?= False
             agrees "@?0u?0uu" "@?0u?0vu" @?= True
             agrees "@?0u?0uu" "@?0v?0uu" @?= False
             agrees "#+x[0]" "#-x[0]" @?= True
@@ -200,6 +294,28 @@ acceptedTests =
             agrees "#<x[0]" "#lx[0]" @?= False
             agrees "#-xx" "#[0]" @?= False
             agrees "#[1e8]" "#[1e8]" @?= False
+        , testCase "keeps opaque leaves distinct from a false guard in either branch" $ do
+            let agrees x y = certifies 1 [LocatedProof [1] x y]
+            agrees "%?tvPf" "%?fvPf" @?= False
+            agrees "%?tPfv" "%?fPfv" @?= False
+            agrees "%?tvPf" "%?tvPt" @?= True
+            agrees "%?fPfv" "%?fPtv" @?= True
+        , testCase "requires equal slopes and offsets for integer proofs" $ do
+            let agrees x y = certifies 1 [LocatedProof [1] x y]
+            agrees "#+x[1]" "#+[1]x" @?= True
+            agrees "#+x[1]" "#++xx[1]" @?= False
+            agrees "#+x[1]" "#+x[2]" @?= False
+            agrees "#<+x[1][0]" "#<++xx[1][0]" @?= False
+            agrees "#<+x[1][0]" "#<+x[2][0]" @?= False
+        , testCase "counts every decimal digit before reading an integer proof" $ do
+            let agrees x y = certifies 1 [LocatedProof [1] x y]
+                padded sign zeros = "#[" <> sign <> Text.replicate zeros "0" <> "1]"
+            agrees (padded "" 77) "#[1]" @?= True
+            agrees (padded "-" 77) "#[-1]" @?= True
+            agrees (padded "" 78) "#[1]" @?= False
+            agrees (padded "-" 78) "#[-1]" @?= False
+            agrees "#[ 1]" "#[1]" @?= False
+            agrees "#[0x1]" "#[1]" @?= False
         , testCase "enforces integer size, node and demand boundaries" $ do
             let agrees x y = certifies 1 [LocatedProof [1] x y]
                 literal :: Integer -> Text.Text

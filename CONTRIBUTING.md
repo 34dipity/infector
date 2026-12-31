@@ -40,6 +40,10 @@ The command checks the Haskell packages, verifies the Rocq proofs, and compares 
 Run `mise run e2e` when a change affects builds, suite execution, or report output.
 For a packaging change, run `mise run test:distribution` to check both source archives outside the checkout.
 Run `mise run check:local` for the full local verification before merging a release proposal.
+The last task is `mise run test:core-mutations`.
+The [first full campaign](https://github.com/34dipity/infector/issues/80#issuecomment-8222839814) took 2 hours and 23 minutes.
+It uses the unit suite to measure mutations in the `infector` package and writes `dist-infector/core.json`.
+The task fails if the [mutation score](docs/README.md#choose-a-score-threshold) falls below 73%.
 GitHub runs `mise run check`, `mise run e2e`, and `mise run test:compilers` on Linux every week, and no pull request waits for that run.
 To run them on a branch, such as the release proposal's, run `gh workflow run full-verification.yml --ref release-please--branches--main`.
 A branch takes that run once it holds the workflow file, which the update in [Prepare a GitHub release](#prepare-a-github-release) brings from `main`.

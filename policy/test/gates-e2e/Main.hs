@@ -371,6 +371,15 @@ main =
                 [ testCase "gives Haddock the private library's interface below the directory of the public library's local reference" . withScratch $ \scratch -> do
                     let output = scratch </> "reference" </> "infector"
                     readsPrivateInterface scratch output (output </> "internal" </> "internal.haddock")
+                , testCase "documents every export of the extracted Boolean kernel" $ do
+                    root <- repositoryRoot <$> locateEnvironment
+                    let kernel :: FilePath
+                        kernel = "infector/plugin/protocol/Infector/Protocol/BooleanKernel.hs"
+                        runner = proc "haddock" ["--optghc=-XGHC2021", root </> kernel]
+                    (status, output, errors) <- readCreateProcessWithExitCode runner ""
+                    status @?= ExitSuccess
+                    let coverage = [percent | line <- lines (output <> errors), "in 'Infector.Protocol.BooleanKernel'" `isInfixOf` line, percent : _ <- [words line]]
+                    coverage @?= ["100%"]
                 , testCase "gives Haddock the private library's interface in the build tree of the public library's Hackage archive" . withScratch $ \scratch -> do
                     let package = scratch </> "build" </> "infector-1"
                         output = package </> "doc" </> "html" </> "infector-1-docs"
